@@ -15,7 +15,9 @@ ACTIVE = ("intent", "launched", "running", "reported")
 FINAL = ("accepted", "rejected", "failed", "abandoned")
 # Only mark_launched can attach a terminal and enter "launched".
 _TRANSITIONS = {
-    "intent": {"failed", "abandoned"},
+    # A report from the agent itself proves the launch happened, even when `ah launch`
+    # died before recording the terminal.
+    "intent": {"reported", "failed", "abandoned"},
     "launched": {"running", "reported", "failed", "abandoned"},
     "running": {"reported", "failed", "abandoned"},
     "reported": set(FINAL),
@@ -66,7 +68,17 @@ _WORKTREE_HISTORY = (
     "DROP TABLE worktrees_v1",
     "CREATE UNIQUE INDEX owned_path ON worktrees(path) WHERE removed IS NULL",
 )
-_MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY)
+# used_at_day_start per window for the daily pace allowance, and retry bookkeeping
+# so that unreachable notification targets are eventually given up on.
+_PACE_AND_NOTIFY = (
+    """CREATE TABLE pace_snapshots (
+        account TEXT NOT NULL, window TEXT NOT NULL, day TEXT NOT NULL,
+        used REAL NOT NULL, resets_at TEXT NOT NULL, taken TEXT NOT NULL,
+        PRIMARY KEY(account, window, day))""",
+    "ALTER TABLE notifications ADD COLUMN tries INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE notifications ADD COLUMN abandoned TEXT",
+)
+_MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY, _PACE_AND_NOTIFY)
 
 
 class StateError(ValueError):
@@ -308,3 +320,27 @@ def active_reservations(provider: str, account: str) -> list[dict]:
                              WHERE provider=? AND account=? AND released IS NULL ORDER BY id""",
                           (provider, account))
         return [dict(row) for row in rows]
+
+
+def day_start_snapshot(account: str, window: str, day: str, used: float, resets_at: str) -> float:
+    """Return used_at_day_start, recording this reading if it is the day's first.
+
+    A window that reset since the stored reading (its resets_at moved, or usage fell)
+    starts a new snapshot from the current reading.
+    """
+    from datetime import datetime  # local: keep module import free of side effects
+    with transaction() as db:
+        row = db.execute("SELECT used, resets_at FROM pace_snapshots WHERE account=? AND window=? AND day=?",
+                         (account, window, day)).fetchone()
+        if row is not None:
+            try:
+                moved = abs((datetime.fromisoformat(resets_at.replace("Z", "+00:00"))
+                             - datetime.fromisoformat(row["resets_at"].replace("Z", "+00:00"))
+                             ).total_seconds()) > 3600
+            except ValueError:
+                moved = True
+            if not moved and used >= row["used"] - 1e-6:
+                return row["used"]
+        db.execute("""INSERT OR REPLACE INTO pace_snapshots(account, window, day, used, resets_at, taken)
+                      VALUES (?,?,?,?,?,?)""", (account, window, day, used, resets_at, now()))
+        return used

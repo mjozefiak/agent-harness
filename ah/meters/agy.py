@@ -7,7 +7,7 @@ from .common import (
     Meter,
     MeterError,
     Window,
-    format_iso,
+    format_iso_us,
     normalize_iso,
     parse_percent,
     utc_now,
@@ -95,7 +95,7 @@ def _decode_agy_json(stdout: str, stderr: str) -> dict[str, Any]:
 
 
 def read(*, timeout: float = 25.0) -> Meter:
-    now_iso = format_iso(utc_now())
+    now_iso = format_iso_us(utc_now())
     try:
         proc = subprocess.run(
             ["agy", "usage", "--json"],

@@ -2,7 +2,7 @@
 from typing import Any
 
 from . import agy, anthropic, codex, go
-from .common import Meter, MeterError, Window, format_iso, utc_now
+from .common import Meter, MeterError, Window, format_iso_us, utc_now
 
 __all__ = ["Meter", "MeterError", "Window", "read_meter", "anthropic", "codex", "agy", "go"]
 
@@ -20,7 +20,7 @@ def read_meter(account_cfg: dict[str, Any]) -> Meter:
     return Meter(
         windows={},
         source=str(meter_kind or "unknown"),
-        read_at=format_iso(utc_now()),
+        read_at=format_iso_us(utc_now()),
         ok=False,
         error=f"unsupported meter: {meter_kind}",
     )

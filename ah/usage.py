@@ -8,8 +8,8 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
-from . import account, config, meters, paths, state
-from .meters.common import Meter, Window, format_iso, parse_iso, utc_now
+from . import account, config, meters, pace, paths, state
+from .meters.common import Meter, Window, format_iso_us, parse_iso, utc_now
 
 __all__ = ["Window", "Meter", "read_all", "read_account", "register", "CACHE_TTL_SECONDS"]
 
@@ -154,7 +154,7 @@ def read_account(
     canonical = account.resolve_name(name, loaded)
     acct_cfg = loaded["accounts"][canonical]
     now_dt = now or utc_now()
-    now_iso = format_iso(now_dt)
+    now_iso = format_iso_us(now_dt)
 
     if not allow_disabled and not account.is_enabled(canonical, loaded):
         return Meter(
@@ -173,7 +173,7 @@ def read_account(
 
     meter = meters.read_meter(acct_cfg)
     if meter.ok:
-        _save_cache_entries({canonical: (format_iso(utc_now()), meter)})
+        _save_cache_entries({canonical: (format_iso_us(utc_now()), meter)})
     return meter
 
 
@@ -186,7 +186,7 @@ def read_all(
 ) -> dict[str, Meter]:
     loaded = cfg if cfg is not None else config.load()
     now_dt = now or utc_now()
-    now_iso = format_iso(now_dt)
+    now_iso = format_iso_us(now_dt)
     cache = {} if fresh else _load_cache()
     result: dict[str, Meter] = {}
     to_save: dict[str, tuple[str, Meter]] = {}
@@ -210,7 +210,7 @@ def read_all(
         meter = meters.read_meter(acct_cfg)
         result[acct_name] = meter
         if meter.ok:
-            to_save[acct_name] = (format_iso(utc_now()), meter)
+            to_save[acct_name] = (format_iso_us(utc_now()), meter)
 
     if to_save:
         _save_cache_entries(to_save)
@@ -281,6 +281,7 @@ def _meter_notes(acct_name: str, meter: Meter, win_name: str | None) -> str:
 def _handle(args) -> int:
     cfg = config.load()
     readings = read_all(fresh=args.fresh, cfg=cfg)
+    pace.record_day_start(readings, cfg["policy"], utc_now())
     if args.json:
         payload = {name: asdict(m) for name, m in readings.items()}
         print(json.dumps(payload, indent=2, ensure_ascii=False))

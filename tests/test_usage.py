@@ -131,7 +131,7 @@ class UsageTests(IsolatedTest):
         now_dt = datetime(2026, 12, 20, 20, 15, 0, tzinfo=timezone.utc)
         m = codex.read(sessions, now=now_dt)
         self.assertTrue(m.ok)
-        self.assertEqual(m.read_at, "2026-12-20T20:10:00Z")
+        self.assertEqual(m.read_at, "2026-12-20T20:10:00.000000Z")
         self.assertEqual(m.windows["5h"].used_percent, 42.0)
         self.assertEqual(m.windows["week"].used_percent, 31.0)
         self.assertEqual(m.meta["age_seconds"], 300)

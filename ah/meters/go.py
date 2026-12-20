@@ -5,7 +5,7 @@ from .common import (
     Meter,
     MeterError,
     Window,
-    format_iso,
+    format_iso_us,
     http_get_json,
     normalize_iso,
     parse_percent,
@@ -54,7 +54,7 @@ def parse_response(data: dict[str, Any], *, read_at: str) -> Meter:
 
 
 def read(*, service: str = GO_KEYCHAIN_SERVICE) -> Meter:
-    now_iso = format_iso(utc_now())
+    now_iso = format_iso_us(utc_now())
     try:
         token = read_keychain(service)
         data = http_get_json(

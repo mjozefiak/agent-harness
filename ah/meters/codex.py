@@ -9,7 +9,7 @@ from .common import (
     Meter,
     MeterError,
     Window,
-    format_iso,
+    format_iso_us,
     normalize_iso,
     parse_iso,
     parse_percent,
@@ -49,7 +49,7 @@ def _parse_codex_windows(rate_limits: dict[str, Any]) -> dict[str, Window]:
 
 def read(sessions_dir: Path | None = None, *, now: datetime | None = None) -> Meter:
     now_dt = now or utc_now()
-    now_iso = format_iso(now_dt)
+    now_iso = format_iso_us(now_dt)
     root = sessions_dir if sessions_dir is not None else default_sessions_dir()
     if not root.is_dir():
         return Meter(
@@ -103,7 +103,7 @@ def read(sessions_dir: Path | None = None, *, now: datetime | None = None) -> Me
             error="no codex rollout rate_limits found",
         )
 
-    event_iso = format_iso(best_dt)
+    event_iso = format_iso_us(best_dt)
     age_seconds = max(0, int((now_dt - best_dt).total_seconds()))
     try:
         windows = _parse_codex_windows(best_limits)

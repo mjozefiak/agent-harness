@@ -45,6 +45,13 @@ def format_iso(dt: datetime) -> str:
     return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def format_iso_us(dt: datetime) -> str:
+    """Like format_iso but keeps microseconds: reading times are compared with reservation releases."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
 def parse_iso(value: Any) -> datetime | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if not math.isfinite(value):
@@ -107,11 +114,21 @@ def read_keychain(service: str, *, timeout: float = 15.0) -> str:
     return secret
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: it would forward the Authorization header to another host."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def http_get_json(url: str, headers: dict[str, str], *, timeout: float = 20.0) -> dict[str, Any]:
     """Fetch JSON over HTTPS, translating errors into sanitized MeterError."""
     request = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _OPENER.open(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         raise MeterError(f"HTTP {exc.code}", http_status=exc.code) from exc

@@ -97,7 +97,7 @@ def _race_worker_go_month(root_str, barrier, idx):
         windows={
             "5h": W(10.0, "2026-12-20T23:00:00Z"),
             "week": W(20.0, "2026-12-21T06:00:00Z"),
-            "month": W(96.0, "2026-12-26T08:00:00Z"),
+            "month": W(96.0, "2026-12-21T06:00:00Z"),
         },
         source="go_usage",
         read_at="2026-12-20T20:00:00Z",
@@ -231,7 +231,7 @@ class BudgetTests(IsolatedTest):
         )
         self.assertFalse(budget.billing_guard("go", meter=go_98)[0])
 
-    def test_claude_cap_85_and_no_db_write(self):
+    def test_claude_cap_85_and_only_the_pace_snapshot_is_written(self):
         m84 = _meter(
             "anthropic_oauth",
             windows={
@@ -244,8 +244,12 @@ class BudgetTests(IsolatedTest):
         self.assertEqual(len(dec_ok.reservation), 2)
         self.assertEqual(dec_ok.reservation[0], state.Reservation("5h", 1.0, 1.0))
         self.assertIsNotNone(dec_ok.meter_before)
-        # Strictly no writes in budget.check.
-        self.assertFalse(paths.database().exists())
+        # budget.check creates no attempts or reservations; its only write is the day's
+        # used_at_day_start snapshot (Amendments 2 #1).
+        self.assertEqual(state.active_attempts(), [])
+        with state.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM reservations").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT window FROM pace_snapshots").fetchall()[0][0], "week")
 
         dec_over = budget.check("anthropic-private", "claude-sonnet-5-5", "qa", {"5h": 2.0, "week": 2.0}, now=NOW, meter=m84)
         self.assertFalse(dec_over.allowed)
@@ -268,7 +272,9 @@ class BudgetTests(IsolatedTest):
         self.assertEqual(dec_98.resume_at, "2026-12-26T08:00:00Z")
 
         # 96 + 1 == 97 < 98 -> ALLOWED, capacity < 2 so a second +1 cannot pass!
-        dec_97 = budget.check("go", "deepseek-v4.1-flash", "worker-app", {"5h": 1.0, "week": 1.0, "month": 1.0}, now=NOW, meter=go_96)
+        # (reset within the relax window: only the cap counts, the daily pace is tested elsewhere)
+        go_96_end = _meter("go_usage", windows={**go_96.windows, "month": Window(96.0, "2026-12-21T06:00:00Z")})
+        dec_97 = budget.check("go", "deepseek-v4.1-flash", "worker-app", {"5h": 1.0, "week": 1.0, "month": 1.0}, now=NOW, meter=go_96_end)
         self.assertTrue(dec_97.allowed, dec_97.reason)
         month_res = next(r for r in dec_97.reservation if r.window == "month")
         self.assertLess(month_res.capacity, 2.0)
@@ -322,38 +328,6 @@ class BudgetTests(IsolatedTest):
         dec4 = budget.check("anthropic-private", "claude-fable-5-2", "spec", {"5h": 5.0, "week": 2.0, "fable": 5.0}, now=NOW, meter=m_unproved)
         self.assertTrue(dec4.allowed, dec4.reason)
 
-    def test_weekly_pace_regulator_and_endgame_exemption(self):
-        # 6 days remaining = 1 day elapsed (~14.3% elapsed) + 15% margin = 29.3% pace cap.
-        early_week = _meter(
-            "anthropic_oauth",
-            windows={
-                "5h": Window(10.0, "2026-12-20T23:00:00Z"),
-                "week": Window(25.0, "2026-12-26T20:00:00Z"),
-            },
-        )
-        # 25 + 6 = 31% > 29.3% -> denied with resume_at.
-        dec_pace = budget.check("anthropic-private", "claude-sonnet-5-5", "qa", {"5h": 2.0, "week": 6.0}, now=NOW, meter=early_week)
-        self.assertFalse(dec_pace.allowed)
-        self.assertIn("pace", dec_pace.reason)
-        self.assertIsNotNone(dec_pace.resume_at)
-
-        # 25 + 3 = 28% <= 29.3% -> allowed, and capacity reflects pace cap (~4.3%).
-        dec_ok = budget.check("anthropic-private", "claude-sonnet-5-5", "qa", {"5h": 2.0, "week": 3.0}, now=NOW, meter=early_week)
-        self.assertTrue(dec_ok.allowed, dec_ok.reason)
-        wk_res = next(r for r in dec_ok.reservation if r.window == "week")
-        self.assertLess(wk_res.capacity, 5.0)
-
-        # Endgame (< 12h left): even at 80% used, pace cap does NOT block up to 85% cap!
-        endgame = _meter(
-            "anthropic_oauth",
-            windows={
-                "5h": Window(10.0, "2026-12-20T23:00:00Z"),
-                "week": Window(80.0, "2026-12-21T04:00:00Z"),  # 8h to reset
-            },
-        )
-        dec_end = budget.check("anthropic-private", "claude-sonnet-5-5", "qa", {"5h": 2.0, "week": 4.0}, now=NOW, meter=endgame)
-        self.assertTrue(dec_end.allowed, dec_end.reason)
-
     def test_go_deepseek_peak_window_deferral_and_multiplier(self):
         account.confirm("go", "use-balance-off", True)
         # Monday 2026-12-21T02:30:00Z is inside weekday 01-04 UTC 2x peak window.
@@ -377,8 +351,18 @@ class BudgetTests(IsolatedTest):
         self.assertFalse(dec_batch.allowed)
         self.assertEqual(dec_batch.resume_at, "2026-12-21T04:00:00Z")
 
-        # worker-app with batch=False -> allowed, 2x multiplier applied once!
-        dec_nonbatch = budget.check("go", "deepseek-v4.1-flash", "worker-app", {"5h": 2.0, "week": 1.0, "month": 1.0}, batch=False, now=peak_now, meter=go_m)
+        # worker-app marks deepseek skip_peak: the route is skipped so the launcher moves on.
+        dec_skip = budget.check("go", "deepseek-v4.1-flash", "worker-app", {"5h": 2.0, "week": 1.0, "month": 1.0}, batch=False, now=peak_now, meter=go_m)
+        self.assertFalse(dec_skip.allowed)
+        self.assertIn("skipped (next route)", dec_skip.reason)
+        self.assertEqual(dec_skip.resume_at, "2026-12-21T04:00:00Z")
+
+        # A route without skip_peak, not batch -> allowed, 2x multiplier applied once!
+        from ah import config
+        no_skip = config.load()
+        for route in no_skip["profiles"]["worker-app"]:
+            route.pop("skip_peak", None)
+        dec_nonbatch = budget.check("go", "deepseek-v4.1-flash", "worker-app", {"5h": 2.0, "week": 1.0, "month": 1.0}, batch=False, now=peak_now, meter=go_m, cfg=no_skip)
         self.assertTrue(dec_nonbatch.allowed, dec_nonbatch.reason)
         pts = {r.window: r.points for r in dec_nonbatch.reservation}
         self.assertEqual(pts, {"5h": 4.0, "week": 2.0, "month": 2.0})
@@ -473,22 +457,29 @@ class BudgetTests(IsolatedTest):
         dec_pos = budget.check("go", "deepseek-v4.1-flash", "worker-app", None, True, now=peak_now, meter=go_m)
         self.assertFalse(dec_pos.allowed)
         self.assertEqual(dec_pos.resume_at, "2026-12-21T04:00:00Z")
-        # Positional batch=False applies 2x multiplier to default 5/2/1 -> 10/4/2.
-        dec_pos2 = budget.check("go", "deepseek-v4.1-flash", "worker-app", None, False, now=peak_now, meter=go_m)
+        # Positional batch=False applies 2x multiplier to default 5/2/1 -> 10/4/2 (route without skip_peak).
+        for route in cfg["profiles"]["worker-app"]:
+            route.pop("skip_peak", None)
+        dec_pos2 = budget.check("go", "deepseek-v4.1-flash", "worker-app", None, False, now=peak_now, meter=go_m, cfg=cfg)
         self.assertTrue(dec_pos2.allowed, dec_pos2.reason)
         self.assertEqual({r.window: r.points for r in dec_pos2.reservation}, {"5h": 10.0, "week": 4.0, "month": 2.0})
 
-        # Ledger v2 history with >= 3 samples overrides estimate with median.
-        for idx, delta in enumerate((3.0, 5.0, 7.0)):
+        # Ledger v2 history with >= 3 samples overrides the default with the median. Values differ
+        # from the defaults (5h 5, week 1), so a test that ignored the history would fail.
+        samples = ((10.0, 12.0, 14.0), (2.0, 3.0, 4.0))
+        for idx in range(3):
+            d5, dw = samples[0][idx], samples[1][idx]
             m_before = asdict(_meter("anthropic_oauth", windows={"5h": Window(10.0, "2026-12-20T23:00:00Z"), "week": Window(20.0, "2026-12-21T06:00:00Z")}))
-            m_after = asdict(_meter("anthropic_oauth", windows={"5h": Window(10.0 + delta, "2026-12-20T23:00:00Z"), "week": Window(21.0, "2026-12-21T06:00:00Z")}))
+            m_after = asdict(_meter("anthropic_oauth", windows={"5h": Window(10.0 + d5, "2026-12-20T23:00:00Z"), "week": Window(20.0 + dw, "2026-12-21T06:00:00Z")}))
             ledger.append("start", attempt_id=f"a_{idx}", run_id=f"r_{idx}", task_id=f"t_{idx}",
                           provider="anthropic", model="claude-opus-5-5", meter_before=m_before)
             ledger.append("end", attempt_id=f"a_{idx}", run_id=f"r_{idx}", task_id=f"t_{idx}",
                           status="reported", meter_after=m_after)
         est_opus = budget.estimate_points(cfg, "anthropic-private", "claude-opus-5-5", "review")
-        self.assertEqual(est_opus["5h"], 5.0)
-        self.assertEqual(est_opus["week"], 1.0)
+        self.assertEqual(est_opus, {"5h": 12.0, "week": 3.0})
+        # Another model keeps the calibration default.
+        self.assertEqual(budget.estimate_points(cfg, "anthropic-private", "claude-sonnet-5-5", "qa"),
+                         {"5h": 5.0, "week": 1.0})
 
     def test_freshness_invalidates_cache_after_reservation_release(self):
         # Amendment #8: reading must be strictly fresher than last reservation release.
@@ -533,35 +524,6 @@ class BudgetTests(IsolatedTest):
             )
         self.assertEqual(live_mock.call_count, 1)
         self.assertTrue(dec_fresh.allowed, dec_fresh.reason)
-
-    def test_policy_pace_margin_and_pace_relax_hours(self):
-        # Amendment #9: honor [policy].pace_margin and [policy].pace_relax_hours.
-        from ah import config
-        cfg = config.load()
-        cfg["policy"]["pace_margin"] = 5
-        cfg["policy"]["pace_relax_hours"] = 24
-        # 20h remaining < pace_relax_hours (24) -> pace relaxed -> allowed at 80% + 4% = 84%.
-        m20 = _meter(
-            "anthropic_oauth",
-            windows={
-                "5h": Window(10.0, "2026-12-20T23:00:00Z"),
-                "week": Window(80.0, "2026-12-21T16:00:00Z"),
-            },
-        )
-        dec_relaxed = budget.check("anthropic-private", "claude-sonnet-5-5", "qa", {"5h": 1.0, "week": 4.0}, now=NOW, meter=m20, cfg=cfg)
-        self.assertTrue(dec_relaxed.allowed, dec_relaxed.reason)
-
-        # 48h remaining (~71.4% elapsed) + pace_margin 5% = 76.4% -> 80% denied!
-        m48 = _meter(
-            "anthropic_oauth",
-            windows={
-                "5h": Window(10.0, "2026-12-20T23:00:00Z"),
-                "week": Window(80.0, "2026-12-22T20:00:00Z"),
-            },
-        )
-        dec_capped = budget.check("anthropic-private", "claude-sonnet-5-5", "qa", {"5h": 1.0, "week": 1.0}, now=NOW, meter=m48, cfg=cfg)
-        self.assertFalse(dec_capped.allowed)
-        self.assertIn("pace", dec_capped.reason)
 
     def test_budget_check_cli(self):
         ok_m = _meter("anthropic_oauth")
