@@ -19,6 +19,7 @@ from .adapters import trust
 _OVERRIDES = {
     "repo", "task_id", "run_id", "parent_terminal", "account", "client", "model",
     "effort", "sandbox", "permission", "est_points", "advisor", "add_dirs", "escalation", "batch",
+    "report_dir",
 }
 _WRITERS = {"worker-app", "worker-web"}
 _ADDRESS = re.compile(r"(?:[a-zA-Z0-9._-]+/)?t[0-9a-z]+")
@@ -149,14 +150,15 @@ def _routes(cfg, repo, role, profile, name, brief, cwd, overrides, add_dirs, est
                 if client not in meta["clients"] or overrides.get("client", client) != client:
                     continue
                 try:
-                    spec = _spec(client, model, effort, embedded_effort, profile, account,
+                    spec = _spec(cfg, client, model, effort, embedded_effort, profile, account,
                                  name, brief, cwd, overrides, add_dirs)
                     command = adapters.get(client, cfg=cfg).build(spec)
                 except ValueError as exc:
                     last_error = str(exc)
                     continue
-                env = {"PATH": str(Path(repo["node_bin"]).expanduser()) + os.pathsep
-                       + os.environ.get("PATH", os.defpath),
+                # The agent's PATH never derives from the caller's: node_bin plus the system list.
+                env = {"PATH": os.pathsep.join([str(Path(repo["node_bin"]).expanduser()),
+                                                *cfg["policy"]["agent_path"]]),
                        "GH_CONFIG_DIR": str(Path(repo["gh_config_dir"]).expanduser()), **command.env}
                 yielded = True
                 yield Route(model, effort, provider, account, client, replace(command, env=env), estimates, batch)
@@ -165,21 +167,40 @@ def _routes(cfg, repo, role, profile, name, brief, cwd, overrides, add_dirs, est
         raise LaunchError(last_error)
 
 
-def _spec(client, model, effort, embedded_effort, profile, account, name, brief, cwd, overrides, add_dirs):
+def _report_dir(brief, overrides):
+    """Where the agent writes its report: --report-dir, else `reports/` next to the
+    briefs directory (the ~/.lintel-agents/DATE layout), else the brief's own directory."""
+    if overrides.get("report_dir"):
+        return _directory(overrides["report_dir"])
+    sibling = brief.parent.parent / "reports"
+    return sibling.resolve() if sibling.is_dir() else brief.parent
+
+
+def _spec(cfg, client, model, effort, embedded_effort, profile, account, name, brief, cwd, overrides, add_dirs):
     sandbox = overrides.get("sandbox")
     permission = overrides.get("permission")
     if profile == "research":
+        # Research must still write its report and run `ah done`; "do not touch the repo"
+        # is a rule of the brief (templates/brief-rules.md), not a sandbox setting.
         if client == "codex":
-            if sandbox not in (None, "read-only"):
-                raise LaunchError("research requires the read-only sandbox")
-            sandbox = "read-only"
-        elif client in {"claude", "agy"}:
-            required = "read-only" if client == "claude" else "plan"
-            if permission not in (None, required):
-                raise LaunchError("research requires read-only permissions")
-            permission = required
+            if sandbox not in (None, "workspace-write"):
+                raise LaunchError("research runs in the workspace-write sandbox")
+            sandbox = "workspace-write"
+        elif client == "claude":
+            if permission not in (None, "read-only"):
+                raise LaunchError("research uses the restricted research tool set")
+            permission = "read-only"
+        elif client == "agy":
+            if permission not in (None, "dangerously-skip-permissions"):
+                raise LaunchError("research uses the default agy permissions")
         else:
-            raise LaunchError("client has no read-only research route")
+            raise LaunchError("client has no research route")
+    if client == "codex":
+        # The sandbox must let the agent write its report and the state `ah done` updates.
+        needed = (paths.state_dir(), _report_dir(brief, overrides))
+        if any(worktree.protected(cfg, path, include_parents=True) for path in needed):
+            raise LaunchError("state or report directory overlaps a protected checkout")
+        add_dirs = tuple(dict.fromkeys((*add_dirs, *needed)))
     if client == "agy" and embedded_effort:
         model, effort = f"{model}-{embedded_effort}", None
 
@@ -383,7 +404,14 @@ def _client_version(command):
 
 
 def _start(route, role, profile, name, brief, cwd, repo, owner, run_id, task_id, parent, decision):
+    """Record the intent, start the terminal and note the launch. Returns (attempt, terminal, trusted).
+
+    The guarded trust prompt (a screen wait of up to ~35 s) is answered by the caller after
+    it has released the dispatch lock, since the attempt is already durably recorded.
+    """
     _check_stop()
+    if not os.access(route.command.argv[0], os.X_OK):
+        raise LaunchError(f"{route.client} executable not found: {route.command.argv[0]}")
     base_sha = None
     root = Path(owner["path"]) if owner else next(
         (directory for directory in (cwd, *cwd.parents) if (directory / ".git").exists()), None)
@@ -415,24 +443,23 @@ def _start(route, role, profile, name, brief, cwd, repo, owner, run_id, task_id,
             raise LaunchError(f"hc launch failed for {attempt_id}")
         started = state.now()
         state.mark_launched(attempt_id, terminal)
-        accepted = not trusted and _fallback_trust(terminal, route.client)
         ledger.append("start", **ids, t=started, name=name, role=role, profile=profile, provider=route.provider,
                       account=route.account, client=route.client, model=route.model, effort=route.effort,
                       terminal=terminal, harness="ah", cli_version=_client_version(route.command),
-                      meter_before=decision.meter_before,
-                      trust_fallback_accepted=accepted)
+                      meter_before=decision.meter_before)
     except (ValueError, OSError, sqlite3.Error) as exc:
         if isinstance(exc, LaunchError):
             raise
         raise LaunchError(f"could not persist launch result for {attempt_id}; "
                           "reconcile by ah.attempt label before retry") from None
-    return attempt_id
+    return attempt_id, terminal, trusted
 
 
 def launch(role: str, name: str, brief: Path, cwd: Path, overrides: dict) -> str:
     brief, cwd = Path(brief).expanduser().resolve(), _directory(cwd)
     cfg = config.load()
     profile, parent, add_dirs, estimates = _validate(cfg, role, name, brief, cwd, overrides)
+    started = None
     with worktree.dispatch_lock():
         repo, owner = _scope(cfg, cwd, overrides.get("repo"), preview=False)
         settings = cfg["repos"][repo]
@@ -444,21 +471,30 @@ def launch(role: str, name: str, brief: Path, cwd: Path, overrides: dict) -> str
         routes = _routes(cfg, settings, role, profile, name, brief, cwd, overrides, add_dirs, estimates)
         denial = None
         for route in routes:
-            check = getattr(budget, "check", None)
-            if check is None:
-                raise LaunchError("budget.check is unavailable until W3 is integrated")
-            decision = check(route.account, route.model, profile, est_points=route.estimates, batch=route.batch)
+            try:
+                decision = budget.check(route.account, route.model, profile,
+                                        est_points=route.estimates, batch=route.batch)
+            except ValueError as exc:
+                # e.g. an unreadable accounts.json: refuse readably, never with a traceback.
+                raise LaunchError(f"budget check refused: {exc}") from None
             if not decision.allowed:
                 denial = decision.reason
                 continue
             try:
-                return _start(route, role, profile, name, brief, cwd, repo, owner, run, task, parent, decision)
+                started = _start(route, role, profile, name, brief, cwd, repo, owner, run, task,
+                                 parent, decision)
+                break
             except state.CapacityError:
                 # The next invocation must get a fresh budget decision before retrying.
                 raise LaunchError("quota reservation changed; recheck the budget before retrying") from None
-        if denial is not None:
-            raise LaunchError(f"all compatible routes denied by budget: {denial}")
-        raise LaunchError("no compatible route for the requested role, account, model, client and effort")
+        else:
+            if denial is not None:
+                raise LaunchError(f"all compatible routes denied by budget: {denial}")
+            raise LaunchError("no compatible route for the requested role, account, model, client and effort")
+    attempt_id, terminal, trusted = started
+    if not trusted:
+        _fallback_trust(terminal, route.client)
+    return attempt_id
 
 
 def _estimates(items):
@@ -483,7 +519,7 @@ def register(subparsers):
     parser.add_argument("--brief", type=Path, required=True)
     parser.add_argument("--cwd", type=Path, required=True)
     for option in ("model", "effort", "account", "client", "repo", "run-id", "task-id",
-                   "sandbox", "permission", "advisor"):
+                   "sandbox", "permission", "advisor", "report-dir"):
         parser.add_argument("--" + option)
     parser.add_argument("--add-dir", dest="add_dirs", action="append", type=Path)
     parser.add_argument("--est-points", action="append", default=[], metavar="WINDOW=POINTS")

@@ -1,5 +1,4 @@
 """Build interactive agent commands without invoking a client."""
-import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,15 +7,32 @@ from .. import config, models
 
 _ANTHROPIC = ("claude", "opus", "sonnet", "haiku", "fable")
 _GEMINI_LEVELS = {"low", "medium", "high", "xhigh"}
-_CLAUDE_ENV = ("CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+# `hc run` does not forward the caller's environment, but the hc core's own environment
+# still reaches the agent. Everything that could redirect billing, the account or the
+# model is removed explicitly, in addition to the variables the adapter sets itself.
+_CLAUDE_ENV = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
+               "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL",
+               "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+               "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
                "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+_PROVIDER_KEYS = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+                  "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+                  "OPENROUTER_API_KEY", "MISTRAL_API_KEY", "GROQ_API_KEY", "DEEPSEEK_API_KEY",
+                  "XAI_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY", "AZURE_OPENAI_API_KEY",
+                  "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+                  "AWS_BEARER_TOKEN_BEDROCK", "OPENCODE_API_KEY")
 _UNSET = {
     "claude": _CLAUDE_ENV,
     "claude-go": _CLAUDE_ENV,
-    "codex": ("CODEX_HOME", "OPENAI_API_KEY", "OPENAI_BASE_URL"),
-    "agy": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-    "opencode": (),
+    "codex": ("CODEX_HOME", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"),
+    "agy": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_APPLICATION_CREDENTIALS"),
+    # opencode picks up any provider key it finds in the environment.
+    "opencode": _PROVIDER_KEYS,
 }
+# Research may read and run searches, and must be able to write its report and call `ah done`.
+# Staying out of the repository is a rule of the brief, not something this tool set enforces.
+_RESEARCH_TOOLS = "Read,Grep,Glob,WebSearch,WebFetch,Bash,Write"
 
 
 @dataclass(frozen=True)
@@ -41,6 +57,14 @@ class Command:
     cwd: Path
     interactive: bool = True
     unset_env: list[str] = field(default_factory=list)
+
+
+def _executable(client: str, cfg: dict) -> str:
+    """Clients start by the absolute path in the config, never through the caller's PATH."""
+    path = Path(cfg["clients"][client]).expanduser()
+    if not path.is_absolute():
+        raise ValueError(f"{client}: executable path must be absolute")
+    return str(path)
 
 
 class Adapter:
@@ -82,11 +106,14 @@ class Adapter:
             if permission not in {"bypassPermissions", "read-only"}:
                 raise ValueError(f"{client}: unsupported permission")
             directory = account.get("claude_config_dir")
+            # Fail closed: Go and the company account must never fall back to the private login.
+            if client == "claude-go" or spec.account == "anthropic-company":
+                if not isinstance(directory, str) or not directory.strip():
+                    raise ValueError(f"{spec.account}: claude_config_dir is required")
             if directory:
                 env["CLAUDE_CONFIG_DIR"] = str(Path(directory).expanduser().resolve())
-            executable = Path.home() / ".local/bin/claude"
-            argv = [str(executable) if os.access(executable, os.X_OK) else "claude",
-                    "--permission-mode", "bypassPermissions", "--model", model]
+            argv = [_executable("claude", self.cfg), "--permission-mode", "bypassPermissions",
+                    "--model", model]
             if effort:
                 argv += ["--effort", effort]
             if spec.advisor is not None:
@@ -98,7 +125,7 @@ class Adapter:
             if spec.orchestrator:
                 argv += ["--disallowedTools", "Edit Write NotebookEdit"]
             if permission == "read-only":
-                argv += ["--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--strict-mcp-config"]
+                argv += ["--tools", _RESEARCH_TOOLS, "--strict-mcp-config"]
             argv += ["-n", spec.name, "--", spec.prompt]
         elif client == "codex":
             sandbox = spec.sandbox or "workspace-write"
@@ -107,26 +134,24 @@ class Adapter:
             if spec.permission not in {None, "never"}:
                 raise ValueError("codex: approval policy must be never")
             effort = effort or ("medium" if "medium" in route["efforts"] else route["efforts"][0])
-            argv = ["codex", "--no-daemon", "-m", model, "-c", f'model_reasoning_effort="{effort}"',
+            argv = [_executable("codex", self.cfg), "--no-daemon", "-m", model, "-c", f'model_reasoning_effort="{effort}"',
                     "-s", sandbox, "-a", "never"]
             for directory in spec.add_dirs:
                 argv += ["--add-dir", str(directory)]
             argv += ["--", spec.prompt]
         elif client == "agy":
-            argv = ["agy", "--model", spec.model]
+            argv = [_executable("agy", self.cfg), "--model", spec.model]
             if spec.effort:
                 argv += ["--effort", spec.effort]
-            if spec.permission in {None, "dangerously-skip-permissions"}:
-                argv += ["--dangerously-skip-permissions"]
-            elif spec.permission == "plan":
-                argv += ["--mode", spec.permission]
-            else:
+            # `plan` mode would stop the agent from reporting; research is read-only by brief rule.
+            if spec.permission not in {None, "dangerously-skip-permissions"}:
                 raise ValueError("agy: unsupported permission")
+            argv += ["--dangerously-skip-permissions"]
             argv += ["-i", spec.prompt]
         else:
             if spec.permission is not None:
                 raise ValueError("opencode: unsupported permission")
-            argv = ["opencode", "mini", "-m", f"opencode-go/{model}", "--prompt", spec.prompt]
+            argv = [_executable("opencode", self.cfg), "mini", "-m", f"opencode-go/{model}", "--prompt", spec.prompt]
         return Command(argv, env, spec.cwd, unset_env=[key for key in _UNSET[client] if key not in env])
 
 

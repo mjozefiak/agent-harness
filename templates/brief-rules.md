@@ -5,3 +5,4 @@
 - Uruchamiaj innych agentów wyłącznie wtedy, gdy brief wyraźnie na to pozwala.
 - Nie wypisuj sekretów. Trzymaj je poza raportem, promptami, logami i stanem.
 - Zapisz raport w miejscu wskazanym w briefie i zgłoś go przez `ah done --status completed --report "ścieżka-do-raportu"`. Użyj statusu `blocked` przy blokadzie lub `failed` przy niepowodzeniu. Launcher przekazuje `AH_ATTEMPT_ID` i `AH_STATE_DIR`. Możesz też wskazać identyfikator próby jako argument `ah done`.
+- Rola `research`: czytaj i szukaj, nie zmieniaj repozytorium ani niczego poza raportem. To zasada briefu, a nie ograniczenie piaskownicy: zapis raportu i `ah done` są zawsze dozwolone.

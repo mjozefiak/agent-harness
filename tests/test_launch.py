@@ -28,6 +28,11 @@ class LaunchTests(IsolatedTest):
         self.cwd.mkdir()
         self.brief = self.root / "brief with spaces.md"
         self.brief.write_text("test prompt should not be read by the launcher")
+        for client in ("claude", "codex", "agy"):  # clients are started by absolute path from config
+            program = self.home / ".local/bin" / client
+            program.parent.mkdir(parents=True, exist_ok=True)
+            program.write_text("#!/bin/sh\n")
+            program.chmod(0o755)
         env = patch.dict(os.environ, HOME=str(self.home), HC_TERMINAL_ID="t31p", UNRELATED_TOKEN="secret")
         env.start()
         self.addCleanup(env.stop)
@@ -158,7 +163,80 @@ class LaunchTests(IsolatedTest):
         ]
         self.start()
         self.assertEqual(self.hc.call_args.args[0], ["hc", "keys", "t2a", "enter"])
-        self.assertIs(next(ledger.read())["trust_fallback_accepted"], True)
+        # The fallback acts after the dispatch lock is released and is not part of the ledger event.
+        self.assertNotIn("trust_fallback_accepted", next(ledger.read()))
+
+    def test_trust_fallback_runs_after_the_dispatch_lock_is_released(self):
+        import fcntl
+        self.prepare.return_value = False
+        seen = []
+
+        def fallback(terminal, client):
+            with (paths.state_dir() / "dispatch.lock").open("a") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    seen.append("free")
+                except BlockingIOError:
+                    seen.append("held")
+            return True
+
+        with patch.object(launch, "_fallback_trust", side_effect=fallback) as call:
+            self.start()
+        self.assertEqual(seen, ["free"])
+        call.assert_called_once_with("t1b", "claude")
+
+    def test_a_missing_client_executable_refuses_before_any_state_is_written(self):
+        (self.home / ".local/bin/claude").unlink()
+        with self.assertRaisesRegex(launch.LaunchError, "claude executable not found"):
+            self.start()
+        self.hc.assert_not_called()
+        self.assertEqual(state.attempts(), [])
+        self.assertEqual(state.active_reservations("anthropic", "anthropic-private"), [])
+
+    def test_agent_path_is_node_then_the_fixed_system_list(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["launch", "--profile", "routine", "--name", "agent", "--brief",
+                                       str(self.brief), "--cwd", str(self.cwd), "--model", "haiku",
+                                       "--effort", "low", "--dry-run"]), 0)
+        value = next(a for a in shlex.split(out.getvalue()) if a.startswith("PATH=")).partition("=")[2]
+        entries = value.split(":")
+        self.assertEqual(entries[-6:], config.load()["policy"]["agent_path"])
+        self.assertNotIn(os.environ["PATH"].split(":")[0], entries[:-6])  # nothing is inherited
+
+    def test_a_corrupt_accounts_file_is_a_readable_refusal(self):
+        (self.root / "accounts.json").write_text("{not json")
+        for extra in (["--dry-run"], []):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = cli.main(["launch", "--role", "routine", "--name", "agent", "--brief", str(self.brief),
+                               "--cwd", str(self.cwd), "--model", "haiku", *extra])
+            with self.subTest(extra=extra):
+                self.assertEqual(rc, 1)
+                self.assertNotIn("Traceback", stderr.getvalue())
+                self.assertIn("accounts.json is unreadable", stderr.getvalue())
+        self.check_budget.assert_not_called()
+        self.hc.assert_not_called()
+
+    def test_codex_always_gets_the_state_and_report_directories(self):
+        state_dir = self.root / "elsewhere" / "state"  # outside HOME, hence outside every checkout
+        state_dir.mkdir(parents=True)
+        self.enterContext(patch.dict(os.environ, AH_STATE_DIR=str(state_dir)))
+        reports = self.root / "briefs-root" / "reports"
+        briefs = self.root / "briefs-root" / "briefs"
+        briefs.mkdir(parents=True)
+        reports.mkdir()
+        brief = briefs / "b.md"
+        brief.write_text("x")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(["launch", "--profile", "worker-web", "--name", "reader", "--brief", str(brief),
+                           "--cwd", str(self.cwd), "--model", "gpt-6.3-astra", "--client", "codex", "--dry-run"])
+        self.assertEqual(rc, 0, err.getvalue())
+        argv = shlex.split(out.getvalue())
+        dirs = [argv[i + 1] for i, a in enumerate(argv) if a == "--add-dir"]
+        self.assertIn(str(paths.state_dir()), dirs)
+        self.assertIn(str(reports), dirs)
 
     def test_fallback_does_not_confirm_other_blocked_prompts(self):
         self.hc.side_effect = [
@@ -243,9 +321,10 @@ class LaunchTests(IsolatedTest):
         self.assertEqual(rc, 0)
         argv = shlex.split(out.getvalue())
         self.assertIn("gemini-4-neon-low", argv)
-        self.assertIn("plan", argv)
+        self.assertIn("--dangerously-skip-permissions", argv)  # the report and `ah done` must stay possible
+        self.assertNotIn("plan", argv)
         self.assertNotIn("--effort", argv)
-        with self.assertRaisesRegex(launch.LaunchError, "read-only"):
+        with self.assertRaisesRegex(launch.LaunchError, "research tool set"):
             self.start(role="research", model="sonnet", client="claude", permission="bypassPermissions")
 
     def test_dry_run_uses_the_configured_account_switch(self):
