@@ -11,6 +11,10 @@ class ConfigError(ValueError):
     pass
 
 
+_LIFECYCLE_DEFAULTS = dict(disk_min_free_gb=25, notify_blocking_per_day=3,
+                           reported_terminal_grace_seconds=86400)
+
+
 def _read(path):
     try:
         with path.open("rb") as f:
@@ -36,6 +40,8 @@ def load(root: Path = paths.CONFIG) -> dict:
     except FileNotFoundError:
         local = {}
     _merge(cfg, local)
+    if isinstance(cfg.get("policy"), dict):
+        cfg["policy"] = _LIFECYCLE_DEFAULTS | cfg["policy"]
     validate(cfg)
     return cfg
 
@@ -174,7 +180,10 @@ def validate(cfg: dict) -> None:
     percentages = ["target_percent", "claude_owner_reserve_percent", "go_month_stop_percent"]
     _fields(policy, "policy", dict.fromkeys(percentages, int) | dict(
         max_review_rounds=int, retries_per_ticket=int, anthropic_only=list,
-        go_forbid_claude=bool, agy_only_gemini=bool))
+        go_forbid_claude=bool, agy_only_gemini=bool),
+        dict.fromkeys(_LIFECYCLE_DEFAULTS, int))
+    for key, default in _LIFECYCLE_DEFAULTS.items():
+        _check(policy.get(key, default) >= 0, "policy." + key)
     for key in percentages:
         _check(0 < policy[key] <= 100, "policy." + key)
     _check(policy["max_review_rounds"] > 0 and policy["retries_per_ticket"] >= 0, "policy limits")
