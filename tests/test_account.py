@@ -1,5 +1,7 @@
 import io
 import json
+import os
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from ah import account, cli, meters
@@ -133,3 +135,78 @@ class AccountTests(IsolatedTest):
         self.assertTrue(account.is_confirmed("go", "use_balance_confirmed_off"))
         raw = json.loads((self.root / "accounts.json").read_text())
         self.assertIn("use_balance_confirmed_off", raw["go"])
+
+
+class MarkersConfirmationsAndIdentityTests(IsolatedTest):
+    def test_disable_marker_of_one_account_never_disables_another_with_the_same_prefix(self):
+        (self.root / "DISABLE-google-ai-pro").write_text("")
+        self.assertTrue(account.is_enabled("go"))  # `go` is a prefix of `google-ai-pro`
+        self.assertFalse(account.is_enabled("google-ai-pro"))
+        (self.root / "DISABLE-go-experiment").write_text("")
+        self.assertTrue(account.is_enabled("go"))
+        (self.root / "DISABLE-go.off-2026-12-09").write_text("")
+        self.assertFalse(account.is_enabled("go"))
+        self.assertEqual(account.status("go", guard=False)["legacy_markers"], ["DISABLE-go.off-2026-12-09"])
+
+    def test_a_confirmation_is_valid_for_30_days_and_then_expires(self):
+        account.confirm("go", "use-balance-off", True)
+        self.assertTrue(account.is_confirmed("go", "use-balance-off"))
+        entry = account.confirmations("go")["use_balance_confirmed_off"]
+        self.assertTrue(entry["valid"])
+        old = (datetime.now(timezone.utc) - timedelta(days=31)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (self.root / "accounts.json").write_text(json.dumps({"go": {"use_balance_confirmed_off": old}}))
+        self.assertFalse(account.is_confirmed("go", "use-balance-off"))
+        self.assertFalse(account.confirmations("go")["use_balance_confirmed_off"]["valid"])
+        recent = (datetime.now(timezone.utc) - timedelta(days=29)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (self.root / "accounts.json").write_text(json.dumps({"go": {"use_balance_confirmed_off": recent}}))
+        self.assertTrue(account.is_confirmed("go", "use-balance-off"))
+        future = (datetime.now(timezone.utc) + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (self.root / "accounts.json").write_text(json.dumps({"go": {"use_balance_confirmed_off": future}}))
+        self.assertFalse(account.is_confirmed("go", "use-balance-off"))  # a confirmation from the future is forged
+
+    def test_status_says_whether_the_guard_lets_a_start_through_and_why(self):
+        status = account.status("go")
+        self.assertFalse(status["would_start"])
+        self.assertFalse(status["guard_allows"])
+        self.assertIn("not confirmed", status["guard_reason"])
+        account.confirm("go", "use-balance-off", True)
+        status = account.status("go")
+        self.assertTrue(status["would_start"], status["guard_reason"])
+        out = io.StringIO()
+        with patch("sys.stdout", out):
+            self.assertEqual(cli.main(["account", "go", "status"]), 0)
+        self.assertIn("guard", out.getvalue().lower())
+
+    def test_a_corrupt_accounts_file_is_an_error_message_not_a_stack_trace(self):
+        (self.root / "accounts.json").write_text("{not json")
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            rc = cli.main(["account", "go", "status"])
+        self.assertEqual(rc, 1)
+        self.assertIn("accounts.json is unreadable", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        from ah import budget
+        with self.assertRaisesRegex(ValueError, "accounts.json is unreadable"):
+            budget.check("go", "deepseek-v4.1-flash", "worker-app", {"5h": 1})
+
+    def test_opencode_identity_is_compared_in_memory_and_only_a_verdict_is_printed(self):
+        data = self.root / "opencode-data"
+        data.mkdir()
+        secret = "sk-test-identity-0123456789"
+        (data / "auth.json").write_text(json.dumps({"opencode-go": {"type": "api", "key": secret}}))
+        out = io.StringIO()
+        with patch.dict(os.environ, AH_OPENCODE_DATA_DIR=str(data)), \
+                patch("ah.meters.common.read_keychain", return_value=secret):
+            self.assertEqual(account.opencode_go_identity(), "same")
+            with patch("sys.stdout", out):
+                self.assertEqual(cli.main(["account", "go", "identity"]), 0)
+        with patch.dict(os.environ, AH_OPENCODE_DATA_DIR=str(data)), \
+                patch("ah.meters.common.read_keychain", return_value="a-different-key"):
+            self.assertEqual(account.opencode_go_identity(), "different")
+        self.assertEqual(out.getvalue().strip(), "same")
+        self.assertNotIn(secret, out.getvalue())
+        empty = self.root / "empty-data"
+        empty.mkdir()
+        with patch.dict(os.environ, AH_OPENCODE_DATA_DIR=str(empty)), \
+                patch("ah.meters.common.read_keychain", return_value=secret):
+            self.assertEqual(account.opencode_go_identity(), "unknown")

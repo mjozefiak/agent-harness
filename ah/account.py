@@ -8,9 +8,12 @@ State lives in `$AH_STATE_DIR/accounts.json` as a flat per-account JSON map:
 Writes are atomic (temp file + fsync + os.replace) under flock on `accounts.json.lock`.
 """
 from contextlib import contextmanager
+from datetime import timedelta
 import fcntl
+import hashlib
 import json
 import os
+import sqlite3
 from pathlib import Path
 import tempfile
 from typing import Any
@@ -54,7 +57,11 @@ def legacy_disable_markers(canonical: str) -> list[Path]:
     root = paths.state_dir()
     if not root.is_dir():
         return []
-    return sorted(p for p in root.glob(f"DISABLE-{canonical}*") if p.exists() or p.is_symlink())
+    # Exactly DISABLE-<account> or DISABLE-<account>.off-*: never the prefix of another account.
+    exact = f"DISABLE-{canonical}"
+    return sorted(p for p in root.glob(exact + "*")
+                  if (p.name == exact or p.name.startswith(exact + ".off-"))
+                  and (p.exists() or p.is_symlink()))
 
 
 def _normalize_store(raw: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -193,12 +200,29 @@ def _resolve_field(canonical: str, flag: str) -> str:
     return field_name
 
 
-def _is_confirmed_value(value: Any) -> bool:
-    if isinstance(value, str):
-        return parse_iso(value) is not None
+def _is_confirmed_value(value: Any, valid_days: int | None = None) -> bool:
+    """A confirmation is a timestamp that is not in the future and, when `valid_days` is
+    given, not older than that many days (owner confirmations lapse: Amendments 2 #9)."""
     if isinstance(value, dict):
         return value.get("confirmed") is True
-    return False
+    if not isinstance(value, str):
+        return False
+    stamp = parse_iso(value)
+    if stamp is None:
+        return False
+    age = utc_now() - stamp
+    if age < timedelta(minutes=-5):
+        return False
+    return valid_days is None or age <= timedelta(days=valid_days)
+
+
+def _valid_days(loaded: dict[str, Any]) -> int:
+    return int(loaded["policy"]["confirmation_valid_days"])
+
+
+def confirmation_expiry(value: Any, loaded: dict[str, Any]) -> str | None:
+    stamp = parse_iso(value) if isinstance(value, str) else None
+    return format_iso(stamp + timedelta(days=_valid_days(loaded))) if stamp else None
 
 
 def confirm(name: str, flag: str, confirmed: bool = True, *, note: str = "") -> None:
@@ -235,10 +259,10 @@ def is_confirmed(name: str, flag: str, *, cfg: dict[str, Any] | None = None) -> 
     store = _read_store()
     entry = store.get(canonical, {})
     if field_name in entry:
-        return _is_confirmed_value(entry[field_name])
+        return _is_confirmed_value(entry[field_name], _valid_days(loaded))
     acct_cfg = loaded["accounts"][canonical]
     if field_name in acct_cfg:
-        return _is_confirmed_value(acct_cfg[field_name])
+        return _is_confirmed_value(acct_cfg[field_name], _valid_days(loaded))
     return False
 
 
@@ -251,12 +275,15 @@ def confirmations(name: str, *, cfg: dict[str, Any] | None = None) -> dict[str, 
     out: dict[str, Any] = {}
     for field_name in ("use_balance_confirmed_off", "fable_included_confirmed"):
         val = entry.get(field_name, acct_cfg.get(field_name))
-        if _is_confirmed_value(val):
-            out[field_name] = val
+        if val is None:
+            continue
+        valid = _is_confirmed_value(val, _valid_days(loaded))
+        out[field_name] = {"confirmed_at": val, "valid": valid,
+                           "expires_at": confirmation_expiry(val, loaded)}
     return out
 
 
-def status(name: str, *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+def status(name: str, *, cfg: dict[str, Any] | None = None, guard: bool = True) -> dict[str, Any]:
     loaded = cfg if cfg is not None else config.load()
     canonical = resolve_name(name, loaded)
     acct_cfg = loaded["accounts"][canonical]
@@ -275,10 +302,20 @@ def status(name: str, *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         enabled = bool(acct_cfg["enabled"])
         source = "config"
         updated_at = None
+    guard_ok, guard_reason = (None, "not evaluated")
+    if guard:
+        from . import budget  # budget imports this module
+        try:
+            guard_ok, guard_reason = budget.billing_guard(canonical, cfg=loaded)
+        except (OSError, ValueError) as exc:
+            guard_ok, guard_reason = False, str(exc)
     return {
         "account": canonical,
         "provider": acct_cfg["provider"],
         "enabled": enabled,
+        "guard_allows": guard_ok,
+        "guard_reason": guard_reason,
+        "would_start": bool(enabled and guard_ok),
         "source": source,
         "default_enabled": bool(acct_cfg["enabled"]),
         "updated_at": updated_at,
@@ -287,7 +324,74 @@ def status(name: str, *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     }
 
 
+def _opencode_data_dir() -> Path:
+    override = os.environ.get("AH_OPENCODE_DATA_DIR")
+    if override:
+        return Path(override).expanduser()
+    base = os.environ.get("XDG_DATA_HOME") or "~/.local/share"
+    return Path(base).expanduser() / "opencode"
+
+
+def _string_leaves(obj: Any):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for value in obj.values():
+            yield from _string_leaves(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from _string_leaves(value)
+
+
+def _opencode_candidates() -> list[str]:
+    """Every string opencode holds as a credential; only ever hashed, never returned to callers."""
+    data_dir = _opencode_data_dir()
+    found: list[str] = []
+    auth = data_dir / "auth.json"
+    try:
+        entry = json.loads(auth.read_text(encoding="utf-8")).get("opencode-go")
+        found.extend(_string_leaves(entry))
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        with sqlite3.connect(f"file:{data_dir / 'opencode.db'}?mode=ro", uri=True) as db:
+            for (value,) in db.execute("SELECT value FROM credential WHERE active=1"):
+                try:
+                    found.extend(_string_leaves(json.loads(value)))
+                except (TypeError, ValueError):
+                    if isinstance(value, str):
+                        found.append(value)
+    except sqlite3.Error:
+        pass
+    if os.environ.get("OPENCODE_API_KEY"):
+        found.append(os.environ["OPENCODE_API_KEY"])
+    return [value for value in found if value]
+
+
+def opencode_go_identity() -> str:
+    """Does opencode talk to Go with the same key the Keychain meter reads?
+
+    Compares SHA-256 digests inside this process and returns only `same`, `different`
+    or `unknown` (Keychain unreadable, or opencode holds no credential we can read).
+    """
+    from .meters.common import MeterError, read_keychain
+    try:
+        keychain = hashlib.sha256(read_keychain("opencode-go").encode()).digest()
+    except MeterError:
+        return "unknown"
+    digests = {hashlib.sha256(value.encode()).digest() for value in _opencode_candidates()}
+    if not digests:
+        return "unknown"
+    return "same" if keychain in digests else "different"
+
+
 def _handle(args) -> int:
+    if args.action == "identity":
+        if resolve_name(args.name) != "go":
+            raise ValueError("identity is only defined for the go account")
+        verdict = opencode_go_identity()
+        print(verdict)
+        return 0 if verdict == "same" else 1
     if args.action == "on":
         set_enabled(args.name, True)
         canonical = resolve_name(args.name)
@@ -330,7 +434,11 @@ def _handle(args) -> int:
         if info["legacy_markers"]:
             print("legacy_markers: " + ", ".join(info["legacy_markers"]))
         for key, val in sorted(info["confirmations"].items()):
-            print(f"confirmed: {key} at {val}")
+            state_word = "valid" if val["valid"] else "EXPIRED or invalid"
+            print(f"confirmed: {key} at {val['confirmed_at']} ({state_word}, until {val['expires_at']})")
+        verdict = "billing guard allows a start" if info["guard_allows"] else "billing guard DENIES a start"
+        print(f"guard: {verdict}: {info['guard_reason']}")
+        print(f"would start: {'yes' if info['would_start'] else 'no'}")
     return 0
 
 
@@ -340,6 +448,7 @@ def register(subparsers) -> None:
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("on")
     sub.add_parser("off")
+    sub.add_parser("identity", help="same|different|unknown: opencode key vs. the metered Go key")
     st = sub.add_parser("status")
     st.add_argument("--json", action="store_true")
     cnb = sub.add_parser("confirm-no-balance", help="confirm Go Use balance is off in Console")
