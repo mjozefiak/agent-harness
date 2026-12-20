@@ -6,7 +6,7 @@ import stat
 from pathlib import Path
 
 from . import config, locks, paths, reap
-from .wait import HcError, terminals
+from .wait import HcError, Terminals
 
 
 def _volume():
@@ -56,10 +56,12 @@ def _check(row, cfg, inventory, device):
 
 
 def _inventory():
+    view = Terminals()
     try:
-        return terminals()
+        view.inventory()
     except HcError:
         return None
+    return view
 
 
 def plan() -> dict:
@@ -104,7 +106,7 @@ def _remove(item, cfg, device):
         if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
             raise reap.Unsafe("build cache changed since validation")
         reap._no_pending_attempt(cache.parent)
-        reap._inactive(cache.parent, terminals())
+        reap._inactive(cache.parent, Terminals())
         shutil.rmtree(cache.name, dir_fd=fd)
     finally:
         os.close(fd)

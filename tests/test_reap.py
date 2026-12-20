@@ -1,16 +1,16 @@
 import json
 import os
+import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from ah import paths, reap, state
-from support import IsolatedTest
+from support import HcTest
 from test_done import attempt
-from test_wait import terminal
 
 
-class ReapFixture(IsolatedTest):
+class ReapFixture(HcTest):
     def setUp(self):
         super().setUp()
         self.checkout = self.root / "main checkout"
@@ -34,9 +34,12 @@ class ReapFixture(IsolatedTest):
         self.base_tip = "b" * 40
         self.ancestor = False
         self.merged = []
+        self.deinit_ran = False
 
+        self.real_run = subprocess.run
+        self.shared_config_origin = None
+        self.unpushed_submodule = ""
         self.external = self.enterContext(patch("ah.reap.subprocess.run", side_effect=self.git))
-        self.inventory = self.enterContext(patch("ah.reap.terminals", return_value=[]))
 
     def worktree(self, name):
         path = self.base / name
@@ -50,6 +53,8 @@ class ReapFixture(IsolatedTest):
         return path, run_id
 
     def git(self, command, **kwargs):
+        if command[0] == "hc":  # the fake hc on PATH is real code under test
+            return self.real_run(command, **kwargs)
         if command[0] == "gh":
             self.assertIn("--state", command)
             self.assertIn("merged", command)
@@ -66,8 +71,14 @@ class ReapFixture(IsolatedTest):
         elif args == ("rev-parse", "--symbolic-full-name", "@{u}"):
             stdout = self.upstream
             code = 0 if self.upstream else 128
+        elif args[0] == "rev-list" and "--branches" in args:
+            stdout = self.unpushed_submodule
         elif args[0] == "rev-list":
             stdout = self.unpushed
+        elif args == ("remote",):
+            stdout = "origin\n"
+        elif args == ("rev-parse", "--verify", "--quiet", "refs/stash"):
+            stdout, code = "", 1
         elif args == ("ls-files", "--stage", "-z"):
             stdout = self.submodule
         elif args == ("ls-files", "-z", "--", ".build"):
@@ -85,14 +96,18 @@ class ReapFixture(IsolatedTest):
             code = 0 if self.ancestor else 1
         elif args[:2] == ("submodule", "deinit"):
             self.assertEqual(args, ("submodule", "deinit", "--all"))
-            (self.path / "child" / ".git").unlink()
+            self.deinit_ran = True
+            shutil.rmtree(self.path / "child")
+            (self.path / "child").mkdir()
             stdout = ""
-        elif args[0:2] == ("config", "--local"):
-            code = 0 if self.shared_submodule_config else 1
-            stdout = "submodule.child.url\n" if self.shared_submodule_config else ""
+        elif args[:2] == ("config", "--show-origin"):
+            origin = (self.git_dir / "config.worktree") if not self.shared_submodule_config \
+                else (self.checkout / ".git" / "config")
+            stdout = f"file:{origin}\tsubmodule.child.url\n"
         elif args[:2] == ("worktree", "remove"):
             self.assertEqual(args, ("worktree", "remove", "--", str(self.path)))
             self.assertFalse((self.git_dir / "modules").exists())
+            self.assertFalse(any((self.path / "child" / n).exists() for n in (".git", "Sources")))
             stdout = ""
             code = self.removal_code
         else:
@@ -119,14 +134,13 @@ class ReapTests(ReapFixture):
         self.dirty = "?? file\n"
         self.assertIn("uncommitted", reap.plan()[0]["reason"])
         self.dirty = ""
-        self.inventory.return_value = [{"address": "t7", "state": "live", "cwd": str(self.checkout),
-                                        "foreground": {"cwd": str(self.path / "dir")}}]
+        self.hc.add("t7", cwd=str(self.checkout), foreground_cwd=str(self.path / "dir"))
         self.assertIn("live hc", reap.plan()[0]["reason"])
 
     def test_hc_failure_and_unowned_or_protected_paths_are_not_eligible(self):
-        self.inventory.side_effect = reap.HcError("no inventory")
+        self.hc.set(down=True)
         self.assertFalse(reap.plan()[0]["safe"])
-        self.inventory.side_effect = None
+        self.hc.set(down=False)
         self.registrations[self.path] = "different"
         self.assertIn("branch changed", reap.plan()[0]["reason"])
         forged = dict(action="remove-worktree", path=str(self.checkout), run_id=self.run_id, safe=True)
@@ -154,61 +168,103 @@ class ReapTests(ReapFixture):
         self.base_tip = self.tip
         self.assertFalse(reap.plan()[0]["safe"])
 
-    @patch("ah.reap.hc")
-    def test_terminals_need_own_label_and_report_retention(self, hc):
-        ended = attempt(self.root)
-        old_report = attempt(self.root)
-        recent_report = attempt(self.root)
+    def test_terminals_need_own_label_and_report_retention(self):
+        ended = attempt(self.root, terminal="t11")
+        old_report = attempt(self.root, terminal="t30")
+        recent_report = attempt(self.root, terminal="t13")
         state.mark_status(ended, "failed")
         state.mark_status(old_report, "reported")
         state.mark_status(recent_report, "reported")
         with state.transaction() as db:
             past = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
             db.execute("UPDATE attempts SET t_end=? WHERE attempt_id=?", (past, old_report))
-        old = terminal(old_report, "t30")
-        finished = dict(old, state="finished")
-        foreign = dict(terminal("unowned", "t2"), cwd=str(self.root),
-                       foreground={"cwd": str(self.root)})
-        recent = dict(terminal(recent_report, "t13"), cwd=str(self.root),
-                      foreground={"cwd": str(self.root)})
-        current = [foreign, recent, dict(old, cwd=str(self.root), foreground={"cwd": str(self.root)})]
-        self.inventory.return_value = current
+        self.hc.add("t30", attempt=old_report, cwd=str(self.root))
+        self.hc.add("t2", attempt="unowned", cwd=str(self.root))
+        self.hc.add("t13", attempt=recent_report, cwd=str(self.root))
         plan = [item for item in reap.plan() if item["action"] == "close-terminal"]
-        self.assertEqual(len(plan), 2)
+        self.assertEqual(len(plan), 2)  # the failed one and the old report; the recent report is kept
         self.assertFalse(next(item for item in plan if item["attempt_id"] == ended)["safe"])
-        self.inventory.side_effect = [current, [foreign, recent, finished]]
+        self.assertTrue(next(item for item in plan if item["attempt_id"] == old_report)["safe"])
         results = reap.apply(plan)
         self.assertEqual({item["result"] for item in results}, {"applied", "skipped"})
-        self.assertEqual([call.args for call in hc.call_args_list], [("kill", "t30"), ("rm", "t30")])
+        self.assertEqual([c[:2] for c in self.hc.calls if c[0] in ("kill", "rm")],
+                         [["kill", "t30"], ["rm", "t30"]])
+        self.assertEqual(sorted(self.hc.terminals), ["t13", "t2"])
 
-    def test_submodule_deinit_preserves_metadata_without_force(self):
+    def test_a_terminal_recorded_for_someone_else_is_never_closed(self):
+        mine = attempt(self.root, terminal="t30")
+        state.mark_status(mine, "failed")
+        self.hc.add("t30", attempt="another-attempt", cwd=str(self.root))
+        item, = [i for i in reap.plan() if i["action"] == "close-terminal"]
+        self.assertFalse(item["safe"])
+        self.assertIn("no owned terminal", item["reason"])
+
+    def test_planning_reads_each_terminal_once_and_tolerates_foreign_terminals_vanishing(self):
+        for i in range(6):
+            self.hc.add(f"t{50 + i}", cwd=str(self.root))
+        before = len(self.hc.called("get"))
+        self.assertTrue(reap.plan()[0]["safe"])
+        gets = [c for c in self.hc.called("get")][before:]
+        self.assertEqual(len(gets), len({tuple(c) for c in gets}))  # no repeats
+        # A terminal that closes between `ls` and `get` is not an error.
+        real = reap.Terminals.detail
+
+        def vanishing(view, address, timeout=10):
+            if address == "t50":
+                return None
+            return real(view, address, timeout)
+
+        with patch.object(reap.Terminals, "detail", vanishing):
+            self.assertTrue(reap.plan()[0]["safe"])
+
+    def make_submodule(self):
         self.submodule = "160000 1234 0\tchild\0"
         child = self.path / "child"
         child.mkdir()
         (child / ".git").write_text("gitdir: something")
+        (child / "Sources").mkdir()
         modules = self.git_dir / "modules"
         modules.mkdir()
         (modules / "retained").touch()
+        return child, modules
+
+    def test_submodule_with_worktree_local_config_is_deinited_not_archived(self):
+        child, modules = self.make_submodule()
+        self.shared_submodule_config = False
         result, = reap.apply(reap.plan())
         self.assertEqual(result["result"], "applied")
-        archives = list((self.checkout / ".git").glob("ah-reaped-submodules-*"))
-        self.assertEqual(len(archives), 1)
-        self.assertTrue((archives[0] / "modules" / "retained").exists())
-        commands = [call.args[0][4:] for call in self.external.call_args_list]
-        self.assertIn(["submodule", "deinit", "--all"], commands)
+        self.assertTrue(self.deinit_ran)
+        self.assertEqual(list((self.checkout / ".git").glob("ah-reaped-submodules-*")), [])
+        commands = [call.args[0][4:] for call in self.external.call_args_list if call.args[0][0] == "git"]
         self.assertFalse(any("--force" in cmd for cmd in commands))
+        self.assertFalse(modules.exists())
 
-    def test_submodule_restored_on_failed_removal_with_shared_config(self):
-        self.submodule = "160000 1234 0\tchild\0"
-        child = self.path / "child"
-        child.mkdir()
-        (child / ".git").write_text("gitdir: something")
-        modules = self.git_dir / "modules"
-        modules.mkdir()
+    def test_submodule_with_shared_config_is_cleared_in_place_without_touching_shared_config(self):
+        child, modules = self.make_submodule()
+        self.shared_submodule_config = True
+        result, = reap.apply(reap.plan())
+        self.assertEqual(result["result"], "applied")
+        self.assertFalse(self.deinit_ran)  # deinit would edit the protected checkout's config
+        self.assertEqual(list((self.checkout / ".git").glob("ah-reaped-submodules-*")), [])
+        self.assertEqual(list(self.checkout.rglob("config*")), [])
+
+    def test_submodule_with_unpushed_commits_or_local_content_keeps_the_worktree(self):
+        child, modules = self.make_submodule()
+        self.unpushed_submodule = "deadbeef\n"
+        item, = reap.plan()
+        self.assertFalse(item["safe"])
+        self.assertIn("unpushed", item["reason"])
+        result, = reap.apply([dict(item, safe=True)])
+        self.assertEqual(result["result"], "skipped")
+        self.assertTrue((child / ".git").exists() and (child / "Sources").exists() and modules.exists())
+        self.unpushed_submodule = ""
+        self.dirty = "?? scratch\n"
+        self.assertIn("uncommitted", reap.plan()[0]["reason"])
+
+    def test_failed_removal_after_clearing_submodules_leaves_an_owned_worktree(self):
+        child, modules = self.make_submodule()
         self.shared_submodule_config = True
         self.removal_code = 128
         result, = reap.apply(reap.plan())
         self.assertEqual(result["result"], "error")
-        self.assertTrue((child / ".git").exists())
-        self.assertTrue(modules.exists())
-        self.assertEqual(len(reap.owned_worktrees()), 1)
+        self.assertEqual(len(reap.owned_worktrees()), 1)  # still ours, to be retried

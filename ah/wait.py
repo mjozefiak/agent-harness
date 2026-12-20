@@ -6,7 +6,6 @@ import re
 import selectors
 import subprocess
 import time
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -23,6 +22,10 @@ class HcError(ValueError):
     """The terminal registry or a terminal operation was unavailable."""
 
 
+class NotFound(HcError):
+    """hc has no such terminal (it finished and was removed, or never existed)."""
+
+
 def is_address(value):
     return isinstance(value, str) and _ADDRESS.fullmatch(value) is not None
 
@@ -34,6 +37,12 @@ def hc(*args, timeout=10):
     except (OSError, subprocess.SubprocessError) as exc:
         raise HcError(f"hc {args[0]} unavailable") from exc
     if proc.returncode:
+        try:
+            kind = json.loads(proc.stdout)["error"]["kind"]
+        except (ValueError, KeyError, TypeError):
+            kind = None
+        if kind == "not_found":
+            raise NotFound(f"hc {args[0]}: no such terminal")
         raise HcError(f"hc {args[0]} failed (exit {proc.returncode})")
     return proc.stdout
 
@@ -45,22 +54,73 @@ def hc_json(*args, timeout=10):
         raise HcError(f"invalid hc {args[0]} response") from exc
 
 
-def terminals(timeout=10):
-    data = hc_json("ls", "--all", "--json", timeout=timeout)
+def _rows(data, what):
     rows = data.get("terminals") if isinstance(data, dict) else None
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-        raise HcError("invalid hc terminal inventory")
+        raise HcError(f"invalid hc {what}")
     return rows
 
 
-def owned_terminal(attempt_id, rows):
-    matches = [row for row in rows if isinstance(row.get("labels"), dict)
-               and row["labels"].get(ATTEMPT_LABEL) == attempt_id]
-    if not matches:
-        return None
-    if len(matches) != 1 or not is_address(matches[0].get("address")):
-        raise HcError(f"ambiguous hc ownership for {attempt_id}")
-    return matches[0]
+def terminals(timeout=10):
+    return _rows(hc_json("ls", "--all", "--json", timeout=timeout), "terminal inventory")
+
+
+class Terminals:
+    """Reads hc once per operation. `hc ls` has neither labels nor structured status.
+
+    The attempt's terminal address recorded in state.db is the source of truth;
+    `hc get` supplies the labels (ownership) and the structured status. The
+    ah.attempt label only recovers an address for an attempt stuck in `intent`.
+    A terminal that disappears meanwhile is "absent", never an error.
+    """
+
+    def __init__(self):
+        self._inventory = None
+        self._detail = {}
+
+    def inventory(self, timeout=10):
+        if self._inventory is None:
+            self._inventory = terminals(timeout=timeout)
+        return self._inventory
+
+    def detail(self, address, timeout=10):
+        if address not in self._detail:
+            try:
+                data = hc_json("get", "--json", address, timeout=timeout)
+            except NotFound:
+                data = None
+            else:
+                data = data.get("terminal", data) if isinstance(data, dict) else None
+                if not isinstance(data, dict) or not is_address(data.get("address")):
+                    raise HcError("invalid hc terminal")
+            self._detail[address] = data
+        return self._detail[address]
+
+    def owned(self, row, timeout=10):
+        """The hc terminal that carries this attempt's label, or None."""
+        attempt_id = row["attempt_id"]
+        address = row.get("terminal")
+        if not address:
+            found = _rows(hc_json("ls", "--all", "--json", "--label",
+                                  f"{ATTEMPT_LABEL}={attempt_id}", timeout=timeout), "terminal lookup")
+            if len(found) > 1:
+                raise HcError(f"ambiguous hc ownership for {attempt_id}")
+            if found:
+                address = found[0].get("address")
+            else:
+                # The terminal is named after the attempt. Ownership is still verified by label.
+                address = row["name"]
+        elif not is_address(address):
+            raise HcError(f"invalid recorded terminal for {attempt_id}")
+        detail = self.detail(address, timeout)
+        labels = detail.get("labels") if detail else None
+        if not isinstance(labels, dict) or labels.get(ATTEMPT_LABEL) != attempt_id:
+            return None
+        return detail
+
+
+def owned_terminal(row, view=None):
+    return (view or Terminals()).owned(row)
 
 
 def _status(terminal):
@@ -100,13 +160,16 @@ def _resolve(target):
     return list(dict.fromkeys(ids))
 
 
-def _snapshot(ids, inventory):
+def _snapshot(ids, view):
     result = []
     for attempt_id in ids:
-        terminal = owned_terminal(attempt_id, inventory)
         row = state.find_attempt(attempt_id)
         if row is None or row["attempt_id"] != attempt_id:
             raise ValueError(f"attempt disappeared: {attempt_id}")
+        try:
+            terminal = view.owned(row) if view is not None else None
+        except HcError:
+            terminal = None
         if terminal and row["status"] == "intent":
             try:
                 state.mark_launched(attempt_id, terminal["address"])
@@ -144,26 +207,39 @@ def _result(rows, mode):
     return None
 
 
-@contextmanager
-def _events(ids):
-    command = ["hc", "events", "--json"]
-    if len(ids) == 1:
-        command.extend(["--label", f"{ATTEMPT_LABEL}={ids[0]}"])
-    try:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL)
-    except OSError as exc:
-        raise HcError("hc events unavailable") from exc
-    try:
-        with process.stdout, selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
+class _Events:
+    """One `hc events` stream per attempt label, so unrelated terminals never wake us.
 
-            def wait_for_event(seconds):
-                if selector.select(seconds) and not os.read(process.stdout.fileno(), 65536):
-                    raise HcError("hc events stream ended")
+    A stream that ends (the hc daemon restarted) is reopened on the next wait; the
+    caller keeps polling SQLite in the meantime and gives up only at its timeout.
+    """
 
-            yield wait_for_event
-    finally:
+    _RETRY = 1.0
+    _MAX_STREAMS = 8
+
+    def __init__(self, ids):
+        self.ids = ids[: self._MAX_STREAMS]
+        self.selector = selectors.DefaultSelector()
+        self.processes = {}
+        self.retry_at = 0.0
+
+    def _open(self):
+        for attempt_id in self.ids:
+            if attempt_id in self.processes:
+                continue
+            try:
+                process = subprocess.Popen(
+                    ["hc", "events", "--json", "--label", f"{ATTEMPT_LABEL}={attempt_id}"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except OSError:
+                break
+            self.processes[attempt_id] = process
+            self.selector.register(process.stdout, selectors.EVENT_READ, attempt_id)
+
+    def _drop(self, attempt_id):
+        process = self.processes.pop(attempt_id)
+        self.selector.unregister(process.stdout)
+        process.stdout.close()
         if process.poll() is None:
             process.terminate()
             try:
@@ -171,6 +247,26 @@ def _events(ids):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+
+    def wake(self, seconds):
+        """Wait for an event, or `seconds`. Return True if the streams are healthy."""
+        if time.monotonic() >= self.retry_at and len(self.processes) < len(self.ids):
+            self._open()
+            self.retry_at = time.monotonic() + self._RETRY
+        if not self.processes:
+            time.sleep(min(seconds, self._RETRY))
+            return False
+        healthy = True
+        for key, _ in self.selector.select(seconds):
+            if not os.read(key.fileobj.fileno(), 65536):
+                self._drop(key.data)
+                healthy = False
+        return healthy
+
+    def close(self):
+        for attempt_id in list(self.processes):
+            self._drop(attempt_id)
+        self.selector.close()
 
 
 def wait(target: list[str] | str, mode: Literal["any", "all"],
@@ -186,38 +282,27 @@ def wait(target: list[str] | str, mode: Literal["any", "all"],
         return _CHECKPOINT if deadline is None else deadline - time.monotonic()
 
     def snapshot():
-        try:
-            inventory = terminals(timeout=min(10, max(0.1, remaining())) if timeout else 10)
-        except HcError:
-            result = _result(_snapshot(ids, []), mode)
-            if result is None:
-                if remaining() <= 0:
-                    raise TimeoutError("wait timed out") from None
-                raise
-            return result
-        return _result(_snapshot(ids, inventory), mode)
+        # hc being down is not fatal: SQLite still learns of reports from `ah done`.
+        return _result(_snapshot(ids, Terminals()), mode)
 
     result = snapshot()
     if result is not None:
         return result
     if remaining() <= 0:
         raise TimeoutError("wait timed out")
-    with _events(ids) as wake:
+    events = _Events(ids)
+    try:
         while True:
-            result = snapshot()
-            if result is not None:
-                return result
             seconds = remaining()
             if seconds <= 0:
                 raise TimeoutError("wait timed out")
             # A report can change SQLite without emitting an hc event.
-            try:
-                wake(min(seconds, _CHECKPOINT))
-            except HcError:
-                result = snapshot()
-                if result is not None:
-                    return result
-                raise
+            events.wake(min(seconds, _CHECKPOINT))
+            result = snapshot()
+            if result is not None:
+                return result
+    finally:
+        events.close()
 
 
 def _handle(args):

@@ -2,15 +2,15 @@
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
-import tempfile
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config, locks, paths, state
-from .wait import HcError, hc, hc_json, is_address, owned_terminal, terminals
+from .wait import HcError, Terminals, hc, is_address
 
 _WORKTREE = "remove-worktree"
 _TERMINAL = "close-terminal"
@@ -48,7 +48,7 @@ def _attempts(attempt_id=None):
     with _read_state() as db:
         if db is None:
             return []
-        rows = db.execute("""SELECT attempt_id, run_id, cwd, status, t_end FROM attempts
+        rows = db.execute("""SELECT attempt_id, run_id, name, cwd, status, t_end, terminal FROM attempts
                              WHERE (? IS NULL OR attempt_id=?) ORDER BY t_intent""",
                           (attempt_id, attempt_id))
         return [dict(row) for row in rows]
@@ -107,11 +107,15 @@ def worktree_location(row, repos):
     return path, checkout, branch, settings
 
 
-def _inactive(path, inventory):
+def _inactive(path, view):
     if Path.cwd().resolve().is_relative_to(path):
         raise Unsafe("current working directory uses this worktree")
-    if inventory is None:
+    if view is None:
         raise Unsafe("hc terminal inventory unavailable")
+    try:
+        inventory = view.inventory()
+    except HcError:
+        raise Unsafe("hc terminal inventory unavailable") from None
     for row in inventory:
         if row.get("state") == "finished":
             continue
@@ -119,11 +123,12 @@ def _inactive(path, inventory):
             raise Unsafe("unknown hc terminal state or address")
         detail = row
         if not (isinstance(row.get("foreground"), dict) and row["foreground"].get("cwd")):
-            detail = hc_json("get", "--json", row["address"])
-            if isinstance(detail, dict):
-                detail = detail.get("terminal", detail)
-            if not isinstance(detail, dict) or detail.get("address") != row["address"]:
-                raise Unsafe("cannot verify current hc terminal directory")
+            try:
+                detail = view.detail(row["address"])
+            except HcError:
+                raise Unsafe("cannot verify current hc terminal directory") from None
+            if detail is None:
+                continue  # A foreign terminal that closed meanwhile cannot use the worktree.
         foreground = detail.get("foreground") or {}
         if not isinstance(foreground, dict):
             raise Unsafe("invalid hc foreground directory")
@@ -165,10 +170,10 @@ def _eligible(row, path, checkout, branch, settings):
     raise Unsafe("merge unverified and run open")
 
 
-def _tree_checks(row, repos, inventory):
+def _tree_checks(row, repos, view):
     path, checkout, branch, settings = worktree_location(row, repos)
     _no_pending_attempt(path)
-    _inactive(path, inventory)
+    _inactive(path, view)
     if _git(path, *_STATUS).stdout:
         raise Unsafe("worktree has uncommitted changes")
     upstream = _git(path, "rev-parse", "--symbolic-full-name", "@{u}", allowed=(0, 128))
@@ -176,6 +181,7 @@ def _tree_checks(row, repos, inventory):
         raise Unsafe("no remote upstream")
     if _git(path, "rev-list", "--max-count=1", "@{u}..HEAD").stdout:
         raise Unsafe("worktree has unpushed commits")
+    _submodules(path)  # clean and fully pushed, or the worktree stays
     reason = _eligible(row, path, checkout, branch, settings)
     return path, checkout, reason
 
@@ -190,10 +196,13 @@ def _terminal_reason(row, grace):
     return None
 
 
-def _close_target(row, inventory):
-    if inventory is None:
+def _close_target(row, view):
+    if view is None:
         raise Unsafe("hc terminal inventory unavailable")
-    terminal = owned_terminal(row["attempt_id"], inventory)
+    try:
+        terminal = view.owned(row)
+    except HcError as exc:
+        raise Unsafe(str(exc)) from None
     if terminal is None:
         raise Unsafe("no owned terminal in hc")
     if terminal["address"] == os.environ.get("HC_TERMINAL_ID"):
@@ -210,16 +219,17 @@ def plan() -> list[dict]:
     attempts = [(row, reason) for row in _attempts() if (reason := _terminal_reason(row, grace))]
     if not trees and not attempts:
         return []
+    view = Terminals()
     try:
-        inventory = terminals()
+        view.inventory()
     except HcError:
-        inventory = None
+        view = None
     items = []
     for row, reason in attempts:
         item = dict(action=_TERMINAL, path=row["cwd"], run_id=row["run_id"],
                     attempt_id=row["attempt_id"])
         try:
-            terminal = _close_target(row, inventory)
+            terminal = _close_target(row, view)
             item.update(safe=True, reason=reason, terminal=terminal["address"])
         except (Unsafe, HcError) as exc:
             item.update(safe=False, reason=str(exc))
@@ -227,7 +237,7 @@ def plan() -> list[dict]:
     for row in trees:
         item = dict(action=_WORKTREE, path=row["path"], run_id=row["run_id"])
         try:
-            _, _, reason = _tree_checks(row, cfg["repos"], inventory)
+            _, _, reason = _tree_checks(row, cfg["repos"], view)
             item.update(safe=True, reason=reason)
         except (OSError, ValueError, RuntimeError) as exc:
             item.update(safe=False, reason=str(exc))
@@ -243,13 +253,16 @@ def _close(item, grace):
     reason = _terminal_reason(row, grace)
     if reason is None:
         raise Unsafe("attempt no longer eligible")
-    terminal = _close_target(row, terminals())
+    terminal = _close_target(row, Terminals())
     if terminal["address"] != item["terminal"]:
         raise Unsafe("owned terminal address changed")
     address = terminal["address"]
     if terminal["state"] == "live":
         hc("kill", address)
-        terminal = owned_terminal(row["attempt_id"], terminals())
+        try:
+            terminal = Terminals().owned(row)
+        except HcError as exc:
+            raise Unsafe(str(exc)) from None
         if terminal is None:
             return reason
         if terminal["address"] != address or terminal.get("state") != "finished":
@@ -259,6 +272,7 @@ def _close(item, grace):
 
 
 def _submodules(path):
+    """Initialized submodule checkouts. Each must be clean and fully pushed, else leave the worktree."""
     markers = []
     for line in _git(path, "ls-files", "--stage", "-z").stdout.split("\0"):
         if not line.startswith("160000 "):
@@ -270,12 +284,31 @@ def _submodules(path):
         if (child / ".git").exists():
             if child.is_mount() or _git(child, *_STATUS, "--ignored=matching").stdout:
                 raise Unsafe("submodule contains local content")
+            # Everything reachable locally must already exist on a remote: the
+            # data is destroyed with the checkout and never archived.
+            if (not _git(child, "remote").stdout.strip()
+                    or _git(child, "rev-list", "--max-count=1", "HEAD", "--branches", "--not", "--remotes").stdout
+                    or _git(child, "rev-parse", "--verify", "--quiet", "refs/stash", allowed=(0, 1)).returncode == 0):
+                raise Unsafe("submodule has unpushed commits or a stash")
             markers.append(child)
     return markers
 
 
-@contextmanager
-def _prepare_submodules(path, checkout, children):
+def _worktree_local_submodule_config(path, git_dir):
+    """True when every submodule setting lives in this worktree's own config file."""
+    output = _git(path, "config", "--show-origin", "--name-only", "--get-regexp",
+                  r"^submodule\..*\.", allowed=(0, 1)).stdout
+    origins = {line.split("\t", 1)[0] for line in output.splitlines() if line}
+    return bool(origins) and origins <= {f"file:{git_dir / 'config.worktree'}"}
+
+
+def _clear_submodules(path, checkout, children):
+    """Remove the submodule checkouts and repositories that block `git worktree remove`.
+
+    A submodule that is clean and fully pushed loses nothing: the remote keeps it.
+    Nothing is archived. `deinit` is used only when it cannot edit the config shared
+    with the protected checkout; otherwise the checkouts are deleted in place.
+    """
     git_dir = Path(_git(path, "rev-parse", "--absolute-git-dir").stdout.strip())
     common_dir = Path(_git(checkout, "rev-parse", "--path-format=absolute",
                            "--git-common-dir").stdout.strip())
@@ -283,45 +316,21 @@ def _prepare_submodules(path, checkout, children):
         raise Unsafe("cannot verify worktree Git metadata")
     modules = git_dir / "modules"
     if not children and not os.path.lexists(modules):
-        yield None
         return
-    if git_dir.resolve() != git_dir:
+    if not children:
+        raise Unsafe("submodule repositories without a verified checkout")
+    if git_dir.resolve() != git_dir or modules.is_symlink():
         raise Unsafe("worktree Git metadata is symlinked")
-    # Git refuses an unforced removal while its modules directory exists. Keep
-    # the repositories outside the soon-to-be-removed worktree metadata.
-    archive = Path(tempfile.mkdtemp(prefix="ah-reaped-submodules-", dir=common_dir))
-    moved = []
-    try:
-        if children:
-            shared = _git(path, "config", "--local", "--name-only", "--get-regexp",
-                          r"^submodule\..*\.", allowed=(0, 1))
-            if shared.returncode == 1 and all((child / ".git").is_file() for child in children):
-                _git(path, "submodule", "deinit", "--all", mutating=True)
-            else:
-                # deinit would edit the common config or reject old-form
-                # submodules. Move whole checkouts so these remain recoverable.
-                for child in children:
-                    dest = archive / "checkouts" / child.relative_to(path)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    child.rename(dest)
-                    moved.append((dest, child))
-                    child.mkdir()
-        if os.path.lexists(modules):
-            dest = archive / "modules"
-            modules.rename(dest)
-            moved.append((dest, modules))
-        yield archive if moved else None
-    except Exception:
-        if path.is_dir() and git_dir.is_dir():
-            for source, dest in reversed(moved):
-                if dest in children and dest.is_dir():
-                    dest.rmdir()  # Restore only over the empty placeholder.
-                if not os.path.lexists(dest):
-                    source.rename(dest)
-        raise
-    finally:
-        if not any(archive.iterdir()):
-            archive.rmdir()
+    if _worktree_local_submodule_config(path, git_dir) and all((c / ".git").is_file() for c in children):
+        _git(path, "submodule", "deinit", "--all", mutating=True)
+    else:
+        for child in children:
+            if child.is_symlink() or not child.is_dir():
+                raise Unsafe("submodule checkout changed")
+            shutil.rmtree(child)
+            child.mkdir()
+    if os.path.lexists(modules):
+        shutil.rmtree(modules)
 
 
 def _remove(item, repos):
@@ -329,16 +338,17 @@ def _remove(item, repos):
     if len(rows) != 1:
         raise Unsafe("worktree ownership changed")
     row = rows[0]
-    path, checkout, reason = _tree_checks(row, repos, terminals())
+    view = Terminals()
+    path, checkout, reason = _tree_checks(row, repos, view)
     children = _submodules(path)
-    with _prepare_submodules(path, checkout, children) as archive:
-        _, _, reason = _tree_checks(row, repos, terminals())
-        _git(checkout, "worktree", "remove", "--", str(path), mutating=True)
+    _clear_submodules(path, checkout, children)
+    _, _, reason = _tree_checks(row, repos, Terminals())
+    _git(checkout, "worktree", "remove", "--", str(path), mutating=True)
     with state.transaction() as db:
         db.execute("""UPDATE worktrees SET removed=?
                       WHERE path=? AND run_id=? AND removed IS NULL""",
                    (state.now(), str(path), row["run_id"]))
-    return reason if archive is None else f"{reason}, submodule archive: {archive}"
+    return reason
 
 
 def apply(plan: list[dict]) -> list[dict]:

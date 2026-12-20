@@ -11,7 +11,6 @@ class DiskTests(ReapFixture):
     def setUp(self):
         super().setUp()
         self.disk_usage = self.enterContext(patch("ah.disk.shutil.disk_usage", return_value=Space(1)))
-        self.enterContext(patch("ah.disk.terminals", return_value=[]))
 
     def cache(self, path, size=8192):
         cache = path / ".build"

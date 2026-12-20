@@ -1,4 +1,5 @@
 import fcntl
+import os
 import subprocess
 from unittest.mock import patch
 
@@ -15,7 +16,17 @@ class LockTests(IsolatedTest):
         self.assertTrue((self.root / "locks" / "build-2.lock").is_file())
         self.assertFalse((self.root / "locks" / "build-3.lock").exists())
         self.assertEqual(run.call_args.args[0], ["build-command"])
-        self.assertEqual(len(run.call_args.kwargs["pass_fds"]), 1)
+        # The child must not inherit the lock descriptor (a leaked fd would outlive the build).
+        self.assertNotIn("pass_fds", run.call_args.kwargs)
+        self.assertTrue(run.call_args.kwargs["close_fds"])
+
+    @patch("ah.locks.subprocess.run", return_value=subprocess.CompletedProcess([], 0))
+    def test_lock_file_records_pid_and_command_while_held(self, run):
+        seen = []
+        run.side_effect = lambda *a, **k: seen.append(
+            (self.root / "locks" / "build-1.lock").read_text()) or subprocess.CompletedProcess([], 0)
+        locks.run("build", "lintel", ["build-command", "--flag value"], 0)
+        self.assertRegex(seen[0], rf"^pid={os.getpid()} command=build-command '--flag value'")
 
     @patch("ah.locks._screen_locked", side_effect=[False, True])
     @patch("ah.locks.subprocess.run")

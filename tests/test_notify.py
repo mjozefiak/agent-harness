@@ -40,3 +40,53 @@ class NotifyTests(IsolatedTest):
         command = run.call_args.args[0]
         self.assertEqual(command[:2], ["osascript", "-e"])
         self.assertEqual(command[2], 'display notification "a\\\\b \\"c\\"" with title "⏸ QA \\"A\\""')
+
+
+class DigestAndRetryTests(IsolatedTest):
+    def queue(self, count=1, parent="t7"):
+        for i in range(count):
+            with state.transaction() as db:
+                db.execute("INSERT INTO notifications (key, kind, body, created, dedupe_key) VALUES (?,?,?,?,?)",
+                           (f"parent:{parent}", "report", f"DONE {i}", state.now(), f"d{i}"))
+
+    @patch("ah.notify._desktop", return_value=True)
+    def test_digest_is_read_without_acknowledging_until_asked(self, _):
+        self.assertFalse(notify.send("Info", "Work completed", "note", False))
+        first = notify.pending()
+        self.assertEqual([row["body"] for row in first], ["Work completed"])
+        self.assertEqual(notify.pending(), first)  # reading is not acknowledging
+        notify.acknowledge([row["dedupe_key"] for row in first])
+        self.assertEqual(notify.pending(), [])
+
+    def test_ack_flag_acknowledges_only_what_was_printed(self):
+        import contextlib
+        import io
+        from ah import cli
+        with patch("ah.notify._desktop", return_value=True):
+            notify.send("Info", "one", "n1", False)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["notify", "digest", "--ack"]), 0)
+        self.assertIn("one", out.getvalue())
+        with patch("ah.notify._desktop", return_value=True):
+            notify.send("Info", "two", "n2", False)
+        self.assertEqual([row["body"] for row in notify.pending()], ["two"])
+
+    @patch("ah.notify.hc_json", side_effect=notify.HcError("down"))
+    def test_retry_gives_up_after_the_try_limit(self, send):
+        self.queue()
+        for _ in range(notify.MAX_TRIES + 3):
+            notify.retry()
+        self.assertEqual(send.call_count, notify.MAX_TRIES)
+        self.assertEqual(notify.undelivered(), [])
+        report = notify.retry_report()
+        self.assertEqual(report["abandoned_total"], 1)
+
+    @patch("ah.notify.hc_json", side_effect=notify.NotFound("gone"))
+    def test_a_parent_address_that_no_longer_exists_is_abandoned_at_once(self, send):
+        self.queue(2)
+        self.assertEqual(notify.retry(), 0)
+        self.assertEqual(send.call_count, 2)  # each is tried once, then given up on, never retried
+        self.assertEqual(notify.retry(), 0)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(notify.undelivered(), [])

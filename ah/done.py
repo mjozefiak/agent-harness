@@ -1,10 +1,11 @@
 """Record a report durably before attempting to notify its parent."""
 import os
+import sys
 from dataclasses import asdict
 from pathlib import Path
 
 from . import ledger, locks, notify, state, usage
-from .wait import HcError, hc, owned_terminal, terminals
+from .wait import HcError, Terminals, hc
 
 _REPORT_STATES = {"completed": "reported", "blocked": "reported",
                   "failed": "failed", "abandoned": "abandoned"}
@@ -18,15 +19,12 @@ def _lookup(identifier):
 
 
 def _meter(account):
-    reader = getattr(usage, "read_all", None)
-    if reader is not None:
-        try:
-            meter = reader(fresh=False).get(account)
-            if meter is not None and meter.ok:
-                return asdict(meter)
-        except (ValueError, OSError):
-            pass
-    return None
+    """A fresh reading of the attempt's own account only: a cached one would give a 0 point delta."""
+    try:
+        meter = usage.read_account(account, fresh=True, allow_disabled=True)
+    except (ValueError, OSError):
+        return None
+    return asdict(meter) if meter.ok else None
 
 
 def _event_fields(row):
@@ -38,9 +36,9 @@ def _event(kind, fields):
                  and event["ev"] == kind and all(event[key] == value for key, value in fields.items())), None)
 
 
-def _close_finished(attempt_id):
+def _close_finished(row):
     try:
-        terminal = owned_terminal(attempt_id, terminals())
+        terminal = Terminals().owned(row)
         if terminal and terminal.get("state") == "finished":
             hc("rm", terminal["address"])
     except HcError:
@@ -71,11 +69,19 @@ def report(attempt_id: str, status: str, report_path: Path) -> None:
             if end.get("status") != status or end.get("report_path") != str(path):
                 raise ValueError("attempt already has a different report")
         else:
-            if row["status"] == "intent" and target == "reported":
-                terminal = owned_terminal(attempt_id, terminals())
-                if terminal is None:
-                    raise ValueError("attempt has no labeled terminal")
-                state.mark_launched(attempt_id, terminal["address"])
+            if row["status"] == "intent":
+                # The agent reporting proves the launch happened even if `ah launch`
+                # died before recording the terminal: accept the report, warn, and
+                # attach the terminal when the label lookup finds it.
+                try:
+                    terminal = Terminals().owned(row)
+                except HcError:
+                    terminal = None
+                if terminal is not None:
+                    state.mark_launched(attempt_id, terminal["address"])
+                else:
+                    print(f"ah: warning: attempt {attempt_id} has no recorded terminal; "
+                          "report accepted", file=sys.stderr)
             if row["t_end"] is None:
                 state.mark_status(attempt_id, target, outcome=status if status != "completed" else None,
                                   report_path=str(path), meter_after=meter)
@@ -89,7 +95,7 @@ def report(attempt_id: str, status: str, report_path: Path) -> None:
         body = f"DONE {attempt_id} {status} {single_line_path}"
         notify.queue_parent(row["parent_terminal"], body, key)
     notify.try_parent(key)
-    _close_finished(attempt_id)
+    _close_finished(_lookup(attempt_id))
 
 
 def adjudicate(attempt_id: str, outcome: str, *, review_rounds: int | None = None) -> None:

@@ -2,7 +2,9 @@
 import argparse
 import fcntl
 import math
+import os
 import re
+import shlex
 import subprocess
 import time
 from contextlib import ExitStack, contextmanager
@@ -90,13 +92,19 @@ def run(kind: str, repo: str, command: list[str], timeout: float = 3600,
         _check_screen()
     root = _directory()
     with ExitStack() as stack:
-        handles = [stack.enter_context((root / name).open("a")) for name in filenames]
+        handles = [stack.enter_context((root / name).open("a+")) for name in filenames]
         owner = _acquire(handles, timeout)
         if screen_required:
             _check_screen()
+        # For diagnosing a stuck slot: who holds it and what it runs.
+        owner.seek(0)
+        owner.truncate()
+        owner.write(f"pid={os.getpid()} command={shlex.join(command)[:300]}\n")
+        owner.flush()
         try:
-            # The command holds the slot if its wrapper is interrupted or killed.
-            code = subprocess.run(command, pass_fds=(owner.fileno(),)).returncode
+            # The descriptor is deliberately not inherited (close_fds, no pass_fds): a helper
+            # that outlives the command, such as a build daemon, must not pin the slot forever.
+            code = subprocess.run(command, close_fds=True).returncode
         except OSError as exc:
             raise ValueError("could not execute locked command") from exc
     return code if code >= 0 else 128 - code
