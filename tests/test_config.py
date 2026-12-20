@@ -21,6 +21,12 @@ class ConfigTests(IsolatedTest):
         self.assertEqual(models.normalize("haiku"), "claude-haiku-5-5")
         self.assertEqual(models.normalize("fable"), "claude-fable-5-2")
 
+    def test_no_profile_routes_to_fable_for_spec_or_sensitive_work(self):
+        cfg = config.load()
+        for profile in ("spec", "sensitive", "l0", "review"):
+            routes = cfg["profiles"].get(profile, [])
+            self.assertFalse([r for r in routes if "fable" in r["model"]], profile)
+
     def test_override(self):
         (self.root / "ah-local.toml").write_text(
             '[accounts.go]\nenabled=false\n[policy]\nretries_per_ticket=1\n'
