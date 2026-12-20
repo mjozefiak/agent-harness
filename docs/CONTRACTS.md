@@ -145,12 +145,14 @@ Use dataclasses with these public fields. Serialize Meter with asdict for storag
 
 ```python
 Window(used_percent: float, resets_at: str)
-Meter(windows: dict[str, Window], source: str, read_at: str, ok: bool, error: str | None)
+Meter(windows: dict[str, Window], source: str, read_at: str, ok: bool, error: str | None,
+      meta: dict[str, Any] = field(default_factory=dict))
 Decision(allowed: bool, reason: str, reservation: tuple[state.Reservation, ...],
-         meter_before: dict | None = None)
+         meter_before: dict | None = None, resume_at: str | None = None)
 usage.read_all(fresh: bool) -> dict[str, Meter]
 budget.billing_guard(account: str) -> tuple[bool, str]
-budget.check(account: str, model: str, profile: str, est_points: dict[str, float]) -> Decision
+budget.check(account: str, model: str, profile: str,
+             est_points: dict[str, float] | None = None, batch: bool = False) -> Decision
 account.set_enabled(name: str, enabled: bool) -> None
 ```
 
