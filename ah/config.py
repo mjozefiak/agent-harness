@@ -1,7 +1,9 @@
-"""Read and validate the TOML registry without probing clients or checkouts."""
+"""Read and validate the registry and local overrides without probing clients."""
+import json
 import math
 import re
 import tomllib
+from datetime import datetime
 from pathlib import Path
 
 from . import models, paths
@@ -35,7 +37,15 @@ def load(root: Path = paths.CONFIG) -> dict:
         local = _read(paths.state_dir() / "ah-local.toml")
     except FileNotFoundError:
         local = {}
+    policy = local.get("policy", {})
+    if isinstance(policy, dict):
+        for old, new in (("max_review_rounds", "review_rounds_max"),
+                         ("retries_per_ticket", "retry_budget_per_ticket")):
+            if old in policy:
+                _check(new not in policy, f"policy.{new} (also set as {old})")
+                policy[new] = policy.pop(old)
     _merge(cfg, local)
+    _account_overrides(cfg.get("accounts"))
     validate(cfg)
     return cfg
 
@@ -53,7 +63,37 @@ def _fields(obj, where, required, optional=None):
     for key, kind in schema.items():
         if key in required or key in obj:
             value = obj.get(key)
-            _check(type(value) is kind and (kind != str or value.strip()), f"{where}.{key}")
+            types = kind if isinstance(kind, tuple) else (kind,)
+            _check(type(value) in types and (kind != str or value.strip()), f"{where}.{key}")
+
+
+_CONFIRMATIONS = {"use_balance_confirmed_off": "go", "fable_included_confirmed": "anthropic"}
+
+
+def _account_overrides(accounts):
+    _check(isinstance(accounts, dict), "accounts")
+    for account in accounts.values():
+        _check(isinstance(account, dict) and _CONFIRMATIONS.keys().isdisjoint(account),
+               "account (owner confirmations belong in accounts.json)")
+    path = paths.state_dir() / "accounts.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except ValueError as exc:
+        raise ConfigError("invalid accounts.json") from exc
+
+    # W3 atomically replaces the whole file. Only project switch and confirmation
+    # values, never billing rules, paths or account definitions.
+    _check(isinstance(data, dict), "accounts.json")
+    fields = {"enabled": bool, **dict.fromkeys(_CONFIRMATIONS, str)}
+    metadata = {"updated_at": str, "verified_extra_usage_disabled": bool,
+                **{f"{key}_note": str for key in _CONFIRMATIONS}}
+    for name, entry in data.items():
+        _check(name in accounts, "accounts.json account")
+        _fields(entry, "accounts.json account", {}, fields | metadata)
+        for key in fields.keys() & entry.keys():
+            accounts[name][key] = entry[key]
 
 
 def _strings(items, where, allow_empty=False):
@@ -69,22 +109,33 @@ _METERS = {"anthropic": "anthropic_oauth", "go": "go_usage",
            "codex": "codex_rollout", "google": "agy_usage"}
 _BILLING = {"anthropic": {"extra_usage_enabled": False},
             "codex": {"has_credits": False},
-            "go": {"opencode_require_model": True, "use_balance": False},
+            "go": {"opencode_require_model": True, "requires_owner_confirmation": "use_balance_off"},
             "google": {"useG1Credits": False, "forbidden_env": ["GEMINI_API_KEY"]}}
+
+
+def _windows(provider):
+    return {"5h", "week", "month"} if provider == "go" else {"5h", "week"}
 
 
 def _account(name, a):
     where = f"accounts.{name}"
     _fields(a, where, dict(provider=str, enabled=bool, clients=list, windows=list,
-                           meter=str, billing=dict), dict(claude_config_dir=str))
+                           meter=str, billing=dict),
+            dict(claude_config_dir=str) | dict.fromkeys(_CONFIRMATIONS, str))
     provider = a["provider"]
     _check(provider in _CLIENTS, where + ".provider")
+    for key in _CONFIRMATIONS.keys() & a.keys():
+        stamp = a[key]
+        _check(provider == _CONFIRMATIONS[key] and stamp.endswith("Z"), f"{where}.{key}")
+        try:
+            datetime.fromisoformat(stamp)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {where}.{key}") from exc
     _check(a["meter"] == _METERS[provider], where + ".meter")
     for key in ("clients", "windows"):
         _strings(a[key], where + "." + key)
     _check(set(a["clients"]) <= _CLIENTS[provider], where + ".clients")
-    required = {"5h", "week", "month"} if provider == "go" else {"5h", "week"}
-    _check(set(a["windows"]) == required, where + ".windows")
+    _check(set(a["windows"]) == _windows(provider), where + ".windows")
     guards = _BILLING[provider]
     _fields(a["billing"], where + ".billing", {k: type(v) for k, v in guards.items()})
     _check(a["billing"] == guards, where + ".billing")
@@ -158,13 +209,28 @@ def _choices(cfg, key, profile, choices):
         _check(not route.get("skip_peak") or "peak" in m, f"{key} peak for {name}")
 
 
+def _budget(cfg):
+    budget = cfg["budget"]
+    _fields(budget, "budget", dict(default_reservation=dict, profile_factor=dict))
+    defaults = budget["default_reservation"]
+    _fields(defaults, "budget.default_reservation", dict.fromkeys(_CLIENTS, dict))
+    for provider, points in defaults.items():
+        where = "budget.default_reservation." + provider
+        _check(points.keys() == _windows(provider), where)
+        for window, value in points.items():
+            _check(_positive(value) and value <= 100, f"{where}.{window}")
+    for profile, factor in budget["profile_factor"].items():
+        _check(profile in cfg["profiles"] and _positive(factor), f"budget.profile_factor.{profile}")
+
+
 def validate(cfg: dict) -> None:
-    keys = "accounts models aliases policy profiles roles role_routes repos".split()
+    keys = "accounts models aliases policy budget profiles roles role_routes repos".split()
     _fields(cfg, "config", dict.fromkeys(keys, dict))
     for key in keys:
         _check(cfg[key] or key == "role_routes", key)
     for name, a in cfg["accounts"].items():
         _account(name, a)
+    _budget(cfg)
     for name, m in cfg["models"].items():
         _model(cfg, name, m)
     for alias, name in cfg["aliases"].items():
@@ -173,11 +239,18 @@ def validate(cfg: dict) -> None:
     policy = cfg["policy"]
     percentages = ["target_percent", "claude_owner_reserve_percent", "go_month_stop_percent"]
     _fields(policy, "policy", dict.fromkeys(percentages, int) | dict(
-        max_review_rounds=int, retries_per_ticket=int, anthropic_only=list,
+        pace_margin=(int, float), pace_relax_hours=(int, float),
+        disk_min_free_gb=int, notify_blocking_per_day=int,
+        review_rounds_max=int, retry_budget_per_ticket=int, anthropic_only=list,
         go_forbid_claude=bool, agy_only_gemini=bool))
     for key in percentages:
         _check(0 < policy[key] <= 100, "policy." + key)
-    _check(policy["max_review_rounds"] > 0 and policy["retries_per_ticket"] >= 0, "policy limits")
+    _check(0 <= policy["pace_margin"] <= 100, "policy.pace_margin")
+    _check(0 <= policy["pace_relax_hours"] < math.inf, "policy.pace_relax_hours")
+    for key in ("disk_min_free_gb", "review_rounds_max"):
+        _check(policy[key] > 0, "policy." + key)
+    for key in ("notify_blocking_per_day", "retry_budget_per_ticket"):
+        _check(policy[key] >= 0, "policy." + key)
     _check(policy["go_forbid_claude"] and policy["agy_only_gemini"], "policy guards")
     _strings(policy["anthropic_only"], "policy.anthropic_only")
     _check(set(policy["anthropic_only"]) <= cfg["roles"].keys() | cfg["profiles"].keys(),

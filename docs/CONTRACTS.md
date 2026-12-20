@@ -1,4 +1,4 @@
-# Block A integration contracts
+# Block A integration contracts — Amendments 1 applied
 
 W1 implements the shared APIs below. W2–W4 replace only their own stubs and
 add their own tests. The signatures in those sections are the interfaces to
@@ -29,10 +29,11 @@ Python callers receive exceptions or the explicit negative results below.
   `paths.database()`, `paths.ledger()` return Path and honor AH_STATE_DIR at call time.
 - `config.load(root: Path = paths.CONFIG) -> dict` reads providers, models,
   policy and repos/*.toml (keyed by stem), merges ah-local.toml recursively
-  and validates. Arrays replace whole arrays. Strings retain ~ until use.
+  and applies optional `$AH_STATE_DIR/accounts.json` last, then validates.
+  Arrays replace whole arrays. Strings retain ~ until use.
   `config.validate(cfg: dict) -> None` raises ConfigError(ValueError) on an
   invalid schema or reference. Missing required files raise OSError.
-- Top-level maps are accounts, models, aliases, policy, profiles, roles,
+- Top-level maps are accounts, models, aliases, policy, budget, profiles, roles,
   role_routes and repos. Account IDs select subscriptions, provider IDs
   select families (anthropic, go, codex, google). Client IDs select adapters.
   Account order for Anthropic is private then company, subject to enabled
@@ -53,9 +54,55 @@ Python callers receive exceptions or the explicit negative results below.
   a low/high range or "unknown". Units differ across providers. Fable's
   allowance is a sublimit. Unknown costs, message counts and dollar budgets
   cannot serve as point estimates. Peak hours are half-open UTC intervals,
-  ISO weekdays 1–7. Skip marked routes during peaks, otherwise apply the
-  multiplier once. Never route dominated models. Escalation-only models
+  ISO weekdays 1–7. W3 alone handles Go peak deferral and multiplication.
+  Never route dominated models. Escalation-only models
   require an explicit escalation. Review-extra supplements mandatory review.
+
+#### Account overrides
+
+W3 alone updates `accounts.json`. Hold an exclusive `flock` on
+`accounts.json.lock` across read, merge, temporary file write in the same
+directory and atomic `os.replace`. Preserve other entries. No component
+writes TOML. W1 reads one snapshot without writing a lock file. W2 reads
+account settings only through `config.load()`.
+
+The JSON object maps canonical account IDs directly to overrides.
+
+```json
+{
+  "anthropic-company": {"enabled": false},
+  "go": {"enabled": true, "use_balance_confirmed_off": "2026-12-20T13:00:00Z"}
+}
+```
+
+Only `enabled` (boolean) and dated confirmations (`use_balance_confirmed_off`
+for Go, `fable_included_confirmed` for Anthropic) overlay the corresponding
+`cfg["accounts"][id]` fields. Confirmations must come from JSON. W3 metadata
+(`updated_at`, `verified_extra_usage_disabled`, confirmation notes ending in
+`_note`) stays out of the config result. Invalid JSON, unknown accounts and
+attempts to override billing rules raise ConfigError.
+
+#### Policy and default estimates
+
+In `[policy]`, weekly pace allows elapsed percentage plus `pace_margin = 15`
+points. Relax this pace check when fewer than `pace_relax_hours = 12` hours
+remain. Hard caps still apply. Other defaults are `disk_min_free_gb = 25`,
+`notify_blocking_per_day = 3`, `review_rounds_max = 3` and
+`retry_budget_per_ticket = 3`. Local TOML overrides using `max_review_rounds`
+or `retries_per_ticket` map to the corresponding new names.
+
+Each `[budget.default_reservation.<provider>]` table lists positive percentage
+points for each window (calibration of 2026-12-20).
+
+| Provider | 5h | week | month |
+|---|---:|---:|---:|
+| anthropic | 5 | 1 | — |
+| codex | 10 | 2 | — |
+| google | 15 | 4 | — |
+| go | 5 | 2 | 1 |
+
+`[budget.profile_factor]` maps profile names to positive factors. Omitted
+profiles use 1.
 
 ### State
 
@@ -84,24 +131,31 @@ state.active_reservations(provider: str, account: str) -> list[dict]
 state.transaction() -> ContextManager[sqlite3.Connection]
 ```
 
-All connections initialize/migrate automatically. Use transaction() for short
+Create `state.db` and `ledger.jsonl` with mode 0600. All database connections
+initialize/migrate automatically. A path has at most one worktree owner
+with `removed IS NULL`. After removal the same run may reuse it with a new
+row. Retain the old row. Use transaction() for short
 SQL writes to worktrees, notifications, decisions and run status. It sets
 foreign keys, WAL, busy_timeout, Row results and BEGIN IMMEDIATE. No nested
 state calls, filesystem work, subprocesses or network inside it.
 
 record_intent creates a run when needed and returns a new attempt ID. An
-existing run must match task and repo. Persist the returned ID. Each call
-creates a distinct attempt, including repeated names. Lookups prefer exact
-ID, then newest name. For mutations check the exact ID. Rows include all
+existing run must match task and repo. Persist the returned ID. Under the
+same write lock, reject a name already active in any run with StateError.
+Active means intent, launched, running or reported. Reuse after a final
+status creates a new ID. find_attempt prefers an exact ID, then an active
+attempt by name, then the newest matching history row. For mutations use
+the resolved exact ID. Rows include all
 attempt columns plus task_id, repo and title. Meter snapshots round-trip as
 JSON dictionaries. The run owner manages runs.status separately.
 
 Use mark_launched to attach the terminal to intent. Continue through running,
 reported and accepted or rejected. A quick report can skip running. Failure
-or abandonment can close any active stage. Repeating the current status or
-the same terminal is a no-op. A report ends agent work (t_end) and stays
+or abandonment can close any active stage. Repeating the same terminal is
+a no-op. Repeating a status updates supplied metadata, preserving omitted
+fields and t_end. A report ends agent work (t_end) and stays
 active for adjudication. Reports and final states release all held windows
-atomically. Final states are immutable. Use outcome for finer distinctions
+atomically. Final statuses cannot transition. Use outcome for finer distinctions
 such as escalated. StateError(ValueError) signals invalid transitions, IDs
 or run conflicts. SQLite errors propagate, including duplicate held windows.
 
@@ -123,19 +177,23 @@ ledger.stats(since: str | None = None) -> list[dict]
 
 Send start after launch, end at report/failure, outcome at adjudication.
 Each event includes all three IDs. W1 supplies v=2 and t (override with
-the actual event time during recovery). Missing IDs, unknown event kinds
-and missing outcome on an outcome event raise ValueError. OSError indicates
+the actual event time during recovery). Missing IDs, unknown event kinds,
+missing status on end and missing outcome on an outcome event raise ValueError. OSError indicates
 uncertain persistence. JSON fields by producer follow.
 
 | Event | Producer fields |
 |---|---|
 | start | name, role, profile, provider, account, client, model, effort, terminal, harness, cli_version, meter_before |
-| end | status, report_path, meter_after, review_rounds, optional tokens_total |
+| end | status, outcome when known, report_path, meter_after, review_rounds, optional tokens_total |
 | outcome | outcome (accepted/rejected/failed/abandoned/escalated), review_rounds |
 
 Read tolerates legacy starts and damaged lines. Stats filter by start time,
 join v2 by all IDs, take the first event of each kind and count every v1
-line separately. Rows contain role, provider, model, starts, timed, seconds
+line separately. For failed, abandoned or blocked, append fills a missing
+end outcome from status. Stats count one result per attempt, preferring
+adjudication over the end outcome, then falling back to those statuses for
+older rows. A completed report alone implies no verdict.
+Rows contain role, provider, model, starts, timed, seconds
 (sum over complete pairs) and outcomes (counts). Reconcile missing events
 from state. SQLite, hc and ledger are separate durability boundaries.
 
@@ -150,7 +208,8 @@ Decision(allowed: bool, reason: str, reservation: tuple[state.Reservation, ...],
          meter_before: dict | None = None)
 usage.read_all(fresh: bool) -> dict[str, Meter]
 budget.billing_guard(account: str) -> tuple[bool, str]
-budget.check(account: str, model: str, profile: str, est_points: dict[str, float]) -> Decision
+budget.check(account: str, model: str, profile: str,
+             est_points: dict[str, float] | None = None, batch: bool = False) -> Decision
 account.set_enabled(name: str, enabled: bool) -> None
 ```
 
@@ -159,15 +218,32 @@ account.set_enabled(name: str, enabled: bool) -> None
   Missing, stale, invalid or rate-limited readings block launch. Use 5h,
   week, month per account plus required_window for the selected model.
   Convert Gemini remaining fraction to used percentage. Keep read_at tied
-  to the sample, including Codex rollouts.
+  to the sample, including Codex rollouts. For each account, budget.check
+  requires `read_at` strictly later than its last reservation release
+  (`max(reservations.released)`). Otherwise fetch a fresh reading and deny
+  if it still fails that test.
 - billing_guard returns False on uncertainty. Require the configured evidence
   for each account. Absent useG1Credits in valid settings is acceptable,
   true is forbidden. Verify the environment too. Check explicit opencode
-  model again at build time. Go Use balance is invisible to the meter,
-  so W3 needs an independent confirmation policy. Fable needs confirmed
-  inclusion in the plan in addition to its own window.
-- check takes a canonical model and per-window completion estimates. It calls
-  billing_guard, checks enabled, live readings, projected pace and holds.
+  model again at build time.
+- Go's meter cannot show “Use balance”. The configured
+  `requires_owner_confirmation = "use_balance_off"` requires the owner to
+  run `ah account go confirm-no-balance`. W3 records the UTC timestamp in
+  `accounts.json` as `go.use_balance_confirmed_off`. billing_guard denies Go
+  unless both the confirmation and a monthly reading below 98% are present.
+- Claude billing_guard reads the endpoint **without** `skip_spend=1`.
+  Require `extra_usage.is_enabled == false`. Fable stays off for spec and
+  sensitive, including overrides, until W3 verifies from `extra_usage` and
+  `limits[]` that Fable cannot charge credits. A stored confirmation alone
+  cannot enable it. Its 50% weekly allowance is a separate sublimit.
+- W3 owns estimates. For `est_points=None`, multiply each provider default
+  above by the profile factor. Explicit estimates supply unscaled per-window
+  points. W2 passes only `batch` for peak handling. W3 checks the canonical
+  model's UTC peak schedule in models.toml, defers Go batch work during a
+  peak and applies the multiplier exactly once for other work in that peak.
+  Every `Reservation.points` must be positive.
+- For the canonical model, check calls billing_guard and verifies enabled
+  status, live readings, projected pace and holds.
   Target 95%, Claude cap min(target, 100 − reserve) = 85% for 5h and week.
   Go refuses month usage or a projected total at or above 98%. Account for
   strict inequalities in the returned capacity. Denials return False,
@@ -175,8 +251,8 @@ account.set_enabled(name: str, enabled: bool) -> None
   the reading used. **No write here**. W2 passes the tuple unchanged to
   record_intent. On contention re-evaluate from a fresh reading.
 - set_enabled accepts stage24 as an alias for anthropic-company. Before
-  enabling it verify live extra_usage.is_enabled is false. Use a locked,
-  atomic local override preserving other settings. Never rename legacy
+  enabling it verify live extra_usage.is_enabled is false. Use the atomic
+  accounts.json protocol above. Never rename legacy
   marker files. Raise ValueError on refusal or unknown account.
 
 ## W2 — adapters, launch, worktree
@@ -184,7 +260,8 @@ account.set_enabled(name: str, enabled: bool) -> None
 ```python
 Spec(model: str, effort: str | None, prompt: str, cwd: Path, sandbox: str | None,
      permission: str | None, account: str, name: str)
-Command(argv: list[str], env: dict[str, str], cwd: Path, interactive: bool = True)
+Command(argv: list[str], env: dict[str, str], cwd: Path, interactive: bool = True,
+        unset_env: list[str] = field(default_factory=list))
 adapters.get(client: str) -> Adapter
 Adapter.build(spec: Spec) -> Command
 launch.launch(role: str, name: str, brief: Path, cwd: Path, overrides: dict) -> str
@@ -200,20 +277,39 @@ Run every agent interactively under hc, including reviewers.
 | claude | `claude --model MODEL [--effort LEVEL] "task"`, unset CLAUDE_CONFIG_DIR for private |
 | claude-go | same executable with Go config dir and explicit non-Claude model, no effort or advisor |
 | codex | `codex --no-daemon -m MODEL -c 'model_reasoning_effort="high"' -s SANDBOX -a never "task"` |
-| agy | `agy --model MODEL [--effort LEVEL] -i "task"`, Gemini only, suffix XOR flag, accept-edits mode for writes |
+| agy | `agy --dangerously-skip-permissions --model MODEL [--effort LEVEL] -i "task"`, Gemini only, suffix XOR flag |
 | opencode | `opencode mini -m opencode-go/MODEL --prompt "task"`, require configured route |
+
+Gemini agents need `--dangerously-skip-permissions` because `accept-edits`
+prompts for each shell command. Ignore transient `blocked (auth)` during
+the first ~15 seconds of startup. Act only if the block persists.
+
+`hc run` does not forward the caller's environment. W2 converts
+`Command.unset_env` and `Command.env` to an argv prefix **after** `--` in
+`hc run`, with each option, name and assignment passed as a separate argument.
+
+```text
+-- /usr/bin/env -u X -u Y K=V ... <program> ...
+```
+
+Always use `-u GEMINI_API_KEY` for agy and `-u CLAUDE_CONFIG_DIR` for
+private Claude. Set `CLAUDE_CONFIG_DIR=<configured directory>` explicitly
+for company and Go. Set `GH_CONFIG_DIR` and `PATH` using repo settings
+(including node_bin). Include `AH_ATTEMPT_ID=<id>` and the absolute
+`AH_STATE_DIR` for `ah done`.
 
 1. role accepts a profile or legacy name. Overrides may specify repo, task_id,
    run_id, parent_terminal, account, client, model, effort, sandbox, permission,
-   est_points. Reject unsupported overrides and bypasses. Resolve protected
+   est_points, batch. Reject unsupported overrides and bypasses. Resolve protected
    paths including symlinks and descendants, STOP, disabled accounts, role
    restrictions, ownership and existing live attempts before launch. Select
    ordered routes. Apply brief rules, trusted worktree setup and environment
    allowlist. Keep research read-only. Take appropriate build and QA locks.
-2. Call W3 check. On denial skip or raise LaunchError(ValueError) with reason.
+2. Call W3 check with optional est_points and batch (default true for routine
+   or a skip_peak route). On denial skip or raise LaunchError(ValueError) with reason.
    Call record_intent with the base SHA, parent, canonical route, meter_before
    and reservation. On CapacityError do not start a terminal.
-3. Run `hc run --bg --json --name NAME --cwd DIR --outlive-parent --label ah.attempt=ID -- ...`
+3. Run `hc run --bg --json --name NAME --cwd DIR --outlive-parent --label ah.attempt=ID -- /usr/bin/env ...`
    as a child of the orchestrator. Parse the terminal, call mark_launched,
    append start, return the attempt ID. Mark definite failures failed. If
    launch is uncertain or state/ledger fails after spawn, preserve the
@@ -226,6 +322,22 @@ Run every agent interactively under hc, including reviewers.
 
 ## W4 — reporting, waiting, cleanup, notification
 
+W4 implements this CLI. W2 includes it in `templates/brief-rules.md`.
+
+```text
+ah done [<attempt_id|name>] --status completed|blocked|failed --report <path>
+```
+
+Use `$AH_ATTEMPT_ID` when the positional argument is absent. Resolve the
+identifier with find_attempt and pass the exact ID to report. Use the
+submitted status in the ledger end event. Map it to state as follows.
+
+| Submitted status | State status | Outcome at report |
+|---|---|---|
+| completed | reported | unset until adjudication |
+| blocked | reported | blocked |
+| failed | failed | failed |
+
 ```python
 done.report(attempt_id: str, status: str, report_path: Path) -> None
 wait.wait(target: list[str] | str, mode: Literal["any", "all"],
@@ -235,7 +347,8 @@ reap.apply(plan: list[dict]) -> list[dict]
 notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
 ```
 
-- report validates the file and ID. Use reported, failed or abandoned.
+- report validates the file and ID. Internal recovery may also report
+  abandoned, which sets both status and outcome to abandoned.
   Capture meter_after when possible, mark_status, append end, inform the
   stored parent and close the finished terminal when safe. No default
   terminal. Persist notification failures for retry without redoing work.

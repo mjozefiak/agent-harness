@@ -13,8 +13,10 @@ The wrapper selects Python 3.11+ from /opt/homebrew/bin/python3 or PATH.
 It preserves the caller's working directory. Only the standard library is needed.
 
 AH_STATE_DIR defaults to ~/.lintel-agents. It holds state.db, ledger.jsonl and
-an optional ah-local.toml. Local tables merge recursively and arrays replace
-defaults. For example, use the following to disable Go locally.
+optional ah-local.toml and accounts.json. Local TOML tables merge recursively
+and arrays replace defaults. Account switches and dated confirmations in
+accounts.json take precedence. For example, to disable Go by default in
+ah-local.toml, use the following.
 
 ```toml
 [accounts.go]
@@ -33,8 +35,9 @@ ah ledger tail -n 10
 ah ledger stats --since 2026-12-01
 ```
 
-State commands initialize SQLite on first use. A repeated name selects the
-newest attempt. Active includes reported attempts awaiting a verdict.
+State commands initialize SQLite on first use. A name selects its active
+attempt or the newest match if none is active. Names remain reserved while
+reported attempts await a verdict.
 Ledger commands only read the log. Omit --since for all starts or specify an
 inclusive ISO date/time (UTC by default). SECONDS totals complete v2 pairs.
 The remaining commands are placeholders pending W2–W4.

@@ -2,11 +2,36 @@
 target_percent = 95
 claude_owner_reserve_percent = 15
 go_month_stop_percent = 98
-max_review_rounds = 3
-retries_per_ticket = 3
+pace_margin = 15
+pace_relax_hours = 12
+disk_min_free_gb = 25
+notify_blocking_per_day = 3
+review_rounds_max = 3
+retry_budget_per_ticket = 3
 anthropic_only = ["l0", "l0-orchestrator", "l1-orchestrator", "spec", "impl-ui", "review", "qa", "research-web", "routine-judge", "sensitive"]
 go_forbid_claude = true
 agy_only_gemini = true
+
+# Percentage points per window, calibrated 2026-12-20.
+[budget.default_reservation.anthropic]
+5h = 5
+week = 1
+
+[budget.default_reservation.codex]
+5h = 10
+week = 2
+
+[budget.default_reservation.google]
+5h = 15
+week = 4
+
+[budget.default_reservation.go]
+5h = 5
+week = 2
+month = 1
+
+[budget.profile_factor]
+# Unlisted profiles use a factor of 1.
 
 [roles]
 l0-orchestrator = "l0"
@@ -28,7 +53,8 @@ sensitive = "spec"
 # Routes are ordered. Apply the original role restrictions before selecting.
 [profiles]
 l0 = [{ model = "opus", effort = "high" }]
-spec = [{ model = "opus", effort = "high" }, { model = "fable", effort = "high" }]
+# Enable Fable for spec (including sensitive) only after W3 confirms no credit charges.
+spec = [{ model = "opus", effort = "high" }]
 worker-app = [
   { model = "deepseek-v4.1-flash", skip_peak = true },
   { model = "gemini-4-neon", effort = "medium" },

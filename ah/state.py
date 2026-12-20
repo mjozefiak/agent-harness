@@ -13,8 +13,9 @@ from . import paths
 
 ACTIVE = ("intent", "launched", "running", "reported")
 FINAL = ("accepted", "rejected", "failed", "abandoned")
+# Only mark_launched can attach a terminal and enter "launched".
 _TRANSITIONS = {
-    "intent": {"launched", "failed", "abandoned"},
+    "intent": {"failed", "abandoned"},
     "launched": {"running", "reported", "failed", "abandoned"},
     "running": {"reported", "failed", "abandoned"},
     "reported": set(FINAL),
@@ -55,7 +56,17 @@ _SCHEMA = (
         id INTEGER PRIMARY KEY, key TEXT, kind TEXT NOT NULL, body TEXT NOT NULL,
         created TEXT NOT NULL, delivered TEXT, dedupe_key TEXT UNIQUE)""",
 )
-_MIGRATIONS = (_SCHEMA,)
+# Only live ownership is unique. Keep every removed generation, even within a run.
+_WORKTREE_HISTORY = (
+    "ALTER TABLE worktrees RENAME TO worktrees_v1",
+    """CREATE TABLE worktrees (
+        path TEXT NOT NULL, repo TEXT NOT NULL, branch TEXT NOT NULL,
+        run_id TEXT NOT NULL REFERENCES runs, created TEXT NOT NULL, removed TEXT)""",
+    "INSERT INTO worktrees SELECT * FROM worktrees_v1",
+    "DROP TABLE worktrees_v1",
+    "CREATE UNIQUE INDEX owned_path ON worktrees(path) WHERE removed IS NULL",
+)
+_MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY)
 
 
 class StateError(ValueError):
@@ -103,6 +114,10 @@ def _migrate(db):
 def _connection():
     path = paths.database()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        path.touch(mode=0o600, exist_ok=False)
+    except FileExistsError:
+        pass
     with closing(sqlite3.connect(path, isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA busy_timeout = 10000")
@@ -165,6 +180,10 @@ def record_intent(*, task_id: str, repo: str, name: str, role: str, profile: str
                   reservation: Iterable[Reservation] = ()) -> str:
     attempt_id = "a_" + secrets.token_hex(8)
     with transaction() as db:
+        # BEGIN IMMEDIATE serializes the check and insert, including across runs.
+        if db.execute(f"SELECT 1 FROM attempts WHERE name=? AND status IN {ACTIVE}",
+                      (name,)).fetchone():
+            raise StateError(f"active attempt already named {name}")
         run_id = _run(db, task_id, repo, title or name, run_id)
         db.execute("""INSERT INTO attempts
             (attempt_id,run_id,name,role,profile,provider,account,client,model,effort,
@@ -202,11 +221,9 @@ def mark_status(attempt_id: str, status: str, *, outcome: str | None = None,
                 meter_after: dict | None = None) -> None:
     with transaction() as db:
         current = _attempt(db, attempt_id)["status"]
-        if status == current:
-            return
-        if status == "launched" or status not in _TRANSITIONS.get(current, ()):
+        if status != current and status not in _TRANSITIONS.get(current, ()):
             raise StateError(f"invalid transition {current} -> {status}")
-        end = now() if status == "reported" or status in FINAL else None
+        end = now() if status != current and (status == "reported" or status in FINAL) else None
         db.execute("""UPDATE attempts SET status=?, t_end=coalesce(t_end,?),
                       outcome=coalesce(?,outcome), report_path=coalesce(?,report_path),
                       review_rounds=coalesce(?,review_rounds), meter_after=coalesce(?,meter_after)
@@ -231,7 +248,8 @@ def find_attempt(identifier: str) -> dict | None:
     with _connection() as db:
         row = db.execute(_SELECT + " WHERE a.attempt_id=?", (identifier,)).fetchone()
         if row is None:
-            row = db.execute(_SELECT + " WHERE a.name=? ORDER BY a.rowid DESC LIMIT 1",
+            row = db.execute(_SELECT + f""" WHERE a.name=?
+                             ORDER BY a.status IN {ACTIVE} DESC, a.rowid DESC LIMIT 1""",
                              (identifier,)).fetchone()
         return _decode(row) if row else None
 

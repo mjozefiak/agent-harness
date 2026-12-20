@@ -1,9 +1,10 @@
 import json
+import os
 from pathlib import Path
 import shutil
 
 from ah import ledger, paths
-from support import IsolatedTest
+from tests.support import IsolatedTest
 
 IDS = dict(run_id="r", attempt_id="a", task_id="t")
 
@@ -15,6 +16,39 @@ def writer(barrier, i):
 
 
 class LedgerTests(IsolatedTest):
+    def test_private_ledger(self):
+        previous = os.umask(0)
+        try:
+            ledger.append("start", **IDS)
+        finally:
+            os.umask(previous)
+        self.assertEqual(paths.ledger().stat().st_mode & 0o777, 0o600)
+
+    def test_end_status_and_outcomes(self):
+        with self.assertRaises(ValueError):
+            ledger.append("end", **IDS)
+        for status in ("failed", "abandoned", "blocked", "completed", "reported"):
+            ids = {**IDS, "attempt_id": status}
+            ledger.append("start", **ids)
+            ledger.append("end", **ids, status=status)
+            event = list(ledger.read())[-1]
+            self.assertEqual(event["status"], status)
+            expected = status if status in ("failed", "abandoned", "blocked") else None
+            self.assertEqual(event.get("outcome"), expected)
+        self.assertEqual(ledger.stats()[0]["outcomes"], {"failed": 1, "abandoned": 1, "blocked": 1})
+
+    def test_legacy_end_and_adjudication(self):
+        for status in ("failed", "abandoned"):
+            ids = {**IDS, "attempt_id": status}
+            ledger.append("start", **ids)
+            with paths.ledger().open("a") as f:
+                f.write(json.dumps(dict(ids, ev="end", v=2, status=status)) + "\n")
+        ledger.append("start", **IDS)
+        ledger.append("end", **IDS, status="reported", outcome="blocked")
+        self.assertEqual(ledger.stats()[0]["outcomes"], {"failed": 1, "abandoned": 1, "blocked": 1})
+        ledger.append("outcome", **IDS, outcome="accepted")
+        self.assertEqual(ledger.stats()[0]["outcomes"], {"failed": 1, "abandoned": 1, "accepted": 1})
+
     def test_effort_suffix(self):
         paths.ledger().write_text('{"model":"gemini-4-carbon-high"}\n')
         ledger.append("start", **IDS, model="gemini-4-carbon-medium")
@@ -38,7 +72,7 @@ class LedgerTests(IsolatedTest):
         self.assertTrue({"sonnet", "opus"} <= {r.get("model") for r in rows})
         ledger.append("start", **IDS, t="2026-12-01T10:00:00Z", model="opus",
                       role="routine", provider="anthropic")
-        ledger.append("end", **IDS, t="2026-12-01T11:00:15+01:00")
+        ledger.append("end", **IDS, status="reported", t="2026-12-01T11:00:15+01:00")
         ledger.append("outcome", **IDS, outcome="accepted")
         ledger.append("outcome", **IDS, outcome="accepted")
         rows = list(ledger.read())

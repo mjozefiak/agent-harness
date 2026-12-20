@@ -23,7 +23,7 @@ clients = ["claude-go", "opencode"]
 windows = ["5h", "week", "month"]
 meter = "go_usage"
 claude_config_dir = "~/.claude-accounts/opencode-go"
-billing = { opencode_require_model = true, use_balance = false }
+billing = { opencode_require_model = true, requires_owner_confirmation = "use_balance_off" }
 
 [accounts.codex-plus]
 provider = "codex"

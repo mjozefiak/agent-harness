@@ -11,6 +11,7 @@ from .state import now
 
 _IDS = ("attempt_id", "run_id", "task_id")
 _EVENTS = ("start", "end", "outcome")
+_END_OUTCOMES = ("failed", "abandoned", "blocked")
 
 
 def _timestamp(value: str) -> datetime:
@@ -29,6 +30,12 @@ def append(ev: str, *, attempt_id: str, run_id: str, task_id: str, **fields) -> 
     if ev not in _EVENTS or not _valid_ids(event):
         raise ValueError("invalid event or missing attempt_id/run_id/task_id")
     _timestamp(event.setdefault("t", now()))
+    if ev == "end":
+        status = event.get("status")
+        if not isinstance(status, str) or not status.strip():
+            raise ValueError("end status required")
+        if status in _END_OUTCOMES and not event.get("outcome"):
+            event["outcome"] = status
     if ev == "outcome" and not event.get("outcome"):
         raise ValueError("outcome required")
     if event.get("model"):
@@ -38,7 +45,7 @@ def append(ev: str, *, attempt_id: str, run_id: str, task_id: str, **fields) -> 
     line = (json.dumps(event, allow_nan=False, separators=(",", ":")) + "\n").encode()
     path = paths.ledger()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with path.open("a+b") as f:
+    with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600), "a+b") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         # Keep a partial final line from swallowing the next event after a crash.
         if f.seek(0, 2):
@@ -122,7 +129,9 @@ def stats(since: str | None = None) -> list[dict]:
         if t and finish and finish >= t:
             row["seconds"] += (finish - t).total_seconds()
             row["timed"] += 1
-        outcome = (result or end or {}).get("outcome")
+        outcome = (result or {}).get("outcome") or (end or {}).get("outcome")
+        if not outcome and end and end.get("status") in _END_OUTCOMES:
+            outcome = end["status"]
         if isinstance(outcome, str) and outcome:
             row["outcomes"][outcome] += 1
     return [groups[key] for key in sorted(groups)]

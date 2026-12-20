@@ -2,7 +2,7 @@ import json
 import subprocess
 
 from ah import paths
-from support import IsolatedTest
+from tests.support import IsolatedTest
 
 
 class CliTests(IsolatedTest):

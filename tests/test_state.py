@@ -1,9 +1,10 @@
+import os
 import sqlite3
 from contextlib import closing
 
 from ah import paths, state
 from ah.state import Reservation
-from support import IsolatedTest
+from tests.support import IsolatedTest
 
 
 def intent(**overrides):
@@ -20,7 +21,23 @@ def compete(barrier, i):
         pass
 
 
+def compete_for_name(barrier, i):
+    barrier.wait()
+    try:
+        intent(task_id=str(i))
+    except state.StateError:
+        pass
+
+
 class StateTests(IsolatedTest):
+    def test_private_database(self):
+        previous = os.umask(0)
+        try:
+            state.init()
+        finally:
+            os.umask(previous)
+        self.assertEqual(paths.database().stat().st_mode & 0o777, 0o600)
+
     def test_migration(self):
         state.init()
         attempt = intent()
@@ -30,7 +47,7 @@ class StateTests(IsolatedTest):
             self.assertTrue(con.in_transaction)
             self.assertEqual(con.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertGreater(con.execute("PRAGMA busy_timeout").fetchone()[0], 0)
-            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 2)
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({"runs", "attempts", "reservations", "decisions", "worktrees",
                              "notifications"} <= tables)
@@ -39,6 +56,22 @@ class StateTests(IsolatedTest):
             con.execute("PRAGMA user_version = 999")
         with self.assertRaisesRegex(state.StateError, "999"):
             state.init()
+
+    def test_recreate_worktree_after_v1_migration(self):
+        insert = "INSERT INTO worktrees VALUES ('/tmp/w', 'app', ?, 'r', ?, NULL)"
+        with closing(sqlite3.connect(paths.database())) as con, con:
+            for statement in state._MIGRATIONS[0]:
+                con.execute(statement)
+            con.execute("PRAGMA user_version = 1")
+            con.execute("INSERT INTO runs VALUES ('r', 'T1', 'app', '', ?, 'active')", (state.now(),))
+            con.execute(insert, ("first", state.now()))
+        with state.transaction() as con:
+            with self.assertRaises(sqlite3.IntegrityError):
+                con.execute(insert, ("duplicate", state.now()))
+            con.execute("UPDATE worktrees SET removed=?", (state.now(),))
+            con.execute(insert, ("second", state.now()))
+            rows = con.execute("SELECT branch, removed IS NULL FROM worktrees ORDER BY branch")
+            self.assertEqual(list(map(tuple, rows)), [("first", 0), ("second", 1)])
 
     def test_flow_and_meters(self):
         before = {"5h": {"used_percent": 20}}
@@ -69,19 +102,58 @@ class StateTests(IsolatedTest):
         with self.assertRaises(state.StateError):
             state.mark_status(aid, "rejected")
 
+    def test_repeated_status_updates_only_supplied_metadata(self):
+        aid = intent()
+        state.mark_launched(aid, "t1")
+        state.mark_status(aid, "reported", report_path="/tmp/report")
+        end = state.find_attempt(aid)["t_end"]
+        state.mark_status(aid, "reported", meter_after={"week": 1}, review_rounds=2)
+        state.mark_status(aid, "reported", outcome="blocked")
+        row = state.find_attempt(aid)
+        self.assertEqual((row["report_path"], row["t_end"]), ("/tmp/report", end))
+        self.assertEqual((row["meter_after"], row["review_rounds"], row["outcome"]),
+                         ({"week": 1}, 2, "blocked"))
+        state.mark_status(aid, "failed")
+        state.mark_status(aid, "failed", review_rounds=3)
+        self.assertEqual(state.find_attempt(aid)["review_rounds"], 3)
+
+    def test_concurrent_name(self):
+        self.race(compete_for_name)
+        self.assertEqual(len(state.active_attempts()), 1)
+        with state.transaction() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM runs").fetchone()[0], 1)
+
     def test_name_reuse_and_run(self):
         run = state.create_run("T1", "app")
         first = intent(run_id=run)
+        with self.assertRaises(state.StateError):
+            intent(task_id="other")
+        state.mark_launched(first, "t1")
+        state.mark_status(first, "reported")
+        with self.assertRaises(state.StateError):
+            intent(run_id=run)
+        state.mark_status(first, "accepted")
         second = intent(run_id=run)
         self.assertNotEqual(first, second)
         self.assertEqual(state.find_attempt("work")["attempt_id"], second)
         self.assertEqual(len(state.attempts(run_id=run)), 2)
         self.assertIsNone(state.find_attempt("missing"))
         with self.assertRaises(state.StateError):
-            intent(run_id=run, task_id="other")
+            intent(run_id=run, task_id="other", name="other")
+
+    def test_active_name_beats_newer_historical_failure(self):
+        first = intent()
+        newer = intent(name="other")
+        state.mark_status(newer, "failed")
+        with state.transaction() as con:
+            con.execute("UPDATE attempts SET name='work' WHERE attempt_id=?", (newer,))
+        self.assertEqual(state.find_attempt("work")["attempt_id"], first)
+        self.assertEqual(state.find_attempt(newer)["status"], "failed")
+        state.mark_status(first, "abandoned")
+        self.assertEqual(state.find_attempt("work")["attempt_id"], newer)
 
     def test_single_reservation(self):
-        a, b = intent(), intent()
+        a, b = intent(), intent(name="other")
         request = Reservation("5h", 5, 5)
         state.reserve(a, request)
         with self.assertRaises(state.CapacityError):
@@ -96,7 +168,7 @@ class StateTests(IsolatedTest):
 
     def test_fractional_points(self):
         for points in (0.1, 0.2):
-            intent(reservation=[Reservation("week", points, 0.3)])
+            intent(name=str(points), reservation=[Reservation("week", points, 0.3)])
         with self.assertRaises(state.CapacityError):
             intent(reservation=[Reservation("week", 0.0001, 0.3)])
 
