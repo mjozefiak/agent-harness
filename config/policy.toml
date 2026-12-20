@@ -6,6 +6,7 @@ pace_margin = 15
 pace_relax_hours = 12
 disk_min_free_gb = 25
 notify_blocking_per_day = 3
+reported_terminal_grace_seconds = 86400
 review_rounds_max = 3
 retry_budget_per_ticket = 3
 anthropic_only = ["l0", "l0-orchestrator", "l1-orchestrator", "spec", "impl-ui", "review", "qa", "research-web", "routine-judge", "sensitive"]

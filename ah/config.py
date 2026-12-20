@@ -240,7 +240,7 @@ def validate(cfg: dict) -> None:
     percentages = ["target_percent", "claude_owner_reserve_percent", "go_month_stop_percent"]
     _fields(policy, "policy", dict.fromkeys(percentages, int) | dict(
         pace_margin=(int, float), pace_relax_hours=(int, float),
-        disk_min_free_gb=int, notify_blocking_per_day=int,
+        disk_min_free_gb=int, notify_blocking_per_day=int, reported_terminal_grace_seconds=int,
         review_rounds_max=int, retry_budget_per_ticket=int, anthropic_only=list,
         go_forbid_claude=bool, agy_only_gemini=bool))
     for key in percentages:
@@ -249,7 +249,7 @@ def validate(cfg: dict) -> None:
     _check(0 <= policy["pace_relax_hours"] < math.inf, "policy.pace_relax_hours")
     for key in ("disk_min_free_gb", "review_rounds_max"):
         _check(policy[key] > 0, "policy." + key)
-    for key in ("notify_blocking_per_day", "retry_budget_per_ticket"):
+    for key in ("notify_blocking_per_day", "retry_budget_per_ticket", "reported_terminal_grace_seconds"):
         _check(policy[key] >= 0, "policy." + key)
     _check(policy["go_forbid_claude"] and policy["agy_only_gemini"], "policy guards")
     _strings(policy["anthropic_only"], "policy.anthropic_only")

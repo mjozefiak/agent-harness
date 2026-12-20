@@ -351,31 +351,40 @@ submitted status in the ledger end event. Map it to state as follows.
 
 ```python
 done.report(attempt_id: str, status: str, report_path: Path) -> None
+done.adjudicate(attempt_id: str, outcome: str, *, review_rounds: int | None = None) -> None
 wait.wait(target: list[str] | str, mode: Literal["any", "all"],
           timeout: float | None = None) -> list[dict]
 reap.plan() -> list[dict]
 reap.apply(plan: list[dict]) -> list[dict]
+disk.plan() -> dict
+disk.apply(plan: dict) -> dict
 notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
 ```
 
-- report validates the file and ID. Internal recovery may also report
-  abandoned, which sets both status and outcome to abandoned.
-  Capture meter_after when possible, mark_status, append end, inform the
-  stored parent and close the finished terminal when safe. No default
-  terminal. Persist notification failures for retry without redoing work.
-  Final adjudication writes outcome once. Invalid input raises ValueError.
-- wait takes a list of IDs or a run ID string. Snapshot run membership,
-  reconcile state with hc labels after restarts, then return completed rows
-  (reported or final) when the mode is satisfied. Unknown or empty selection
-  raises ValueError. Raise TimeoutError on expiry. Missing child links alone
-  prove nothing about completion.
+- report validates the file and resolves the attempt through state. The CLI
+  defaults to AH_ATTEMPT_ID when its positional argument is omitted. Map
+  completed and blocked to reported, failed to failed, and abandoned
+  (Python only) to abandoned. Capture meter_after when possible, mark_status,
+  append end with the supplied report status, inform the stored parent and
+  remove the terminal record if it has already finished. Persist notification
+  failures for retry without redoing work. adjudicate records the final
+  verdict and appends its outcome once. Invalid input raises ValueError.
+- wait takes attempt IDs or `ah.attempt=ID` selectors, or one run ID string.
+  Snapshot membership, reconcile state with hc labels after restarts, and
+  return all selected rows with SQLite status and hc_status when any/all
+  attempts are reported or final. Return early for hc blocked (include a
+  screen excerpt), or hc error or finished before a durable report. Treat
+  Gemini's initial blocked/auth as startup for the first 15 seconds. Unknown
+  or empty selection raises ValueError. Raise TimeoutError on expiry.
 - plan is read-only. Each item carries action, path, run_id, reason and safe.
   apply rechecks ownership, protected roots, containment, git cleanliness,
   pushed commits, merge and terminal liveness. Skip on uncertainty. Return
   each item with result applied/skipped/error and reason. Record removed
-  after success. Only clean build caches in merged owned trees under disk
-  pressure (below 25 GB free).
+  after success. A closed run has `runs.status = 'closed'`. disk uses the
+  same ownership and liveness checks, accepts merged worktrees or closed runs,
+  and removes only untracked `.build/` directories while free space is below
+  policy. Its plan includes free_bytes, threshold_bytes and items by size.
 - send persists one notification per dedupe_key. True means delivered now,
-  False means duplicate or queued for digest. Only blocking notifications
-  interrupt, at most three daily. Retain undelivered entries. Storage errors
-  propagate. Never log secrets.
+  False means duplicate or held for retry or digest. Only blocking desktop
+  notifications interrupt, at most three per local day by default. Retain
+  undelivered entries. Storage errors propagate. Never log secrets.

@@ -85,6 +85,61 @@ When a run's result is uncertain, use the returned attempt ID to inspect
 `bin/lintel-launch-compat` accepts the legacy launcher flags and applies the
 configured W2 routing and budget policy.
 
+## Reports, cleanup and locks
+
+```sh
+ah done ATTEMPT_ID_OR_NAME --status completed --report ./report.md
+ah wait RUN_ID --mode all --timeout 120
+ah wait ATTEMPT_ID ah.attempt=OTHER_ATTEMPT_ID --mode any --timeout 30
+ah reap
+ah disk
+ah notify send "QA" "Approval requested" --dedupe-key lin-42-qa --blocking
+ah notify digest
+ah notify retry
+ah lock qa --repo lintel --timeout 0 -- ./run-qa
+ah lock build --repo lintel -- swift build
+```
+
+`ah done` also accepts `blocked` and `failed`. Omit the attempt argument
+inside a launched agent to use `AH_ATTEMPT_ID`. Reports go to the
+parent address recorded at launch. An unavailable parent leaves a queued
+notification. `ah wait` prints one JSON array with the current state of
+every selected attempt. In `all` mode it returns when every attempt has
+reported or reached a final SQLite state. A blocked terminal interrupts both
+modes and includes a short screen excerpt when readable. Gemini's startup
+authentication status has a 15-second grace period. A terminal error or
+exit without a report also returns early for inspection. A timeout exits with
+code 1.
+
+`ah reap` and `ah disk` display plans. Add `--apply` to recheck and
+execute eligible actions. Reap checks the worktree registry, local tracking
+refs, and live terminal directories. It can verify a squash merge using
+a merged PR into main at the same commit. A run marked `closed` also
+qualifies for merge eligibility. After closing a terminal, rerun the plan to
+see whether its former worktree is eligible. When needed, reap retains
+submodule repositories in an archive under the Git common directory and
+reports its path. Disk checks the volume containing the state directory and
+stops reclaiming `.build/` caches once the volume reaches the configured
+threshold.
+
+`ah notify digest` lists undelivered entries from SQLite as JSON.
+`ah notify retry` retries failed desktop deliveries and queued messages to
+stored parent addresses. Ordinary notices and alerts over the daily cap stay
+available in the digest. The build slots and QA lock share the legacy lock
+files under `AH_STATE_DIR/locks`. Use `--dry-run` to inspect the lock and
+screen status. QA checks the screen both before and after acquiring the lock
+when the repository requires it.
+
+Optional lifecycle overrides in `ah-local.toml`, with default values
+shown below.
+
+```toml
+[policy]
+disk_min_free_gb = 25
+notify_blocking_per_day = 3
+reported_terminal_grace_seconds = 86400
+```
+
 Run the suite with Python 3.11+ on PATH. Tests use temporary state directories.
 
 ```sh
