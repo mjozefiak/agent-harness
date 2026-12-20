@@ -1,3 +1,11 @@
+# Agent executables are started by absolute path, never resolved through the caller's PATH.
+# claude-go uses the claude executable with the Go config directory.
+[clients]
+claude = "~/.local/bin/claude"
+codex = "~/.local/bin/codex"
+agy = "~/.local/bin/agy"
+opencode = "/opt/homebrew/bin/opencode"
+
 [accounts.anthropic-private]
 provider = "anthropic"
 enabled = true
@@ -19,7 +27,10 @@ billing = { extra_usage_enabled = false }
 [accounts.go]
 provider = "go"
 enabled = true
-clients = ["claude-go", "opencode"]
+# opencode is off: `ah account go identity` reported `different` on 2026-12-20 (opencode holds
+# an OAuth login, not the Keychain key the meter reads), so its spend would not be metered.
+# Add "opencode" back only after the owner decides (Amendments 2 #11).
+clients = ["claude-go"]
 windows = ["5h", "week", "month"]
 meter = "go_usage"
 claude_config_dir = "~/.claude-accounts/opencode-go"

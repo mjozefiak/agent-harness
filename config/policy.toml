@@ -2,8 +2,20 @@
 target_percent = 95
 claude_owner_reserve_percent = 15
 go_month_stop_percent = 98
-pace_margin = 15
+# Daily allowance = (cap - used_at_day_start) / max(1, days to reset). One day may spend
+# up to pace_burst x the allowance; in the last pace_relax_hours only the cap counts.
+pace_burst = 1.5
 pace_relax_hours = 12
+pace_timezone = "Europe/Warsaw"
+# Codex meters come from rollouts that only Codex writes. Per 24 h of reading age the
+# week window gets this many extra points, since other clients may have used it since.
+codex_stale_margin = 5
+# Batch and skip_peak work cannot be paused, so a peak starting this soon already counts.
+peak_lookahead_minutes = 30
+# Owner confirmations (use-balance-off, fable-included) lapse after this many days.
+confirmation_valid_days = 30
+# PATH of every agent: the repo's node_bin followed by these. Never the caller's PATH.
+agent_path = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 disk_min_free_gb = 25
 notify_blocking_per_day = 3
 reported_terminal_grace_seconds = 86400

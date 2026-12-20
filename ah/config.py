@@ -5,6 +5,7 @@ import re
 import tomllib
 from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import models, paths
 
@@ -81,7 +82,8 @@ def _account_overrides(accounts):
     except FileNotFoundError:
         return
     except ValueError as exc:
-        raise ConfigError("invalid accounts.json") from exc
+        raise ConfigError(f"accounts.json is unreadable ({path}): fix it or restore the file; "
+                          "nothing can start until it parses") from exc
 
     # W3 atomically replaces the whole file. Only project switch and confirmation
     # values, never billing rules, paths or account definitions.
@@ -160,9 +162,11 @@ def _model(cfg, name, m):
     _check(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", name), where)
     _check(set(m["roles"]) <= cfg["profiles"].keys(), where + ".roles")
     provider = m["provider"]
-    for client in m["clients"]:
-        _check(any(a["provider"] == provider and client in a["clients"]
-                   for a in cfg["accounts"].values()), where + ".clients/provider")
+    # The registry lists what a model supports; accounts decide which clients may be used
+    # (opencode can be switched off per account), so one permitted client is enough.
+    _check(set(m["clients"]) <= _CLIENTS.get(provider, set()), where + ".clients/provider")
+    _check(any(a["provider"] == provider and set(m["clients"]) & set(a["clients"])
+               for a in cfg["accounts"].values()), where + ".clients/provider")
     if provider == "go":
         _check(not name.lower().startswith(("claude", "opus", "sonnet", "haiku", "fable")), where)
     if provider == "google":
@@ -224,12 +228,15 @@ def _budget(cfg):
 
 
 def validate(cfg: dict) -> None:
-    keys = "accounts models aliases policy budget profiles roles role_routes repos".split()
+    keys = "accounts clients models aliases policy budget profiles roles role_routes repos".split()
     _fields(cfg, "config", dict.fromkeys(keys, dict))
     for key in keys:
         _check(cfg[key] or key == "role_routes", key)
     for name, a in cfg["accounts"].items():
         _account(name, a)
+    _fields(cfg["clients"], "clients", dict.fromkeys(("claude", "codex", "agy", "opencode"), str))
+    for name, location in cfg["clients"].items():
+        _check(location.startswith(("/", "~/")), f"clients.{name}")
     _budget(cfg)
     for name, m in cfg["models"].items():
         _model(cfg, name, m)
@@ -239,13 +246,24 @@ def validate(cfg: dict) -> None:
     policy = cfg["policy"]
     percentages = ["target_percent", "claude_owner_reserve_percent", "go_month_stop_percent"]
     _fields(policy, "policy", dict.fromkeys(percentages, int) | dict(
-        pace_margin=(int, float), pace_relax_hours=(int, float),
+        pace_burst=(int, float), pace_relax_hours=(int, float), pace_timezone=str,
+        codex_stale_margin=(int, float), confirmation_valid_days=int, agent_path=list,
+        peak_lookahead_minutes=int,
         disk_min_free_gb=int, notify_blocking_per_day=int, reported_terminal_grace_seconds=int,
         review_rounds_max=int, retry_budget_per_ticket=int, anthropic_only=list,
         go_forbid_claude=bool, agy_only_gemini=bool))
     for key in percentages:
         _check(0 < policy[key] <= 100, "policy." + key)
-    _check(0 <= policy["pace_margin"] <= 100, "policy.pace_margin")
+    _check(1 <= policy["pace_burst"] <= 10, "policy.pace_burst")
+    _check(0 <= policy["codex_stale_margin"] <= 100, "policy.codex_stale_margin")
+    _check(policy["confirmation_valid_days"] > 0, "policy.confirmation_valid_days")
+    _check(0 <= policy["peak_lookahead_minutes"] <= 240, "policy.peak_lookahead_minutes")
+    try:
+        ZoneInfo(policy["pace_timezone"])
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        raise ConfigError("invalid or missing policy.pace_timezone") from None
+    _strings(policy["agent_path"], "policy.agent_path")
+    _check(all(p.startswith("/") for p in policy["agent_path"]), "policy.agent_path")
     _check(0 <= policy["pace_relax_hours"] < math.inf, "policy.pace_relax_hours")
     for key in ("disk_min_free_gb", "review_rounds_max"):
         _check(policy[key] > 0, "policy." + key)
