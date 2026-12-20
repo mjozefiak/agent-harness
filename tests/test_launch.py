@@ -1,0 +1,294 @@
+import contextlib
+import io
+import json
+import os
+import shlex
+import subprocess
+from dataclasses import dataclass
+from unittest.mock import patch
+
+from ah import cli, config, launch, ledger, paths, state
+from support import IsolatedTest
+
+
+@dataclass
+class Decision:
+    allowed: bool = True
+    reason: str = "ok"
+    reservation: tuple = (state.Reservation("5h", 1, 15),)
+    meter_before: dict | None = None
+
+
+class LaunchTests(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.cwd = self.root / "cwd with spaces"
+        self.cwd.mkdir()
+        self.brief = self.root / "brief with spaces.md"
+        self.brief.write_text("test prompt should not be read by the launcher")
+        env = patch.dict(os.environ, HOME=str(self.home), HC_TERMINAL_ID="t31p", UNRELATED_TOKEN="secret")
+        env.start()
+        self.addCleanup(env.stop)
+        budget = patch.object(launch.budget, "check", create=True,
+                              return_value=Decision(meter_before={"source": "test"}))
+        self.check_budget = budget.start()
+        self.addCleanup(budget.stop)
+        trust = patch.object(launch.trust, "prepare", return_value=True)
+        self.prepare = trust.start()
+        self.addCleanup(trust.stop)
+        version = patch.object(launch, "_client_version", return_value="1.2.3")
+        version.start()
+        self.addCleanup(version.stop)
+        hc = patch.object(launch, "_run_hc", side_effect=self.mock_hc)
+        self.hc = hc.start()
+        self.addCleanup(hc.stop)
+
+    def mock_hc(self, argv, timeout=30):
+        if argv[1] == "run":
+            attempt_id = next(x.split("=", 1)[1] for x in argv if x.startswith("ah.attempt="))
+            attempt = state.find_attempt(attempt_id)
+            self.assertEqual(attempt["status"], "intent")
+            self.assertEqual(state.active_reservations("anthropic", "anthropic-private")[0]["points"], 1)
+            return self.response(argv, {"terminal": {"address": "t1b"}})
+        self.fail(f"unexpected hc operation: {argv[1]}")
+
+    @staticmethod
+    def response(argv, obj=None, code=0, stderr=""):
+        return subprocess.CompletedProcess(argv, code, stdout=json.dumps(obj) if obj is not None else "",
+                                           stderr=stderr)
+
+    def start(self, role="routine", name="agent", **overrides):
+        return launch.launch(role, name, self.brief, self.cwd,
+                             {"model": "haiku", "effort": "low", "est_points": {"5h": 1}, **overrides})
+
+    def test_budget_intent_spawn_state_and_ledger_in_order(self):
+        attempt_id = self.start()
+        attempt = state.find_attempt(attempt_id)
+        self.assertEqual((attempt["status"], attempt["terminal"], attempt["parent_terminal"]),
+                         ("launched", "t1b", "t31p"))
+        self.assertEqual(attempt["meter_before"], {"source": "test"})
+        self.check_budget.assert_called_once_with("anthropic-private", "claude-haiku-5-5", "routine",
+                                                  est_points={"5h": 1}, batch=True)
+        command = self.hc.call_args.args[0]
+        self.assertIn("--outlive-parent", command)
+        self.assertIn("t31p", command)
+        self.assertIn("CLAUDE_CONFIG_DIR", command)
+        self.assertIn(f"ah.attempt={attempt_id}", command)
+        self.assertIn(f"AH_ATTEMPT_ID={attempt_id}", command)
+        self.assertIn(f"AH_STATE_DIR={paths.state_dir()}", command)
+        self.assertIn("client", attempt.keys())
+        self.assertNotIn("secret", " ".join(command))
+        self.assertNotIn("test prompt", paths.ledger().read_text())
+        self.assertIn("brief-rules.md", command[-1])
+        self.assertIn(str(self.brief), command[-1])
+        event, = ledger.read()
+        self.assertEqual((event["ev"], event["cli_version"]), ("start", "1.2.3"))
+        with self.assertRaisesRegex(launch.LaunchError, attempt_id):
+            self.start()
+        self.hc.assert_called_once()
+
+    def test_budget_denial_and_capacity_conflict_never_spawn(self):
+        self.check_budget.return_value = Decision(allowed=False, reason="weekly allowance reached")
+        with self.assertRaisesRegex(launch.LaunchError, "weekly allowance reached"):
+            self.start()
+        self.prepare.assert_not_called()
+        self.hc.assert_not_called()
+        self.assertFalse(state.attempts())
+        self.check_budget.return_value = Decision()
+        with patch.object(state, "record_intent", side_effect=state.CapacityError("race")):
+            with self.assertRaisesRegex(launch.LaunchError, "quota reservation changed"):
+                self.start()
+        self.hc.assert_not_called()
+
+    def test_definite_hc_failure_releases_reservation_and_sanitizes_error(self):
+        self.hc.side_effect = [
+            self.response([], code=1, stderr="SECRET"),
+            self.response([], {"terminals": []}),
+        ]
+        with self.assertRaisesRegex(launch.LaunchError, "hc launch failed") as err:
+            self.start()
+        self.assertNotIn("SECRET", str(err.exception))
+        self.assertEqual(state.attempts()[0]["status"], "failed")
+        self.assertEqual(state.active_reservations("anthropic", "anthropic-private"), [])
+        self.assertEqual([x["ev"] for x in ledger.read()], ["end"])
+
+    def test_missing_program_is_definite_failure(self):
+        self.hc.side_effect = FileNotFoundError("hc")
+        with self.assertRaisesRegex(launch.LaunchError, "hc launch failed"):
+            self.start()
+        self.assertEqual(state.attempts()[0]["status"], "failed")
+
+    def test_uncertain_launch_resolves_by_label_only(self):
+        self.hc.side_effect = [subprocess.TimeoutExpired("hc", 45),
+                               self.response([], {"terminals": [{"address": "t1ef"}]})]
+        attempt_id = self.start()
+        self.assertEqual(state.find_attempt(attempt_id)["terminal"], "t1ef")
+        self.assertEqual(self.hc.call_args.args[0],
+                         ["hc", "ls", "--all", "--json", "--label", f"ah.attempt={attempt_id}"])
+
+    def test_transport_failure_without_proven_result_keeps_intent(self):
+        self.hc.side_effect = [
+            self.response([], code=5, stderr='{"error":{"kind":"unavailable"}}'),
+            self.response([], {"terminals": []}),
+        ]
+        with self.assertRaisesRegex(launch.LaunchError, r"launch uncertain for a_"):
+            self.start()
+        attempt = state.attempts()[0]
+        self.assertEqual(attempt["status"], "intent")
+        self.assertTrue(state.active_reservations("anthropic", "anthropic-private"))
+        with self.assertRaisesRegex(launch.LaunchError, attempt["attempt_id"]):
+            self.start()
+
+    def test_ledger_io_error_retains_live_attempt(self):
+        with patch.object(ledger, "append", side_effect=OSError("cannot write")):
+            with self.assertRaisesRegex(launch.LaunchError, r"persist launch result for a_"):
+                self.start()
+        self.assertEqual(state.attempts()[0]["status"], "launched")
+
+    def test_blocked_trust_fallback_logs_action(self):
+        self.prepare.return_value = False
+        self.hc.side_effect = [
+            self.response([], {"address": "t2a"}),
+            self.response([], {"status": {"state": "blocked"}}),
+            subprocess.CompletedProcess([], 0, stdout="Do you trust this folder?\n❯ 1. Yes, I trust this folder\n",
+                                        stderr=""),
+            self.response([]),
+        ]
+        self.start()
+        self.assertEqual(self.hc.call_args.args[0], ["hc", "keys", "t2a", "enter"])
+        self.assertIs(next(ledger.read())["trust_fallback_accepted"], True)
+
+    def test_fallback_does_not_confirm_other_blocked_prompts(self):
+        self.hc.side_effect = [
+            self.response([], {"status": "blocked"}),
+            subprocess.CompletedProcess([], 0, stdout="Allow a shell command?\n❯ 1. Yes\n", stderr=""),
+        ]
+        self.assertFalse(launch._fallback_trust("t2a", "opencode"))
+        self.assertEqual(self.hc.call_count, 2)
+
+    def test_agy_trust_waits_for_persistent_blocked_status(self):
+        self.hc.side_effect = [
+            self.response([], {"status": "blocked"}),
+            self.response([], {"terminal": {"status": {"state": "working"}}}),
+        ]
+        with patch.object(launch.time, "sleep") as pause:
+            self.assertFalse(launch._fallback_trust("t2a", "agy"))
+        pause.assert_called_once_with(15)
+        self.assertEqual(self.hc.call_count, 2)
+
+    def test_stop_disabled_accounts_and_protected_symlink(self):
+        stop = self.home / ".lintel-agents/STOP"
+        stop.parent.mkdir()
+        stop.touch()
+        with self.assertRaisesRegex(launch.LaunchError, "STOP"):
+            self.start()
+        stop.unlink()
+        with self.assertRaisesRegex(launch.LaunchError, "account is disabled"):
+            self.start(account="anthropic-company")
+        with self.assertRaisesRegex(launch.LaunchError, "no compatible route"):
+            self.start(role="routine-judge", model="sonnet", client="opencode")
+        cfg = config.load()
+        main = self.root / "protected"
+        main.mkdir()
+        (main / "child").mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(main, target_is_directory=True)
+        cfg["repos"]["lintel"]["checkout"] = str(main)
+        with patch.object(config, "load", return_value=cfg):
+            with self.assertRaisesRegex(launch.LaunchError, "protected"):
+                launch.launch("routine", "agent", self.brief, alias / "child", {})
+        self.check_budget.assert_not_called()
+
+    def test_owned_worktree_carries_run_and_sha_and_enforces_single_writer(self):
+        cfg = config.load()
+        cfg["repos"]["lintel"]["worktree_base"] = str(self.root / "worktrees")
+        tree = self.root / "worktrees/task"
+        tree.mkdir(parents=True)
+        owner = state.create_run("task", "lintel")
+        with state.transaction() as db:
+            db.execute("INSERT INTO worktrees(path,repo,branch,run_id,created) VALUES(?,?,?,?,?)",
+                       (str(tree), "lintel", "task", owner, state.now()))
+        with patch.object(config, "load", return_value=cfg), patch.object(launch.worktree, "_git", return_value="ab123"):
+            with self.assertRaisesRegex(launch.LaunchError, "run does not own"):
+                launch.launch("impl", "work", self.brief, tree, {"run_id": "different", "model": "sonnet"})
+            attempt_id = launch.launch("impl", "work", self.brief, tree, {"model": "sonnet", "est_points": {"5h": 1}})
+            with self.assertRaisesRegex(launch.LaunchError, "task has a live writer"):
+                launch.launch("fix", "another", self.brief, tree, {"model": "sonnet"})
+        row = state.find_attempt(attempt_id)
+        self.assertEqual((row["base_sha"], row["run_id"], row["worktree"]), ("ab123", owner, str(tree)))
+
+    def test_dry_run_never_touches_state_trust_budget_ledger_or_hc(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = cli.main(["launch", "--profile", "routine", "--name", "agent", "--brief", str(self.brief),
+                           "--cwd", str(self.cwd), "--model", "haiku", "--effort", "low", "--dry-run"])
+        self.assertEqual(rc, 0)
+        argv = shlex.split(stdout.getvalue())
+        self.assertIn("ah.attempt=DRY-RUN", argv)
+        self.assertIn(str(self.cwd), argv)
+        self.assertFalse(paths.database().exists())
+        self.assertFalse(paths.ledger().exists())
+        self.assertFalse((paths.state_dir() / "dispatch.lock").exists())
+        self.prepare.assert_not_called()
+        self.hc.assert_not_called()
+        self.check_budget.assert_not_called()
+
+    def test_research_policy_and_gemini_suffix(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli.main(["launch", "--role", "research-code", "--name", "reader", "--brief", str(self.brief),
+                           "--cwd", str(self.cwd), "--model", "gemini-4-neon-low", "--dry-run"])
+        self.assertEqual(rc, 0)
+        argv = shlex.split(out.getvalue())
+        self.assertIn("gemini-4-neon-low", argv)
+        self.assertIn("plan", argv)
+        self.assertNotIn("--effort", argv)
+        with self.assertRaisesRegex(launch.LaunchError, "read-only"):
+            self.start(role="research", model="sonnet", client="claude", permission="bypassPermissions")
+
+    def test_dry_run_uses_the_configured_account_switch(self):
+        (self.root / "ah-local.toml").write_text("[accounts.anthropic-private]\nenabled=false\n")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = cli.main(["launch", "--role", "routine", "--name", "agent", "--brief", str(self.brief),
+                           "--cwd", str(self.cwd), "--model", "haiku", "--account", "anthropic-private",
+                           "--dry-run"])
+        self.assertEqual(rc, 1)
+        self.assertIn("account is disabled", err.getvalue())
+
+    def test_routes_only_forward_batch_hint_and_supplied_estimates(self):
+        cfg = config.load()
+        repo = cfg["repos"]["lintel"]
+        options = {"model": "deepseek-v4.1-flash", "client": "claude-go"}
+        route = next(launch._routes(cfg, repo, "routine", "routine", "name", self.brief, self.cwd,
+                                   options, (), {"5h": 1}))
+        self.assertEqual(route.estimates, {"5h": 1})
+        self.assertTrue(route.batch)
+        route = next(launch._routes(cfg, repo, "impl", "worker-app", "name", self.brief, self.cwd,
+                                   {**options, "model": "glm-5.3"}, (), None))
+        self.assertIsNone(route.estimates)
+        self.assertFalse(route.batch)
+
+    def test_build_and_shared_qa_slots_block_other_runs_before_budget(self):
+        cfg = config.load()
+        cfg["repos"]["lintel"]["build_slots"] = 1
+        root = self.root / "worktrees"
+        cfg["repos"]["lintel"]["worktree_base"] = str(root)
+        cfg["repos"]["lintel-web"]["worktree_base"] = str(root)
+        for repo, profile in (("lintel", "worker-app"), ("lintel-web", "qa")):
+            state.record_intent(task_id=repo, repo=repo, name=repo, role=profile, profile=profile,
+                                provider="anthropic", account="anthropic-private", client="claude",
+                                model="claude-sonnet-5-5", cwd=str(self.cwd))
+        owner = state.create_run("new", "lintel")
+        tree = root / "new"
+        tree.mkdir(parents=True)
+        with state.transaction() as db:
+            db.execute("INSERT INTO worktrees(path,repo,branch,run_id,created) VALUES(?,?,?,?,?)",
+                       (str(tree), "lintel", "new", owner, state.now()))
+        with patch.object(config, "load", return_value=cfg):
+            with self.assertRaisesRegex(launch.LaunchError, "build slots"):
+                launch.launch("impl", "new", self.brief, tree, {})
+            with self.assertRaisesRegex(launch.LaunchError, "QA slot"):
+                launch.launch("qa", "new", self.brief, tree, {})
+        self.check_budget.assert_not_called()

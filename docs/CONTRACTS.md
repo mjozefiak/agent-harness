@@ -183,12 +183,14 @@ account.set_enabled(name: str, enabled: bool) -> None
 
 ```python
 Spec(model: str, effort: str | None, prompt: str, cwd: Path, sandbox: str | None,
-     permission: str | None, account: str, name: str)
-Command(argv: list[str], env: dict[str, str], cwd: Path, interactive: bool = True)
+     permission: str | None, account: str, name: str, advisor: str | None = None,
+     add_dirs: tuple[Path, ...] = (), orchestrator: bool = False)
+Command(argv: list[str], env: dict[str, str], cwd: Path, interactive: bool = True,
+        unset_env: list[str] = [])
 adapters.get(client: str) -> Adapter
 Adapter.build(spec: Spec) -> Command
 launch.launch(role: str, name: str, brief: Path, cwd: Path, overrides: dict) -> str
-worktree.new(repo: str, branch: str, *, run_id: str | None = None) -> Path
+worktree.new(repo: str, branch: str, base: str = "origin/main", *, run_id: str | None = None) -> Path
 ```
 
 Adapters only build commands. Reject invalid client/model/effort/permission
@@ -200,16 +202,24 @@ Run every agent interactively under hc, including reviewers.
 | claude | `claude --model MODEL [--effort LEVEL] "task"`, unset CLAUDE_CONFIG_DIR for private |
 | claude-go | same executable with Go config dir and explicit non-Claude model, no effort or advisor |
 | codex | `codex --no-daemon -m MODEL -c 'model_reasoning_effort="high"' -s SANDBOX -a never "task"` |
-| agy | `agy --model MODEL [--effort LEVEL] -i "task"`, Gemini only, suffix XOR flag, accept-edits mode for writes |
+| agy | `agy --model MODEL [--effort LEVEL] -i "task"`, Gemini only, suffix XOR flag, `--dangerously-skip-permissions` for agent sessions and plan mode for research |
 | opencode | `opencode mini -m opencode-go/MODEL --prompt "task"`, require configured route |
 
 1. role accepts a profile or legacy name. Overrides may specify repo, task_id,
    run_id, parent_terminal, account, client, model, effort, sandbox, permission,
-   est_points. Reject unsupported overrides and bypasses. Resolve protected
+   est_points, advisor, add_dirs, escalation, batch. An advisor is available for Anthropic
+   Claude. add_dirs is available for Codex. escalation requires an explicit model
+   allowed for the profile. W2 passes the optional estimates and batch flag to W3.
+   W3 owns default reservations and peak policy. W2 reads account switches
+   through config.load(). Reject unsupported overrides and bypasses. Resolve protected
    paths including symlinks and descendants, STOP, disabled accounts, role
    restrictions, ownership and existing live attempts before launch. Select
    ordered routes. Apply brief rules, trusted worktree setup and environment
-   allowlist. Keep research read-only. Take appropriate build and QA locks.
+   allowlist, including AH_ATTEMPT_ID and AH_STATE_DIR for reporting.
+   Keep research read-only. Take appropriate build and QA locks.
+   The W2 launcher serializes validation and intent recording in the state
+   directory. Active intents and launches hold writer slots per repository
+   and QA slots per configured lock name within that state directory.
 2. Call W3 check. On denial skip or raise LaunchError(ValueError) with reason.
    Call record_intent with the base SHA, parent, canonical route, meter_before
    and reservation. On CapacityError do not start a terminal.
@@ -218,8 +228,9 @@ Run every agent interactively under hc, including reviewers.
    append start, return the attempt ID. Mark definite failures failed. If
    launch is uncertain or state/ledger fails after spawn, preserve the
    attempt and reconcile by label before any retry. Surface the attempt ID.
-4. worktree.new uses the configured checkout and base, initializes recursive
-   submodules when enabled, and records path, repo, branch, run_id and created
+4. worktree.new uses the configured checkout and worktree directory, defaults
+   to the origin/main ref, initializes recursive submodules when enabled,
+   and records path, repo, branch, run_id and created
    in worktrees. Pass the owning run for launches. For a standalone call
    create a run for the branch. Reject path escapes and conflicting owners.
    Report failures with ValueError or OSError, retaining evidence for recovery.
