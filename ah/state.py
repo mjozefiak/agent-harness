@@ -1,0 +1,310 @@
+"""Transactional local state. No connection or filesystem access at import time."""
+import json
+import secrets
+import sqlite3
+import time
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Iterable
+
+from . import paths
+
+ACTIVE = ("intent", "launched", "running", "reported")
+FINAL = ("accepted", "rejected", "failed", "abandoned")
+# Only mark_launched can attach a terminal and enter "launched".
+_TRANSITIONS = {
+    "intent": {"failed", "abandoned"},
+    "launched": {"running", "reported", "failed", "abandoned"},
+    "running": {"reported", "failed", "abandoned"},
+    "reported": set(FINAL),
+}
+_SCHEMA = (
+    """CREATE TABLE runs (
+        run_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, repo TEXT NOT NULL,
+        title TEXT NOT NULL, created TEXT NOT NULL, status TEXT NOT NULL)""",
+    f"""CREATE TABLE attempts (
+        attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs,
+        name TEXT NOT NULL, role TEXT NOT NULL, profile TEXT NOT NULL,
+        provider TEXT NOT NULL, account TEXT NOT NULL, client TEXT NOT NULL,
+        model TEXT NOT NULL, effort TEXT, terminal TEXT, parent_terminal TEXT,
+        cwd TEXT NOT NULL, worktree TEXT, base_sha TEXT, brief TEXT, report_path TEXT,
+        status TEXT NOT NULL CHECK(status IN {ACTIVE + FINAL}),
+        t_intent TEXT NOT NULL, t_launch TEXT, t_end TEXT, outcome TEXT,
+        review_rounds INTEGER NOT NULL DEFAULT 0 CHECK(review_rounds >= 0),
+        meter_before TEXT, meter_after TEXT)""",
+    "CREATE INDEX attempts_run ON attempts(run_id)",
+    "CREATE INDEX attempts_name ON attempts(name)",
+    """CREATE TABLE reservations (
+        id INTEGER PRIMARY KEY, attempt_id TEXT NOT NULL REFERENCES attempts,
+        provider TEXT NOT NULL, account TEXT NOT NULL, window TEXT NOT NULL,
+        points REAL NOT NULL CHECK(points > 0), created TEXT NOT NULL, released TEXT)""",
+    """CREATE UNIQUE INDEX held_window ON reservations(attempt_id, window)
+       WHERE released IS NULL""",
+    """CREATE INDEX held_account ON reservations(provider, account, window)
+       WHERE released IS NULL""",
+    """CREATE TABLE worktrees (
+        path TEXT NOT NULL, repo TEXT NOT NULL, branch TEXT NOT NULL,
+        run_id TEXT NOT NULL REFERENCES runs, created TEXT NOT NULL, removed TEXT,
+        PRIMARY KEY(path, run_id))""",
+    "CREATE UNIQUE INDEX owned_path ON worktrees(path) WHERE removed IS NULL",
+    """CREATE TABLE decisions (
+        id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, question TEXT NOT NULL,
+        answer TEXT, spec_revision TEXT, asked TEXT NOT NULL, answered TEXT, source TEXT)""",
+    """CREATE TABLE notifications (
+        id INTEGER PRIMARY KEY, key TEXT, kind TEXT NOT NULL, body TEXT NOT NULL,
+        created TEXT NOT NULL, delivered TEXT, dedupe_key TEXT UNIQUE)""",
+)
+# Only live ownership is unique. Keep every removed generation, even within a run.
+_WORKTREE_HISTORY = (
+    "ALTER TABLE worktrees RENAME TO worktrees_v1",
+    """CREATE TABLE worktrees (
+        path TEXT NOT NULL, repo TEXT NOT NULL, branch TEXT NOT NULL,
+        run_id TEXT NOT NULL REFERENCES runs, created TEXT NOT NULL, removed TEXT)""",
+    "INSERT INTO worktrees SELECT * FROM worktrees_v1",
+    "DROP TABLE worktrees_v1",
+    "CREATE UNIQUE INDEX owned_path ON worktrees(path) WHERE removed IS NULL",
+)
+_MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY)
+
+
+class StateError(ValueError):
+    """Unknown attempt, invalid transition or inconsistent run metadata."""
+
+
+class CapacityError(StateError):
+    """The available quota changed before the reservation could be committed."""
+
+
+@dataclass(frozen=True)
+class Reservation:
+    window: str
+    points: float
+    capacity: float  # Remaining points BEFORE subtracting other pending reservations.
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+@contextmanager
+def _write(db):
+    db.execute("BEGIN IMMEDIATE")
+    with db:
+        yield db
+
+
+def _migrate(db):
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == len(_MIGRATIONS):
+        return
+    with _write(db):
+        # Another process may have initialized the database while we waited.
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version > len(_MIGRATIONS):
+            raise StateError(f"unsupported state.db version {version}")
+        for i in range(version, len(_MIGRATIONS)):
+            for statement in _MIGRATIONS[i]:
+                db.execute(statement)
+            db.execute(f"PRAGMA user_version = {i + 1}")
+
+
+@contextmanager
+def _connection():
+    path = paths.database()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        path.touch(mode=0o600, exist_ok=False)
+    except FileExistsError:
+        pass
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout = 10000")
+        db.execute("PRAGMA foreign_keys = ON")
+        # Switching a new file to WAL can return BUSY without the busy handler.
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                mode = db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+                break
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        if mode != "wal":
+            raise StateError(f"WAL unavailable for {path}")
+        _migrate(db)
+        yield db
+
+
+def init() -> None:
+    with _connection():
+        pass
+
+
+@contextmanager
+def transaction():
+    """Short write transactions for worktrees, decisions and notifications."""
+    with _connection() as db, _write(db):
+        yield db
+
+
+def _run(db, task_id, repo, title, run_id):
+    if not task_id.strip() or not repo.strip():
+        raise StateError("task_id and repo required")
+    run_id = run_id or "r_" + secrets.token_hex(8)
+    db.execute("""INSERT INTO runs VALUES (?,?,?,?,?, 'active')
+                  ON CONFLICT(run_id) DO NOTHING""", (run_id, task_id, repo, title, now()))
+    row = db.execute("SELECT task_id, repo FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if tuple(row) != (task_id, repo):
+        raise StateError(f"run {run_id} belongs to another task or repo")
+    return run_id
+
+
+def create_run(task_id: str, repo: str, title: str = "") -> str:
+    with transaction() as db:
+        return _run(db, task_id, repo, title, None)
+
+
+def _json(meter):
+    return json.dumps(meter, allow_nan=False) if meter is not None else None
+
+
+def record_intent(*, task_id: str, repo: str, name: str, role: str, profile: str,
+                  provider: str, account: str, client: str, model: str, cwd: str,
+                  run_id: str | None = None, title: str = "", effort: str | None = None,
+                  parent_terminal: str | None = None, worktree: str | None = None,
+                  base_sha: str | None = None, brief: str | None = None,
+                  report_path: str | None = None, meter_before: dict | None = None,
+                  reservation: Iterable[Reservation] = ()) -> str:
+    attempt_id = "a_" + secrets.token_hex(8)
+    with transaction() as db:
+        # BEGIN IMMEDIATE serializes the check and insert, including across runs.
+        if db.execute(f"SELECT 1 FROM attempts WHERE name=? AND status IN {ACTIVE}",
+                      (name,)).fetchone():
+            raise StateError(f"active attempt already named {name}")
+        run_id = _run(db, task_id, repo, title or name, run_id)
+        db.execute("""INSERT INTO attempts
+            (attempt_id,run_id,name,role,profile,provider,account,client,model,effort,
+             parent_terminal,cwd,worktree,base_sha,brief,report_path,meter_before,t_intent,status)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'intent')""",
+            (attempt_id, run_id, name, role, profile, provider, account, client, model, effort,
+             parent_terminal, cwd, worktree, base_sha, brief, report_path, _json(meter_before), now()))
+        for request in reservation:
+            _reserve(db, attempt_id, provider, account, request)
+    return attempt_id
+
+
+def _attempt(db, attempt_id):
+    row = db.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+    if row is None:
+        raise StateError(f"unknown attempt {attempt_id}")
+    return row
+
+
+def mark_launched(attempt_id: str, terminal: str) -> None:
+    if not terminal or not terminal.strip():
+        raise StateError("terminal required")
+    with transaction() as db:
+        row = _attempt(db, attempt_id)
+        if row["terminal"] == terminal:
+            return
+        if row["status"] != "intent":
+            raise StateError(f"cannot launch from {row['status']}")
+        db.execute("UPDATE attempts SET status='launched', terminal=?, t_launch=? WHERE attempt_id=?",
+                   (terminal, now(), attempt_id))
+
+
+def mark_status(attempt_id: str, status: str, *, outcome: str | None = None,
+                report_path: str | None = None, review_rounds: int | None = None,
+                meter_after: dict | None = None) -> None:
+    with transaction() as db:
+        current = _attempt(db, attempt_id)["status"]
+        if status != current and status not in _TRANSITIONS.get(current, ()):
+            raise StateError(f"invalid transition {current} -> {status}")
+        end = now() if status != current and (status == "reported" or status in FINAL) else None
+        db.execute("""UPDATE attempts SET status=?, t_end=coalesce(t_end,?),
+                      outcome=coalesce(?,outcome), report_path=coalesce(?,report_path),
+                      review_rounds=coalesce(?,review_rounds), meter_after=coalesce(?,meter_after)
+                      WHERE attempt_id=?""",
+                   (status, end, outcome, report_path, review_rounds, _json(meter_after), attempt_id))
+        if end:
+            _release(db, attempt_id)
+
+
+_SELECT = "SELECT a.*, r.task_id, r.repo, r.title FROM attempts a JOIN runs r USING(run_id)"
+
+
+def _decode(row):
+    result = dict(row)
+    for key in ("meter_before", "meter_after"):
+        if result[key] is not None:
+            result[key] = json.loads(result[key])
+    return result
+
+
+def find_attempt(identifier: str) -> dict | None:
+    with _connection() as db:
+        row = db.execute(_SELECT + " WHERE a.attempt_id=?", (identifier,)).fetchone()
+        if row is None:
+            row = db.execute(_SELECT + f""" WHERE a.name=?
+                             ORDER BY a.status IN {ACTIVE} DESC, a.rowid DESC LIMIT 1""",
+                             (identifier,)).fetchone()
+        return _decode(row) if row else None
+
+
+def attempts(*, active: bool = False, run_id: str | None = None) -> list[dict]:
+    query = _SELECT + " WHERE (? IS NULL OR a.run_id=?)"
+    if active:
+        query += f" AND a.status IN {ACTIVE}"
+    with _connection() as db:
+        return [_decode(row) for row in db.execute(query + " ORDER BY a.rowid", (run_id, run_id))]
+
+
+def active_attempts() -> list[dict]:
+    return attempts(active=True)
+
+
+def _reserve(db, attempt_id, provider, account, request):
+    window, points, capacity = request.window, request.points, request.capacity
+    if (not isinstance(window, str) or not window.strip()
+            or type(points) not in (int, float) or not 0 < points <= 100
+            or type(capacity) not in (int, float) or not 0 <= capacity <= 100):
+        raise StateError("invalid reservation window, points or capacity")
+    rows = db.execute("""SELECT points FROM reservations
+                         WHERE provider=? AND account=? AND window=? AND released IS NULL""",
+                      (provider, account, window))
+    # Compare decimal meter values without rounding a small overshoot down to zero.
+    held = sum(Decimal(str(row[0])) for row in rows)
+    if held + Decimal(str(points)) > Decimal(str(capacity)):
+        raise CapacityError(f"{account}/{window}: {held} held + {points} exceeds {capacity}")
+    cur = db.execute("""INSERT INTO reservations(attempt_id,provider,account,window,points,created)
+                        VALUES (?,?,?,?,?,?)""", (attempt_id, provider, account, window, points, now()))
+    return cur.lastrowid
+
+
+def reserve(attempt_id: str, request: Reservation) -> int:
+    with transaction() as db:
+        row = _attempt(db, attempt_id)
+        if row["status"] not in ("intent", "launched", "running"):
+            raise StateError("attempt already ended")
+        return _reserve(db, attempt_id, row["provider"], row["account"], request)
+
+
+def _release(db, attempt_id):
+    return db.execute("UPDATE reservations SET released=? WHERE attempt_id=? AND released IS NULL",
+                      (now(), attempt_id)).rowcount
+
+
+def release(attempt_id: str) -> int:
+    with transaction() as db:
+        return _release(db, attempt_id)
+
+
+def active_reservations(provider: str, account: str) -> list[dict]:
+    with _connection() as db:
+        rows = db.execute("""SELECT * FROM reservations
+                             WHERE provider=? AND account=? AND released IS NULL ORDER BY id""",
+                          (provider, account))
+        return [dict(row) for row in rows]

@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+script=$0
+while [ -L "$script" ]; do
+    target=$(readlink "$script")
+    case $target in
+        /*) script=$target ;;
+        *) script=$(dirname "$script")/$target ;;
+    esac
+done
+PYTHONPATH=$(CDPATH= cd -P "$(dirname "$script")/.." && pwd)
+export PYTHONPATH
+for python in /opt/homebrew/bin/python3 python3; do
+    if "$python" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+        exec "$python" -P -m ah.cli "$@"
+    fi
+done
+echo "ah requires Python 3.11+ in /opt/homebrew/bin/python3 or on PATH as python3" >&2
+exit 2

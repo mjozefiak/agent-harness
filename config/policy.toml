@@ -1,0 +1,73 @@
+[policy]
+target_percent = 95
+claude_owner_reserve_percent = 15
+go_month_stop_percent = 98
+pace_margin = 15
+pace_relax_hours = 12
+disk_min_free_gb = 25
+notify_blocking_per_day = 3
+review_rounds_max = 3
+retry_budget_per_ticket = 3
+anthropic_only = ["l0", "l0-orchestrator", "l1-orchestrator", "spec", "impl-ui", "review", "qa", "research-web", "routine-judge", "sensitive"]
+go_forbid_claude = true
+agy_only_gemini = true
+
+# Percentage points per window, calibrated 2026-12-20.
+[budget.default_reservation.anthropic]
+5h = 5
+week = 1
+
+[budget.default_reservation.codex]
+5h = 10
+week = 2
+
+[budget.default_reservation.google]
+5h = 15
+week = 4
+
+[budget.default_reservation.go]
+5h = 5
+week = 2
+month = 1
+
+[budget.profile_factor]
+# Unlisted profiles use a factor of 1.
+
+[roles]
+l0-orchestrator = "l0"
+l1-orchestrator = "l0"
+spec = "spec"
+impl = "worker-app"
+impl-ui = "worker-app"
+fix = "worker-app"
+merge = "worker-app"
+review = "review"
+review-extra = "review-extra"
+qa = "qa"
+research-code = "research"
+research-web = "research"
+routine = "routine"
+routine-judge = "routine"
+sensitive = "spec"
+
+# Routes are ordered. Apply the original role restrictions before selecting.
+[profiles]
+l0 = [{ model = "opus", effort = "high" }]
+# Enable Fable for spec (including sensitive) only after W3 confirms no credit charges.
+spec = [{ model = "opus", effort = "high" }]
+worker-app = [
+  { model = "deepseek-v4.1-flash", skip_peak = true },
+  { model = "gemini-4-neon", effort = "medium" },
+  { model = "gemini-helium", effort = "medium" },
+  { model = "glm-5.3" },
+  { model = "sonnet", effort = "high" },
+]
+worker-web = [{ model = "gpt-6.2-sol", effort = "medium" }, { model = "gpt-6.3-astra", effort = "high" }]
+review = [{ model = "opus", effort = "high" }]
+review-extra = [{ model = "gpt-6.3-astra", effort = "high" }, { model = "gemini-4-carbon", effort = "high" }]
+qa = [{ model = "sonnet", effort = "high" }]
+research = [{ model = "gemini-4-neon", effort = "high" }, { model = "sonnet", effort = "medium" }]
+routine = [{ model = "hy4-flash" }, { model = "gpt-6-luna", effort = "low" }, { model = "deepseek-v4.1-flash", skip_peak = true }]
+
+[role_routes]
+routine-judge = [{ model = "sonnet", effort = "medium" }]
