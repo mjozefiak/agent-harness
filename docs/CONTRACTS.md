@@ -1,0 +1,257 @@
+# Block A integration contracts
+
+W1 implements the shared APIs below. W2–W4 replace only their own stubs and
+add their own tests. The signatures in those sections are the interfaces to
+implement. No client, account or terminal discovery at import time.
+
+## Conventions and CLI
+
+Use Python 3.11 stdlib. All times on disk and in Meter are ISO 8601 UTC strings
+with Z. Durations and timeouts are seconds. Quotas are percentage points of
+one named window, in [0,100]. Paths crossing the SQLite or JSON boundary are
+absolute strings. Never store credentials, command environments or prompts in
+state, errors, logs or the ledger.
+
+Each command module implements `register(subparsers: argparse._SubParsersAction) -> None`.
+Use `parser = subparsers.add_parser("launch")`, add arguments and
+`parser.set_defaults(func=handler)`. Remove the stub's pending flag.
+`handler(args: argparse.Namespace) -> int` returns 0 for success, 1 for
+operational failure or denial, 2 for usage errors. Emit diagnostics on stderr.
+The CLI catches ValueError, OSError and sqlite3.Error. Translate subprocess
+errors to a sanitized domain error derived from ValueError. Stubs return 2.
+Python callers receive exceptions or the explicit negative results below.
+
+## W1 shared interfaces
+
+### Configuration
+
+- `paths.ROOT`, `paths.CONFIG` are Path constants. `paths.state_dir()`,
+  `paths.database()`, `paths.ledger()` return Path and honor AH_STATE_DIR at call time.
+- `config.load(root: Path = paths.CONFIG) -> dict` reads providers, models,
+  policy and repos/*.toml (keyed by stem), merges ah-local.toml recursively
+  and validates. Arrays replace whole arrays. Strings retain ~ until use.
+  `config.validate(cfg: dict) -> None` raises ConfigError(ValueError) on an
+  invalid schema or reference. Missing required files raise OSError.
+- Top-level maps are accounts, models, aliases, policy, profiles, roles,
+  role_routes and repos. Account IDs select subscriptions, provider IDs
+  select families (anthropic, go, codex, google). Client IDs select adapters.
+  Account order for Anthropic is private then company, subject to enabled
+  and explicit selection. Both Go clients share account go and its windows.
+- `models.normalize(model: str, aliases: dict[str, str] | None = None) -> str`
+  resolves one alias using the supplied map or the shipped defaults.
+  `models.resolve(cfg: dict, model: str, effort: str | None = None) -> tuple[str, str | None]`
+  uses merged aliases and splits registered Gemini effort suffixes. Providing
+  both forms raises ValueError. Unknown historical IDs pass through.
+  `models.routes(cfg: dict, role: str) -> list[dict]` accepts an old role or
+  profile. It returns ordered copies with canonical model, optional effort
+  and skip_peak. Unknown role raises KeyError. Resolve profile with
+  `cfg["roles"].get(role, role)`. Keep the original role for anthropic_only.
+  Model roles are allowed **profiles**. A role_routes entry replaces the
+  profile list for that legacy role. Always recheck restrictions on overrides.
+- A model's key is its ID. The first compatible client is preferred. Effort
+  modes are flag, config, suffix_or_flag, none. A cost value is a number,
+  a low/high range or "unknown". Units differ across providers. Fable's
+  allowance is a sublimit. Unknown costs, message counts and dollar budgets
+  cannot serve as point estimates. Peak hours are half-open UTC intervals,
+  ISO weekdays 1–7. Skip marked routes during peaks, otherwise apply the
+  multiplier once. Never route dominated models. Escalation-only models
+  require an explicit escalation. Review-extra supplements mandatory review.
+
+### State
+
+```python
+state.init() -> None
+state.now() -> str
+state.create_run(task_id: str, repo: str, title: str = "") -> str
+state.Reservation(window: str, points: float, capacity: float)
+state.record_intent(*, task_id: str, repo: str, name: str, role: str, profile: str,
+    provider: str, account: str, client: str, model: str, cwd: str,
+    run_id: str | None = None, title: str = "", effort: str | None = None,
+    parent_terminal: str | None = None, worktree: str | None = None,
+    base_sha: str | None = None, brief: str | None = None,
+    report_path: str | None = None, meter_before: dict | None = None,
+    reservation: Iterable[state.Reservation] = ()) -> str
+state.mark_launched(attempt_id: str, terminal: str) -> None
+state.mark_status(attempt_id: str, status: str, *, outcome: str | None = None,
+    report_path: str | None = None, review_rounds: int | None = None,
+    meter_after: dict | None = None) -> None
+state.find_attempt(identifier: str) -> dict | None
+state.attempts(*, active: bool = False, run_id: str | None = None) -> list[dict]
+state.active_attempts() -> list[dict]
+state.reserve(attempt_id: str, request: state.Reservation) -> int
+state.release(attempt_id: str) -> int
+state.active_reservations(provider: str, account: str) -> list[dict]
+state.transaction() -> ContextManager[sqlite3.Connection]
+```
+
+All connections initialize/migrate automatically. Use transaction() for short
+SQL writes to worktrees, notifications, decisions and run status. It sets
+foreign keys, WAL, busy_timeout, Row results and BEGIN IMMEDIATE. No nested
+state calls, filesystem work, subprocesses or network inside it.
+
+record_intent creates a run when needed and returns a new attempt ID. An
+existing run must match task and repo. Persist the returned ID. Each call
+creates a distinct attempt, including repeated names. Lookups prefer exact
+ID, then newest name. For mutations check the exact ID. Rows include all
+attempt columns plus task_id, repo and title. Meter snapshots round-trip as
+JSON dictionaries. The run owner manages runs.status separately.
+
+Use mark_launched to attach the terminal to intent. Continue through running,
+reported and accepted or rejected. A quick report can skip running. Failure
+or abandonment can close any active stage. Repeating the current status or
+the same terminal is a no-op. A report ends agent work (t_end) and stays
+active for adjudication. Reports and final states release all held windows
+atomically. Final states are immutable. Use outcome for finer distinctions
+such as escalated. StateError(ValueError) signals invalid transitions, IDs
+or run conflicts. SQLite errors propagate, including duplicate held windows.
+
+Reservation points must be positive. Capacity is the window headroom **before**
+pending holds. For example, with a cap of 85 and usage of 70 pass capacity 15.
+An existing hold of 9 allows at most 6 more. record_intent checks every window
+against current holds for the same provider/account/window under one write
+lock. CapacityError(StateError) rolls back the full operation, including any
+new run. Standalone reserve returns a row ID. release returns the number of
+holds released for the attempt and is idempotent.
+
+### Ledger
+
+```python
+ledger.append(ev: str, *, attempt_id: str, run_id: str, task_id: str, **fields) -> None
+ledger.read() -> Iterator[dict]
+ledger.stats(since: str | None = None) -> list[dict]
+```
+
+Send start after launch, end at report/failure, outcome at adjudication.
+Each event includes all three IDs. W1 supplies v=2 and t (override with
+the actual event time during recovery). Missing IDs, unknown event kinds
+and missing outcome on an outcome event raise ValueError. OSError indicates
+uncertain persistence. JSON fields by producer follow.
+
+| Event | Producer fields |
+|---|---|
+| start | name, role, profile, provider, account, client, model, effort, terminal, harness, cli_version, meter_before |
+| end | status, report_path, meter_after, review_rounds, optional tokens_total |
+| outcome | outcome (accepted/rejected/failed/abandoned/escalated), review_rounds |
+
+Read tolerates legacy starts and damaged lines. Stats filter by start time,
+join v2 by all IDs, take the first event of each kind and count every v1
+line separately. Rows contain role, provider, model, starts, timed, seconds
+(sum over complete pairs) and outcomes (counts). Reconcile missing events
+from state. SQLite, hc and ledger are separate durability boundaries.
+
+## W3 — usage, budget, account
+
+Use dataclasses with these public fields. Serialize Meter with asdict for storage.
+
+```python
+Window(used_percent: float, resets_at: str)
+Meter(windows: dict[str, Window], source: str, read_at: str, ok: bool, error: str | None)
+Decision(allowed: bool, reason: str, reservation: tuple[state.Reservation, ...],
+         meter_before: dict | None = None)
+usage.read_all(fresh: bool) -> dict[str, Meter]
+budget.billing_guard(account: str) -> tuple[bool, str]
+budget.check(account: str, model: str, profile: str, est_points: dict[str, float]) -> Decision
+account.set_enabled(name: str, enabled: bool) -> None
+```
+
+- Key by account ID. fresh=True bypasses caches without starting agents.
+  Report disabled or unreadable accounts as ok=False with a safe reason.
+  Missing, stale, invalid or rate-limited readings block launch. Use 5h,
+  week, month per account plus required_window for the selected model.
+  Convert Gemini remaining fraction to used percentage. Keep read_at tied
+  to the sample, including Codex rollouts.
+- billing_guard returns False on uncertainty. Require the configured evidence
+  for each account. Absent useG1Credits in valid settings is acceptable,
+  true is forbidden. Verify the environment too. Check explicit opencode
+  model again at build time. Go Use balance is invisible to the meter,
+  so W3 needs an independent confirmation policy. Fable needs confirmed
+  inclusion in the plan in addition to its own window.
+- check takes a canonical model and per-window completion estimates. It calls
+  billing_guard, checks enabled, live readings, projected pace and holds.
+  Target 95%, Claude cap min(target, 100 − reserve) = 85% for 5h and week.
+  Go refuses month usage or a projected total at or above 98%. Account for
+  strict inequalities in the returned capacity. Denials return False,
+  reason and (). Success returns one Reservation per required window and
+  the reading used. **No write here**. W2 passes the tuple unchanged to
+  record_intent. On contention re-evaluate from a fresh reading.
+- set_enabled accepts stage24 as an alias for anthropic-company. Before
+  enabling it verify live extra_usage.is_enabled is false. Use a locked,
+  atomic local override preserving other settings. Never rename legacy
+  marker files. Raise ValueError on refusal or unknown account.
+
+## W2 — adapters, launch, worktree
+
+```python
+Spec(model: str, effort: str | None, prompt: str, cwd: Path, sandbox: str | None,
+     permission: str | None, account: str, name: str)
+Command(argv: list[str], env: dict[str, str], cwd: Path, interactive: bool = True)
+adapters.get(client: str) -> Adapter
+Adapter.build(spec: Spec) -> Command
+launch.launch(role: str, name: str, brief: Path, cwd: Path, overrides: dict) -> str
+worktree.new(repo: str, branch: str, *, run_id: str | None = None) -> Path
+```
+
+Adapters only build commands. Reject invalid client/model/effort/permission
+combinations with ValueError. Use argv with individual arguments, no shell.
+Run every agent interactively under hc, including reviewers.
+
+| Client | Required form |
+|---|---|
+| claude | `claude --model MODEL [--effort LEVEL] "task"`, unset CLAUDE_CONFIG_DIR for private |
+| claude-go | same executable with Go config dir and explicit non-Claude model, no effort or advisor |
+| codex | `codex --no-daemon -m MODEL -c 'model_reasoning_effort="high"' -s SANDBOX -a never "task"` |
+| agy | `agy --model MODEL [--effort LEVEL] -i "task"`, Gemini only, suffix XOR flag, accept-edits mode for writes |
+| opencode | `opencode mini -m opencode-go/MODEL --prompt "task"`, require configured route |
+
+1. role accepts a profile or legacy name. Overrides may specify repo, task_id,
+   run_id, parent_terminal, account, client, model, effort, sandbox, permission,
+   est_points. Reject unsupported overrides and bypasses. Resolve protected
+   paths including symlinks and descendants, STOP, disabled accounts, role
+   restrictions, ownership and existing live attempts before launch. Select
+   ordered routes. Apply brief rules, trusted worktree setup and environment
+   allowlist. Keep research read-only. Take appropriate build and QA locks.
+2. Call W3 check. On denial skip or raise LaunchError(ValueError) with reason.
+   Call record_intent with the base SHA, parent, canonical route, meter_before
+   and reservation. On CapacityError do not start a terminal.
+3. Run `hc run --bg --json --name NAME --cwd DIR --outlive-parent --label ah.attempt=ID -- ...`
+   as a child of the orchestrator. Parse the terminal, call mark_launched,
+   append start, return the attempt ID. Mark definite failures failed. If
+   launch is uncertain or state/ledger fails after spawn, preserve the
+   attempt and reconcile by label before any retry. Surface the attempt ID.
+4. worktree.new uses the configured checkout and base, initializes recursive
+   submodules when enabled, and records path, repo, branch, run_id and created
+   in worktrees. Pass the owning run for launches. For a standalone call
+   create a run for the branch. Reject path escapes and conflicting owners.
+   Report failures with ValueError or OSError, retaining evidence for recovery.
+
+## W4 — reporting, waiting, cleanup, notification
+
+```python
+done.report(attempt_id: str, status: str, report_path: Path) -> None
+wait.wait(target: list[str] | str, mode: Literal["any", "all"],
+          timeout: float | None = None) -> list[dict]
+reap.plan() -> list[dict]
+reap.apply(plan: list[dict]) -> list[dict]
+notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
+```
+
+- report validates the file and ID. Use reported, failed or abandoned.
+  Capture meter_after when possible, mark_status, append end, inform the
+  stored parent and close the finished terminal when safe. No default
+  terminal. Persist notification failures for retry without redoing work.
+  Final adjudication writes outcome once. Invalid input raises ValueError.
+- wait takes a list of IDs or a run ID string. Snapshot run membership,
+  reconcile state with hc labels after restarts, then return completed rows
+  (reported or final) when the mode is satisfied. Unknown or empty selection
+  raises ValueError. Raise TimeoutError on expiry. Missing child links alone
+  prove nothing about completion.
+- plan is read-only. Each item carries action, path, run_id, reason and safe.
+  apply rechecks ownership, protected roots, containment, git cleanliness,
+  pushed commits, merge and terminal liveness. Skip on uncertainty. Return
+  each item with result applied/skipped/error and reason. Record removed
+  after success. Only clean build caches in merged owned trees under disk
+  pressure (below 25 GB free).
+- send persists one notification per dedupe_key. True means delivered now,
+  False means duplicate or queued for digest. Only blocking notifications
+  interrupt, at most three daily. Retain undelivered entries. Storage errors
+  propagate. Never log secrets.

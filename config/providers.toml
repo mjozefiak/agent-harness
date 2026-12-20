@@ -1,0 +1,42 @@
+[accounts.anthropic-private]
+provider = "anthropic"
+enabled = true
+clients = ["claude"]
+windows = ["5h", "week"]
+meter = "anthropic_oauth"
+billing = { extra_usage_enabled = false }
+# Missing claude_config_dir means explicitly unset CLAUDE_CONFIG_DIR.
+
+[accounts.anthropic-company]
+provider = "anthropic"
+enabled = false
+clients = ["claude"]
+windows = ["5h", "week"]
+meter = "anthropic_oauth"
+claude_config_dir = "~/.claude-accounts/stage24"
+billing = { extra_usage_enabled = false }
+
+[accounts.go]
+provider = "go"
+enabled = true
+clients = ["claude-go", "opencode"]
+windows = ["5h", "week", "month"]
+meter = "go_usage"
+claude_config_dir = "~/.claude-accounts/opencode-go"
+billing = { opencode_require_model = true, use_balance = false }
+
+[accounts.codex-plus]
+provider = "codex"
+enabled = true
+clients = ["codex"]
+windows = ["5h", "week"]
+meter = "codex_rollout"
+billing = { has_credits = false }
+
+[accounts.google-ai-pro]
+provider = "google"
+enabled = true
+clients = ["agy"]
+windows = ["5h", "week"]
+meter = "agy_usage"
+billing = { useG1Credits = false, forbidden_env = ["GEMINI_API_KEY"] }

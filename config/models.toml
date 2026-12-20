@@ -1,0 +1,317 @@
+# Table keys are canonical IDs. Costs are estimates, never reservation defaults.
+[aliases]
+opus = "claude-opus-5-5"
+sonnet = "claude-sonnet-5-5"
+haiku = "claude-haiku-5-5"
+fable = "claude-fable-5-2"
+
+[models."claude-opus-5-5"]
+provider = "anthropic"
+clients = ["claude"]
+efforts = ["low", "medium", "high", "xhigh", "max"]
+effort_mode = "flag"
+roles = ["l0", "review", "spec"]
+cost = { value = "unknown", unit = "5h_points", source = "A4" }
+
+[models."claude-sonnet-5-5"]
+provider = "anthropic"
+clients = ["claude"]
+efforts = ["low", "medium", "high", "xhigh", "max"]
+effort_mode = "flag"
+roles = ["qa", "worker-app", "research", "routine"]
+cost = { value = 5, unit = "5h_points_per_four_audits", source = "HARNESS-v3 §4" }
+
+[models."claude-haiku-5-5"]
+provider = "anthropic"
+clients = ["claude"]
+efforts = ["low", "medium", "high", "xhigh", "max"]
+effort_mode = "flag"
+roles = ["routine"]
+cost = { value = "unknown", unit = "5h_points", source = "A4" }
+
+[models."claude-fable-5-2"]
+provider = "anthropic"
+clients = ["claude"]
+efforts = ["low", "medium", "high", "xhigh", "max"]
+effort_mode = "flag"
+roles = ["spec"]
+cost = { value = 50, unit = "weekly_allowance_percent", source = "A2" }
+requires_included_plan = true
+required_window = "fable"
+
+[models."gpt-6.3-astra"]
+provider = "codex"
+clients = ["codex"]
+efforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+effort_mode = "config"
+roles = ["worker-web", "review-extra"]
+cost = { value = 5.92, unit = "5h_points_per_Mtok", source = "A4 local" }
+
+[models."gpt-6.2-sol"]
+provider = "codex"
+clients = ["codex"]
+efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+effort_mode = "config"
+roles = ["worker-web"]
+cost = { value = 4.55, unit = "5h_points_per_Mtok", source = "A4 local" }
+
+[models."gpt-6-luna"]
+provider = "codex"
+clients = ["codex"]
+efforts = ["low", "medium", "high", "xhigh", "max"]
+effort_mode = "config"
+roles = ["routine"]
+cost = { value = [350, 3000], unit = "messages_per_5h", source = "A4 Plus" }
+
+[models."gpt-6.1-terra"]
+provider = "codex"
+clients = ["codex"]
+efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+effort_mode = "config"
+roles = ["worker-web"]
+cost = { value = [35, 285], unit = "messages_per_5h", source = "A4 Plus" }
+
+[models."gpt-6.2-astra"]
+provider = "codex"
+clients = ["codex"]
+efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+effort_mode = "config"
+roles = []
+cost = { value = [6, 50], unit = "messages_per_5h", source = "A4 Plus" }
+dominated = true
+
+[models."gpt-6-astra"]
+provider = "codex"
+clients = ["codex"]
+efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+effort_mode = "config"
+roles = []
+cost = { value = [5, 45], unit = "messages_per_5h", source = "A4 Plus" }
+dominated = true
+
+[models."gpt-6.1-sol"]
+provider = "codex"
+clients = ["codex"]
+efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+effort_mode = "config"
+roles = []
+cost = { value = [15, 160], unit = "messages_per_5h", source = "A4 Plus" }
+dominated = true
+
+[models."gpt-6-sol"]
+provider = "codex"
+clients = ["codex"]
+efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+effort_mode = "config"
+roles = []
+cost = { value = [15, 150], unit = "messages_per_5h", source = "A4 Plus" }
+dominated = true
+
+[models."gpt-5.6-luna"]
+provider = "codex"
+clients = ["codex"]
+efforts = ["low", "medium", "high", "xhigh", "max"]
+effort_mode = "config"
+roles = []
+cost = { value = "unknown", unit = "messages_per_5h", source = "A4 Plus" }
+dominated = true
+
+[models."gemini-4-neon"]
+provider = "google"
+clients = ["agy"]
+efforts = ["low", "medium", "high", "xhigh"]
+effort_mode = "suffix_or_flag"
+roles = ["research", "worker-app"]
+cost = { value = "unknown", unit = "5h_points", source = "A4" }
+
+[models."gemini-helium"]
+provider = "google"
+clients = ["agy"]
+efforts = ["low", "medium", "high", "xhigh"]
+effort_mode = "suffix_or_flag"
+roles = ["worker-app"]
+cost = { value = "unknown", unit = "5h_points", source = "A4" }
+
+[models."gemini-4-carbon"]
+provider = "google"
+clients = ["agy"]
+efforts = ["low", "medium", "high"]
+effort_mode = "suffix_or_flag"
+roles = ["review-extra"]
+cost = { value = 15, unit = "5h_points_per_review", source = "HARNESS-v3 §4" }
+
+[models."gemini-4-hydrogen"]
+provider = "google"
+clients = ["agy"]
+efforts = ["low", "medium", "high", "xhigh"]
+effort_mode = "suffix_or_flag"
+roles = ["research"]
+cost = { value = "unknown", unit = "5h_points", source = "A4" }
+
+[models."gemini-pro-orchestrator"]
+provider = "google"
+clients = ["agy"]
+efforts = []
+effort_mode = "none"
+roles = []
+cost = { value = "unknown", unit = "5h_points", source = "A4" }
+
+[models."gemini-pro-orchestrator-neon"]
+provider = "google"
+clients = ["agy"]
+efforts = []
+effort_mode = "none"
+roles = []
+cost = { value = "unknown", unit = "5h_points", source = "A4" }
+
+[models."deepseek-v4.1-flash"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = ["worker-app", "routine"]
+cost = { value = 0.24, unit = "month_points_per_Mtok", source = "A4 Go" }
+peak = { weekdays_utc = [1, 2, 3, 4, 5], hours_utc = [[1, 4], [6, 10]], multiplier = 2 }
+
+[models."hy4-flash"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = ["routine"]
+cost = { value = 0.11, unit = "month_points_per_Mtok", source = "A4 Go" }
+
+[models."glm-5.3-flash"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = ["routine"]
+cost = { value = 0.37, unit = "month_points_per_Mtok", source = "A4 Go" }
+
+[models."mimo-v2.6-flash"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = ["routine"]
+cost = { value = 0.28, unit = "month_points_per_Mtok", source = "A4 Go" }
+
+[models."muse-ember-1.1"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = ["routine"]
+cost = { value = 0.21, unit = "month_points_per_Mtok", source = "A4 Go" }
+
+[models."minimax-m3"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = ["worker-app"]
+cost = { value = 0.8, unit = "month_points_per_Mtok", source = "A4 Go" }
+
+[models."glm-5.3"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = ["worker-app"]
+cost = { value = 1.0, unit = "month_points_per_Mtok", source = "A4 Go" }
+
+[models."hy4"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = ["worker-app"]
+cost = { value = 1.9, unit = "month_points_per_Mtok", source = "A4 Go" }
+
+[models."kimi-k3.1-pro"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = ["worker-app", "review-extra"]
+cost = { value = 6.0, unit = "month_points_per_Mtok", source = "A4 Go" }
+escalation_only = true
+
+[models."kimi-k3"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = []
+cost = { value = 36, unit = "month_points_per_Mtok", source = "A4 Go" }
+dominated = true
+
+[models."glm-5.4"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = []
+cost = { value = 13, unit = "month_points_per_Mtok", source = "A4 Go" }
+dominated = true
+
+[models."qwen4-max"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = ["worker-app"]
+cost = { value = 14, unit = "month_points_per_Mtok", source = "A4 Go" }
+
+[models."minimax-m4"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = ["worker-app"]
+cost = { value = 8.4, unit = "month_points_per_Mtok", source = "A4 Go" }
+
+[models."deepseek-v4-pro"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = ["worker-app"]
+cost = { value = 6.2, unit = "month_points_per_Mtok", source = "A4 Go" }
+
+[models."mimo-v2.6-pro"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = ["worker-app"]
+cost = { value = 3.5, unit = "month_points_per_Mtok", source = "A4 Go" }
+
+[models."glm-5.3-fast"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = []
+cost = { value = 20, unit = "monthly_budget_usd", source = "A4 Go" }
+dominated = true
+
+[models."kimi-k3.1-pro-fast"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = []
+cost = { value = 20, unit = "monthly_budget_usd", source = "A4 Go" }
+dominated = true
+
+[models."deepseek-v4.1-flash-fast"]
+provider = "go"
+clients = ["claude-go", "opencode"]
+efforts = []
+effort_mode = "none"
+roles = []
+cost = { value = 20, unit = "monthly_budget_usd", source = "A4 Go" }
+dominated = true
+peak = { weekdays_utc = [1, 2, 3, 4, 5], hours_utc = [[1, 4], [6, 10]], multiplier = 2 }

@@ -1,0 +1,12 @@
+checkout = "~/DeveloperTools/lintel/lintel"
+protected = true
+worktree_base = "~/DeveloperTools/lintel-wt"
+github = "mjozefiak/lintel"
+gh_config_dir = "~/.config/gh-lintel"
+node_bin = "~/.nvm/versions/node/v24.13.1/bin"
+build_slots = 3
+submodules = true
+validation = ["swift build", "swift test", "swift format lint --strict -r Sources Tests"]
+[qa]
+require_unlocked_screen = true
+lock = "lintel-qa-lock"
