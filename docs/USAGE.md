@@ -1,149 +1,187 @@
 # Using ah
 
-From the repository root on macOS or Linux, install a symlink.
+`ah` starts, tracks and cleans up coding agents in `hc` terminals, and decides
+whether an account may start another one. Standard library only, Python 3.11+.
+
+## 1. Install
+
+From the repository root, link the wrapper into `~/.local/bin`. It picks
+`/opt/homebrew/bin/python3` or a 3.11+ `python3` from PATH and keeps the
+caller's working directory.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
 ln -s "$PWD/bin/ah" "$HOME/.local/bin/ah"
 export PATH="$HOME/.local/bin:$PATH"
-ah config validate
+ah config validate          # prints OK
+python3 -m unittest discover -s tests   # optional; uses temporary state directories
 ```
 
-The wrapper selects Python 3.11+ from /opt/homebrew/bin/python3 or PATH.
-It preserves the caller's working directory. Only the standard library is needed.
+`AH_STATE_DIR` (default `~/.lintel-agents`) holds `state.db`, `ledger.jsonl`,
+`accounts.json`, the lock files and an optional `ah-local.toml`. A `STOP` file
+there blocks every start. Keep credentials out of all configuration.
 
-AH_STATE_DIR defaults to ~/.lintel-agents. It holds state.db, ledger.jsonl and
-optional ah-local.toml and accounts.json. Local TOML tables merge recursively
-and arrays replace defaults. Account switches and dated confirmations in
-accounts.json take precedence. For example, to disable Go by default in
-ah-local.toml, use the following.
+## 2. Configuration
 
-```toml
-[accounts.go]
-enabled = false
-```
-
-Keep credentials out of configuration. The show command prints all settings.
+Defaults live in `config/*.toml`; `ah-local.toml` is merged on top (tables merge,
+arrays replace). Account switches and owner confirmations in `accounts.json` win
+over both, and billing rules cannot be overridden.
 
 ```sh
 ah config show [--json]
 ah config validate
-ah state init
-ah state ls [--active]
-ah state show ATTEMPT_ID_OR_NAME
-ah ledger tail -n 10
-ah ledger stats --since 2026-12-01
-ah usage [--json] [--fresh]
-ah budget check --profile PROFILE [--model MODEL] [--account ACCOUNT] [--batch] [--fresh] [--json] [--est WIN=PTS]
-ah account NAME on|off|status [--json]
-ah account go confirm-no-balance [--note TEXT]
-ah account go unconfirm-no-balance
 ```
 
-State commands initialize SQLite on first use. A name selects its active
-attempt or the newest match if none is active. Names remain reserved while
-reported attempts await a verdict.
-Ledger commands only read the log. Omit --since for all starts or specify an
-inclusive ISO date/time (UTC by default). SECONDS totals complete v2 pairs.
+- `[clients]` in `providers.toml`: absolute path of each client (`claude`, `codex`,
+  `agy`, `opencode`). Agents are started by that path, with `PATH` set to the
+  Node directory plus the fixed `policy.agent_path` list; nothing is inherited.
+- `[policy]` keys worth knowing: `pace_burst` (1.5), `pace_relax_hours` (12),
+  `pace_timezone` (Europe/Warsaw), `codex_stale_margin` (5 points per 24 h),
+  `confirmation_valid_days` (30), `peak_lookahead_minutes` (30),
+  `disk_min_free_gb` (25), `notify_blocking_per_day` (3),
+  `reported_terminal_grace_seconds` (86400).
+- A corrupt `accounts.json` stops every start with a readable message
+  (`accounts.json is unreadable (...)`) until it is fixed or restored.
 
-Usage commands read quota meters without consuming limits and cache healthy
-readings in `$AH_STATE_DIR/usage-cache.json` (60 s TTL; `--fresh` bypasses).
-Missing required windows (including Claude `week` or Go `month`), stale samples
-(including cache older than the latest reservation release), or unconfirmed
-billing guards fail closed. Account switches and confirmations
-(`use_balance_confirmed_off` via `ah account go confirm-no-balance`) live in
-`$AH_STATE_DIR/accounts.json` (locked via `accounts.json.lock`). `stage24` is an
-alias for `anthropic-company`; enabling it requires a live OAuth reading with
-`extra_usage.is_enabled == false`. Legacy `DISABLE-<account>*` files are treated
-as off until explicitly toggled in `accounts.json` and are never removed or
-renamed.
+## 3. State and ledger
 
-## Launch and worktrees
+```sh
+ah state init | ls [--active] | show ATTEMPT_ID_OR_NAME
+ah ledger tail -n 10
+ah ledger stats --since 2026-12-01
+```
+
+A name selects its active attempt, else the newest match. Names stay reserved while
+a reported attempt awaits a verdict. Ledger commands only read.
+
+## 4. Quota, budget and accounts
+
+```sh
+ah usage [--json] [--fresh]
+ah budget check --profile PROFILE [--model M] [--account A] [--batch] [--fresh] [--json] [--est WIN=PTS]
+ah account NAME status [--json]
+ah account NAME on|off
+ah account go identity
+ah account go confirm-no-balance [--note TEXT]   # and: unconfirm-no-balance
+ah account NAME confirm fable-included           # and: unconfirm
+```
+
+Meters only read; they never consume quota. Healthy readings are cached 60 s
+(`--fresh` bypasses). A missing required window (Claude `week`, Go `month`), a
+stale or rate-limited reading, or an unconfirmed billing guard **blocks** the
+start. A reading must be newer than the last reservation release, and is read
+again if a release lands while it is being read.
+
+**Pace.** Each paced window (Claude `week`, Fable, Go `month`) gets a daily
+allowance: `(cap - used at the start of the local day) / days to reset`, times
+`pace_burst`. The start-of-day figure is the first reading of the day in
+Europe/Warsaw, kept in `state.db`. The allowance counts what this day already
+used plus held reservations. In the last `pace_relax_hours` before reset only the
+cap applies; 5h windows are cap-only. A denial carries `resume_at` (next local
+midnight, peak end, ...).
+
+**Codex.** An old rollout reading is adjusted, not refused: once its 5h window has
+ended it counts as 0 % (`assumed_reset`), and the week gains `codex_stale_margin`
+points per 24 h of age. Within two minutes of a released reservation the next
+rollout must postdate that release.
+
+**Go peak.** A model route marked `skip_peak` hands over to the next route during
+the peak; batch/routine work is deferred until the peak ends; other work is
+charged double once.
+
+**Accounts.** `stage24` is an alias for `anthropic-company`. Enabling it needs a
+live reading with `extra_usage.is_enabled == false`. A legacy `DISABLE-<account>`
+or `DISABLE-<account>.off-*` file in the state directory switches the account off
+until `accounts.json` says otherwise; such files are never removed.
+`ah account NAME status` shows the switch, its source, each confirmation with
+its expiry, and whether the guard lets a start through right now, with the reason.
+
+**Owner confirmations** (valid 30 days, then repeat them; the guard says which is due):
+
+1. Go: in the OpenCode Console "Use balance" is off, then
+   `ah account go confirm-no-balance`.
+2. Stage24: extra usage is off (checked live by `ah account stage24 on`).
+3. Fable: only if Fable is included in the plan, `ah account anthropic-private confirm fable-included`.
+   Fable also needs proof in the live meter and stays off for spec and sensitive work.
+
+**Go via opencode** is disabled in `providers.toml` (its `clients` list only has
+`claude-go`) because the opencode login is not the metered Go key (verdict
+`different`, 2026-12-20). `ah account go identity` compares the two keys inside
+the process and prints only `same`, `different` or `unknown`. When it says `same`,
+add `"opencode"` back to `accounts.go.clients`. Also check in opencode that only
+free models are reachable outside Go.
+
+## 5. Worktrees and launch
 
 ```sh
 ah worktree new lintel feature/my-ticket [--base origin/main] [--run-id RUN_ID]
 ah launch --profile routine --name preview --brief ./brief.md --cwd "$PWD" \
-  --client claude --model haiku --effort low --dry-run
+  --client claude --model haiku --effort low [--report-dir DIR] [--dry-run]
 ```
 
-Worktrees go under the repository's configured base directory. A standalone
-`worktree new` creates a run for the branch. Workers and QA require a registered
-worktree. Launch associates the attempt with the worktree's owning run.
+Worktrees go under the repository's base directory. Workers and QA need a
+registered worktree; launch ties the attempt to the owning run. Use `--role` for
+a legacy role; `--account`, `--client`, `--model`, `--effort` narrow the routes.
+Estimates are supplied by the budget; override per window with
+`--est-points 5h=1 --est-points week=0.2`. `--batch` marks batch work for peak
+policy.
 
-Use `--role` for a legacy role. The optional `--account`, `--client`, `--model` and
-`--effort` flags constrain the configured routes. W3 supplies the default
-budget estimates. To override them, give one `--est-points WINDOW=POINTS` per
-required window, such as `--est-points 5h=1 --est-points week=0.2`.
-Use `--batch` to identify a batch job for W3 peak policy.
+`--dry-run` only prints the `hc run` command. A real launch checks STOP,
+ownership, concurrency and budget, records an intent and its reservation,
+starts the terminal, then stores the terminal address. If anything goes wrong
+between the terminal start and that write, the attempt stays in `intent`; the
+unique `ah.attempt` label lets `ah wait` or `ah done` recover the address, and a
+second launch of the same ticket is refused while the intent is live. The
+guarded "trust this folder" answer happens after the dispatch lock is released.
 
-Dry-run prints the interactive command after static validation. A live launch
-checks ownership, quota and local concurrency, sets up client trust and returns
-the attempt ID. The terminal address is available through `ah state show ID`.
-When a run's result is uncertain, use the returned attempt ID to inspect
-`hc ls --all --json --label "ah.attempt=ID"` before repeating the launch.
+Every mode can report: Codex gets `--add-dir` for `$AH_STATE_DIR` and the report
+directory (by default the `reports/` sibling of the briefs directory), Claude
+research gets Bash and Write, agy research skips prompts. "Read-only" for
+research is a brief rule, not a sandbox. `claude-go` and `anthropic-company`
+refuse to start without their own `claude_config_dir`.
 
-`bin/lintel-launch-compat` accepts the legacy launcher flags and applies the
-configured W2 routing and budget policy.
-
-## Reports, cleanup and locks
+## 6. Reports, waiting, cleanup
 
 ```sh
-ah done ATTEMPT_ID_OR_NAME --status completed --report ./report.md
+ah done [ATTEMPT_ID_OR_NAME] --status completed|blocked|failed --report ./report.md
 ah wait RUN_ID --mode all --timeout 120
-ah wait ATTEMPT_ID ah.attempt=OTHER_ATTEMPT_ID --mode any --timeout 30
-ah reap
-ah disk
+ah wait ATTEMPT_ID ah.attempt=OTHER --mode any --timeout 30
+ah reap [--apply]
+ah disk [--apply]
 ah notify send "QA" "Approval requested" --dedupe-key lin-42-qa --blocking
-ah notify digest
+ah notify digest [--ack]
 ah notify retry
 ah lock qa --repo lintel --timeout 0 -- ./run-qa
 ah lock build --repo lintel -- swift build
 ```
 
-`ah done` also accepts `blocked` and `failed`. Omit the attempt argument
-inside a launched agent to use `AH_ATTEMPT_ID`. Reports go to the
-parent address recorded at launch. An unavailable parent leaves a queued
-notification. `ah wait` prints one JSON array with the current state of
-every selected attempt. In `all` mode it returns when every attempt has
-reported or reached a final SQLite state. A blocked terminal interrupts both
-modes and includes a short screen excerpt when readable. Gemini's startup
-authentication status has a 15-second grace period. A terminal error or
-exit without a report also returns early for inspection. A timeout exits with
-code 1.
+Inside an agent omit the attempt: `AH_ATTEMPT_ID` is used. `ah done` writes the
+report, releases the reservation, reads a fresh meter for **that attempt's account
+only**, closes its own finished terminal and tells the parent terminal. It is
+also accepted for an attempt still in `intent`. An unreachable parent leaves a
+queued message; `ah notify retry` retries it up to 5 times and then gives up, and
+gives up at once on a parent address that no longer exists.
 
-`ah reap` and `ah disk` display plans. Add `--apply` to recheck and
-execute eligible actions. Reap checks the worktree registry, local tracking
-refs, and live terminal directories. It can verify a squash merge using
-a merged PR into main at the same commit. A run marked `closed` also
-qualifies for merge eligibility. After closing a terminal, rerun the plan to
-see whether its former worktree is eligible. When needed, reap retains
-submodule repositories in an archive under the Git common directory and
-reports its path. Disk checks the volume containing the state directory and
-stops reclaiming `.build/` caches once the volume reaches the configured
-threshold.
+The attempt's recorded terminal address is the source of truth. `ah` asks
+`hc get ADDRESS --json` for labels and status; the label `ah.attempt` only
+recovers the address of an attempt stuck in `intent`. `ah wait` prints one JSON
+array. In `all` mode it returns when every attempt reported or ended; a blocked
+terminal returns early with a screen excerpt (Gemini's startup auth block gets
+15 s); a terminal that ended without a report returns early too. It follows one
+`hc events` stream per attempt, and rides out an `hc` restart until the timeout
+(exit 1 on timeout).
 
-`ah notify digest` lists undelivered entries from SQLite as JSON.
-`ah notify retry` retries failed desktop deliveries and queued messages to
-stored parent addresses. Ordinary notices and alerts over the daily cap stay
-available in the digest. The build slots and QA lock share the legacy lock
-files under `AH_STATE_DIR/locks`. Use `--dry-run` to inspect the lock and
-screen status. QA checks the screen both before and after acquiring the lock
-when the repository requires it.
+`ah reap` and `ah disk` print plans; `--apply` rechecks and executes. Reap only
+touches worktrees registered in `state.db` and terminals carrying its own label
+and attempt: pushed, clean, inactive, merged (ancestry or exact merged-PR tip).
+Foreign terminals that vanish during planning are not errors. Submodules: the
+checkout must be clean, pushed and without stash, otherwise the worktree is left
+with a reason; no archives are kept in `.git`. Disk only watches the volume of
+the state directory and removes untracked `.build/` caches below the threshold.
 
-Optional lifecycle overrides in `ah-local.toml`, with default values
-shown below.
+`ah notify digest` prints queued notices as JSON; `--ack` marks what it printed
+as read. Build slots and the QA lock use the legacy lock files in
+`$AH_STATE_DIR/locks`; the lock file records `pid=... command=...` and the child
+does not inherit its descriptor.
 
-```toml
-[policy]
-disk_min_free_gb = 25
-notify_blocking_per_day = 3
-reported_terminal_grace_seconds = 86400
-```
-
-Run the suite with Python 3.11+ on PATH. Tests use temporary state directories.
-
-```sh
-python3 -m unittest discover -s tests
-```
-
-See [integration contracts](CONTRACTS.md) for APIs, policies and ownership.
+See [CONTRACTS.md](CONTRACTS.md) for APIs and policies.
