@@ -7,7 +7,7 @@ State lives in `$AH_STATE_DIR/accounts.json` as a flat per-account JSON map:
     }
 Writes are atomic (temp file + fsync + os.replace) under flock on `accounts.json.lock`.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import timedelta
 import fcntl
 import hashlib
@@ -332,57 +332,50 @@ def _opencode_data_dir() -> Path:
     return Path(base).expanduser() / "opencode"
 
 
-def _string_leaves(obj: Any):
-    if isinstance(obj, str):
-        yield obj
-    elif isinstance(obj, dict):
-        for value in obj.values():
-            yield from _string_leaves(value)
-    elif isinstance(obj, list):
-        for value in obj:
-            yield from _string_leaves(value)
-
-
-def _opencode_candidates() -> list[str]:
-    """Every string opencode holds as a credential; only ever hashed, never returned to callers."""
-    data_dir = _opencode_data_dir()
-    found: list[str] = []
-    auth = data_dir / "auth.json"
-    try:
-        entry = json.loads(auth.read_text(encoding="utf-8")).get("opencode-go")
-        found.extend(_string_leaves(entry))
-    except (OSError, ValueError, AttributeError):
-        pass
-    try:
-        with sqlite3.connect(f"file:{data_dir / 'opencode.db'}?mode=ro", uri=True) as db:
-            for (value,) in db.execute("SELECT value FROM credential WHERE active=1"):
-                try:
-                    found.extend(_string_leaves(json.loads(value)))
-                except (TypeError, ValueError):
-                    if isinstance(value, str):
-                        found.append(value)
-    except sqlite3.Error:
-        pass
-    if os.environ.get("OPENCODE_API_KEY"):
-        found.append(os.environ["OPENCODE_API_KEY"])
-    return [value for value in found if value]
+def _opencode_go_key() -> str | None:
+    """Accept only a single unambiguous API key for the launched provider."""
+    root = _opencode_data_dir()
+    auth, database = root / "auth.json", root / "opencode.db"
+    entries = []
+    if auth.exists():
+        data = json.loads(auth.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        if "opencode-go" in data:
+            entries.append(data["opencode-go"])
+    if database.exists():
+        with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(credential)")}
+            provider = next((name for name in ("integration_id", "provider_id", "provider")
+                             if name in columns), None)
+            if provider is None:
+                return None
+            rows = db.execute(f"SELECT value FROM credential WHERE active=1 AND {provider}=?",
+                              ("opencode-go",))
+            entries.extend(json.loads(row[0]) for row in rows)
+    keys = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("type") != "api":
+            return None
+        key = entry.get("key")
+        if not isinstance(key, str) or not key.strip():
+            return None
+        keys.add(key)
+    return keys.pop() if len(keys) == 1 else None
 
 
 def opencode_go_identity() -> str:
-    """Does opencode talk to Go with the same key the Keychain meter reads?
-
-    Compares SHA-256 digests inside this process and returns only `same`, `different`
-    or `unknown` (Keychain unreadable, or opencode holds no credential we can read).
-    """
-    from .meters.common import MeterError, read_keychain
+    """Compare only the active Go API key. The launcher unsets OPENCODE_API_KEY."""
+    from .meters.common import read_keychain
     try:
-        keychain = hashlib.sha256(read_keychain("opencode-go").encode()).digest()
-    except MeterError:
+        key = _opencode_go_key()
+        if key is None:
+            return "unknown"
+        expected = hashlib.sha256(read_keychain("opencode-go").encode()).digest()
+        actual = hashlib.sha256(key.encode()).digest()
+    except (OSError, ValueError, TypeError, sqlite3.Error):
         return "unknown"
-    digests = {hashlib.sha256(value.encode()).digest() for value in _opencode_candidates()}
-    if not digests:
-        return "unknown"
-    return "same" if keychain in digests else "different"
+    return "same" if actual == expected else "different"
 
 
 def _handle(args) -> int:

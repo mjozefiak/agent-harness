@@ -25,8 +25,9 @@ class LockTests(IsolatedTest):
         seen = []
         run.side_effect = lambda *a, **k: seen.append(
             (self.root / "locks" / "build-1.lock").read_text()) or subprocess.CompletedProcess([], 0)
-        locks.run("build", "lintel", ["build-command", "--flag value"], 0)
-        self.assertRegex(seen[0], rf"^pid={os.getpid()} command=build-command '--flag value'")
+        locks.run("build", "lintel", ["/tools/build-command", "--flag", "private-argument"], 0)
+        self.assertRegex(seen[0], rf"^pid={os.getpid()} program=build-command time=[0-9T:.-]+Z\n$")
+        self.assertNotIn("private-argument", (self.root / "locks" / "build-1.lock").read_text())
 
     @patch("ah.locks._screen_locked", side_effect=[False, True])
     @patch("ah.locks.subprocess.run")

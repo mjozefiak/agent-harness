@@ -24,6 +24,16 @@ class NotifyTests(IsolatedTest):
         self.assertEqual(notify.pending(), [])
         self.assertEqual(desktop.call_count, 2)
 
+    @patch("ah.notify.subprocess.run", side_effect=subprocess.TimeoutExpired("desktop", 10))
+    def test_uncertain_delivery_stops_after_the_try_limit(self, desktop):
+        self.assertFalse(notify.send("QA", "Review needed", "qa-1", True))
+        for _ in range(notify.MAX_TRIES + 1):
+            with state.transaction() as db:
+                db.execute("UPDATE notifications SET key='desktop:attempted:2020-01-01'")
+            self.assertEqual(notify.retry(), 0)
+        self.assertEqual(desktop.call_count, notify.MAX_TRIES)
+        self.assertEqual(notify.undelivered(), [])
+
     @patch("ah.notify._desktop", side_effect=[None, True])
     def test_uncertain_delivery_retries_only_after_daily_window(self, desktop):
         self.assertFalse(notify.send("QA", "Review needed", "qa-1", True))

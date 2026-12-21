@@ -4,12 +4,11 @@ import fcntl
 import math
 import os
 import re
-import shlex
 import subprocess
 import time
 from contextlib import ExitStack, contextmanager
 
-from . import config, paths
+from . import config, paths, state
 
 
 def _directory():
@@ -99,7 +98,8 @@ def run(kind: str, repo: str, command: list[str], timeout: float = 3600,
         # For diagnosing a stuck slot: who holds it and what it runs.
         owner.seek(0)
         owner.truncate()
-        owner.write(f"pid={os.getpid()} command={shlex.join(command)[:300]}\n")
+        program = re.sub(r"[^a-zA-Z0-9._+-]", "_", os.path.basename(command[0]))
+        owner.write(f"pid={os.getpid()} program={program} time={state.now()}\n")
         owner.flush()
         try:
             # The descriptor is deliberately not inherited (close_fds, no pass_fds): a helper

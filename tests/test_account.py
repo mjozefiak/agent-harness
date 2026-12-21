@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -192,6 +194,25 @@ class MarkersConfirmationsAndIdentityTests(IsolatedTest):
         from ah import budget
         with self.assertRaisesRegex(ValueError, "accounts.json is unreadable"):
             budget.check("go", "deepseek-v4.1-flash", "worker-app", {"5h": 1})
+
+    def test_identity_ignores_environment_other_providers_and_inactive_keys(self):
+        self.enterContext(patch.dict(os.environ, AH_OPENCODE_DATA_DIR=str(self.root), OPENCODE_API_KEY="sample"))
+        self.enterContext(patch("ah.meters.common.read_keychain", return_value="sample"))
+        self.assertEqual(account.opencode_go_identity(), "unknown")
+        api = json.dumps({"type": "api", "key": "sample"})
+        with closing(sqlite3.connect(self.root / "opencode.db", isolation_level=None)) as db:
+            db.execute("CREATE TABLE credential(integration_id, active, value)")
+            db.executemany("INSERT INTO credential VALUES (?,?,?)", [
+                ("other", 1, api), ("opencode-go", 0, api)])
+            self.assertEqual(account.opencode_go_identity(), "unknown")
+            db.execute("UPDATE credential SET active=1")
+            self.assertEqual(account.opencode_go_identity(), "same")
+            db.execute("INSERT INTO credential VALUES ('opencode-go',1,?)",
+                       (json.dumps({"type": "api", "key": "conflict"}),))
+            self.assertEqual(account.opencode_go_identity(), "unknown")
+        (self.root / "auth.json").write_text(json.dumps({"opencode-go": {"type": "oauth", "key": "sample"}}))
+        (self.root / "opencode.db").unlink()
+        self.assertEqual(account.opencode_go_identity(), "unknown")
 
     def test_opencode_identity_is_compared_in_memory_and_only_a_verdict_is_printed(self):
         data = self.root / "opencode-data"

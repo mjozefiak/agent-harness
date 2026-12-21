@@ -91,13 +91,11 @@ def _deliver(row, limit, *, new=False):
     with state.transaction() as db:
         if delivered:
             db.execute("UPDATE notifications SET delivered=? WHERE id=?", (state.now(), row["id"]))
-        elif delivered is False:
-            if row["tries"] + 1 >= MAX_TRIES:
-                db.execute("UPDATE notifications SET key=?, abandoned=?, tries=tries+1 WHERE id=?",
-                           (_BLOCKING, state.now(), row["id"]))
-            else:
-                db.execute("UPDATE notifications SET key=?, tries=tries+1 WHERE id=?",
-                           (_BLOCKING, row["id"]))
+        else:
+            # Timeouts count as attempts and retain today's slot to avoid duplicate popups.
+            abandoned = state.now() if row["tries"] + 1 >= MAX_TRIES else None
+            db.execute("UPDATE notifications SET key=?, abandoned=?, tries=tries+1 WHERE id=?",
+                       (slot if delivered is None else _BLOCKING, abandoned, row["id"]))
     return delivered is True
 
 
