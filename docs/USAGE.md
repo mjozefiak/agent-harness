@@ -258,6 +258,64 @@ as read. Build slots and the QA lock use the legacy lock files in
 `$AH_STATE_DIR/locks`; the lock file records only the PID, program basename and UTC
 time. The child does not inherit the descriptor.
 
+## 7. Linear <-> GitHub bridge, queue, decisions and questions (B-bridge)
+
+Configure `[bridge]` in `config/policy.toml` (overridable in `local.toml`):
+`linear_cli`, `gh_cli`, `linear_team`, `default_repo`, `repo_labels` (e.g.
+`"area:web" = "lintel-web"`), and `digest_hours` (`[9, 17]` in `policy.pace_timezone`).
+
+```sh
+ah bridge sync [--dry-run | --apply] [--repo REPO] [--team TEAM] [--json]
+ah bridge ls [--state STATE] [--repo REPO] [--json]
+ah bridge show LIN-124
+ah bridge link LIN-124 --repo lintel --gh 532 [--pr 518]
+ah bridge defer LIN-124 --until 2026-12-22T08:00:00Z --reason "screen locked"
+ah bridge undefer LIN-124
+
+ah queue next [--repo REPO] [--json]
+ah queue ls [--repo REPO] [--all] [--json]
+
+ah decision record LIN-42 --text "Use native sheet" --spec-sha SHA [--head HEAD] [--worktree DIR] [--reply-to COMMENT_ID]
+ah decision qa-head LIN-42 --head HEAD
+ah decision spec-update LIN-42 --spec-sha SHA
+ah decision valid LIN-42 --spec-sha SHA [--head HEAD] [--json]
+ah decision ls [LIN-42] [--json]
+
+ah question ask LIN-42 --text "Show badge?" --recommendation "Hide by default" [--blocking] [--spec-sha SHA]
+ah question digest [--ack] [--scheduled] [--json]
+ah question answer 1 --text "Hide by default" [--spec-sha SHA] [--head HEAD] [--worktree DIR]
+ah question ls [LIN-42] [--all] [--json]
+```
+
+- **Bridge (`ah bridge sync`)**: reads Linear via `linear api` (checks GraphQL `errors` even when
+  the exit status is 0); issues live in Linear and PRs on GitHub, and the GitHub issue/PR links
+  come from Linear attachments. The bridge **never writes to GitHub** and writes to Linear only the
+  decision comment: `--apply` only records local `LIN <-> GH#` links, states and `blocks`
+  dependencies in `state.db`. The default dry-run is read-only (it creates no file in the state
+  directory and runs no migration; the copy of an active database without its `-shm` is read from
+  a temporary copy). The repo of a ticket comes from its link, issue and PR alike; conflicting
+  links (also a PR whose repo changed) skip the ticket and the plan says why. `unlinked` lists
+  tickets with no GitHub issue.
+- **Queue (`ah queue next`)**: orders eligible tickets by active cycle first, then critical path
+  depth and downstream unblocked count, then priority. Skips blocked, waiting-for-decision,
+  deferred, block-parent, `build_ready` and terminal (`accepted`, `canceled`) tickets, and tickets
+  the supervisor holds (a deferral that is not ready yet, an exhausted retry budget).
+- **Decision registry (`ah decision`)**: records a Linear comment (`--reply-to` for replies),
+  persists spec SHA and timestamp in `state.db`, and writes `.ai/decisions/<LIN>.md` in the
+  project worktree (returning its path; committing stays with the orchestrator, and protected
+  checkouts and symlinks are refused before anything is posted). The decision is active only once
+  the file was written. `ah decision spec-update` voids the previous approval (the ticket returns
+  to `spec_waiting`). `ah decision valid` exits 0 only while the spec SHA and QA HEAD match.
+- **Non-blocking questions (`ah question`)**: `ask` marks the ticket `spec_waiting` so the queue
+  moves on immediately. Only `--blocking` questions send macOS notifications (deduplicated, capped
+  at `notify_blocking_per_day = 3`; overflow moves to the digest). `digest` collects open
+  questions with recommendations (2x daily with `--scheduled`). `answer` records the decision via
+  the registry and rejects late answers (spec or QA head differs from the question's, a later
+  decision exists, or the question has no spec SHA) with exit 1 so stale approvals can never be
+  used; a rejected answer changes no decision, spec or QA head. A direct `ah decision record`
+  closes the ticket's open questions of that version. Identical wording for a newer spec is a new
+  question, and so is asking again after a question was closed.
+
 See [CONTRACTS.md](CONTRACTS.md) for APIs and policies.
 
 ## Supervisor and ticket retries (Block B)

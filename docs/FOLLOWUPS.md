@@ -52,3 +52,14 @@ Przed włączeniem `--apply` trzeba zamknąć wszystkie punkty 1–6 poniżej.
 ## Accepted risk at merge of PR #2 (orchestrator decision, 2026-12-21)
 - **Codex write dirs: swap between check and use (r-int6 #2).** A directory in `reports_root` replaced by a symlink after the check and before the client starts can redirect `--add-dir`. Outside the threat model for Block A: a sandboxed Codex agent has write access only inside `reports/<date>` and its own `inbox/<id>`, not to their parents, so it cannot perform the swap; unsandboxed clients are not bounded by this check at all. Block B: create and hold the directories via `openat`/`O_NOFOLLOW` descriptors, or give each attempt a private report dir created under a root-owned-by-harness parent; add race regression tests.
 - **First start with `reports_root` under the state dir and no `reports/` yet** refuses before `mkdir` (r-int6 follow-up). Workaround: `mkdir ~/.lintel-agents/reports` once at install.
+
+## B-bridge (review PR #5, round 1)
+
+- **Tracker moved to Linear** (decision of 2026-12-21, round 2): `ah bridge push`, the `ah:linear`
+  marker and every GitHub read of the bridge were removed; `ah bridge sync` only reads Linear and
+  writes the local `state.db`. Any future GitHub write (issue edit/close) needs its own design.
+  The `gh_cli` key of `[bridge]` is now unused and can be dropped from the config schema.
+- A comment posted to Linear for an answer that is rejected in the final transaction (the spec or QA
+  head moved while publishing) stays in Linear; the CLI reports its id but nothing retracts it.
+- Retry after a refused decision file *after* a posted comment (not the symlink case, which is checked
+  first) posts a second comment.

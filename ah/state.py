@@ -1,12 +1,15 @@
 """Transactional local state. No connection or filesystem access at import time."""
 import json
 import secrets
+import shutil
 import sqlite3
+import tempfile
 import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Iterable, NamedTuple
 
 from . import paths
@@ -88,6 +91,89 @@ _STALE_MARGIN = (
     "ALTER TABLE pace_snapshots ADD COLUMN stale_margin REAL NOT NULL DEFAULT 0",
     "DELETE FROM pace_snapshots",
 )
+# v5 is reserved for B-sup; v6 belongs to B-bridge (independent and idempotent).
+_BRIDGE = (
+    """CREATE TABLE IF NOT EXISTS tickets (
+        linear_id TEXT PRIMARY KEY,
+        linear_uuid TEXT,
+        repo TEXT NOT NULL,
+        gh_issue INTEGER,
+        gh_pr INTEGER,
+        title TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL DEFAULT 'idea'
+            CHECK(state IN (
+                'idea', 'spec_waiting', 'spec_approved',
+                'in_progress', 'build_ready', 'accepted', 'fixes', 'canceled'
+            )),
+        linear_state TEXT NOT NULL DEFAULT '',
+        linear_state_type TEXT NOT NULL DEFAULT '',
+        cycle_id TEXT,
+        cycle_number INTEGER,
+        in_active_cycle INTEGER NOT NULL DEFAULT 0,
+        parent_id TEXT,
+        is_block INTEGER NOT NULL DEFAULT 0,
+        priority INTEGER NOT NULL DEFAULT 0,
+        labels_json TEXT NOT NULL DEFAULT '[]',
+        waiting_decision INTEGER NOT NULL DEFAULT 0,
+        deferred_until TEXT,
+        defer_reason TEXT,
+        spec_sha TEXT,
+        qa_head TEXT,
+        content_hash TEXT,
+        linear_updated_at TEXT,
+        synced_at TEXT,
+        updated_at TEXT NOT NULL)""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS tickets_gh_issue
+       ON tickets(repo, gh_issue) WHERE gh_issue IS NOT NULL""",
+    "CREATE INDEX IF NOT EXISTS tickets_state ON tickets(state)",
+    "CREATE INDEX IF NOT EXISTS tickets_cycle ON tickets(in_active_cycle, priority)",
+    """CREATE TABLE IF NOT EXISTS ticket_dependencies (
+        blocker_id TEXT NOT NULL,
+        blocked_id TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'linear',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(blocker_id, blocked_id))""",
+    "CREATE INDEX IF NOT EXISTS ticket_deps_blocked ON ticket_dependencies(blocked_id)",
+    """CREATE TABLE IF NOT EXISTS decision_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ticket_id TEXT NOT NULL,
+        question_id INTEGER,
+        decision_text TEXT NOT NULL,
+        spec_sha TEXT NOT NULL,
+        qa_head TEXT,
+        recorded_at TEXT NOT NULL,
+        linear_comment_id TEXT,
+        reply_to_comment_id TEXT,
+        file_path TEXT,
+        superseded_at TEXT,
+        invalid_reason TEXT)""",
+    "CREATE INDEX IF NOT EXISTS decision_records_ticket ON decision_records(ticket_id, id DESC)",
+    """CREATE TABLE IF NOT EXISTS ticket_questions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ticket_id TEXT NOT NULL,
+        text TEXT NOT NULL,
+        recommendation TEXT NOT NULL DEFAULT '',
+        blocking INTEGER NOT NULL DEFAULT 0,
+        spec_sha TEXT,
+        qa_head TEXT,
+        asked_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open'
+            CHECK(status IN ('open', 'answered', 'stale', 'canceled')),
+        answer_text TEXT,
+        answered_at TEXT,
+        decision_id INTEGER,
+        digest_sent_at TEXT,
+        dedupe_key TEXT NOT NULL UNIQUE)""",
+    "CREATE INDEX IF NOT EXISTS ticket_questions_ticket ON ticket_questions(ticket_id, status)",
+    "CREATE INDEX IF NOT EXISTS ticket_questions_status ON ticket_questions(status, asked_at)",
+    """CREATE TABLE IF NOT EXISTS bridge_digest_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        slot TEXT NOT NULL UNIQUE,
+        sent_at TEXT NOT NULL,
+        question_count INTEGER NOT NULL DEFAULT 0,
+        notice_count INTEGER NOT NULL DEFAULT 0)""",
+)
 _MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY, _PACE_AND_NOTIFY, _STALE_MARGIN)
 
 # v5. SQLite cannot widen a CHECK in place. Keep the v1 definitions frozen,
@@ -122,7 +208,8 @@ _SUPERVISOR = (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), label TEXT NOT NULL,
         since TEXT NOT NULL, resume TEXT)""",
 )
-_MIGRATIONS += (_SUPERVISOR,)
+_MIGRATIONS += (_SUPERVISOR,)  # v5
+_MIGRATIONS += (_BRIDGE,)  # v6
 FINAL += ("lost",)
 _TRANSITIONS["launched"].add("lost")
 _TRANSITIONS["running"].add("lost")
@@ -212,6 +299,73 @@ def transaction():
     """Short write transactions for worktrees, decisions and notifications."""
     with _connection() as db, _write(db):
         yield db
+
+
+def _readonly_copy(path):
+    """Read-only handle on a private copy of the database and its WAL, in a temp directory."""
+    tmp = tempfile.TemporaryDirectory(prefix="ah-readonly-")
+    try:
+        copy = Path(tmp.name) / path.name
+        shutil.copyfile(path, copy)
+        wal = path.with_name(path.name + "-wal")
+        if wal.is_file():
+            shutil.copyfile(wal, copy.with_name(copy.name + "-wal"))
+        db = sqlite3.connect(copy)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only = ON")
+        db.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+    except BaseException:
+        tmp.cleanup()
+        raise
+    return db, tmp
+
+
+@contextmanager
+def readonly():
+    """Read-only view for plans: never creates, migrates or writes anything in the state directory.
+
+    Yields None when there is no database yet (an empty state). A clean database (no WAL files, so
+    no writer holds it open) is opened `immutable`, which creates no `-shm`/`-wal` side files. A
+    live one (both `-wal` and `-shm` present) is read with `mode=ro`. A database whose `-wal` and
+    `-shm` do not come as a pair (a copy taken while a writer was active) would need a new `-shm`
+    next to it, so the database and its WAL are read from a private copy in a temp directory.
+    The schema may be older than the current one, so callers must tolerate missing tables
+    (see `has_table`).
+    """
+    path = paths.database()
+    if not path.is_file():
+        yield None
+        return
+    wal = path.with_name(path.name + "-wal").exists()
+    shm = path.with_name(path.name + "-shm").exists()
+    db = tmp = None
+    if wal == shm:
+        flags = "mode=ro" if wal else "mode=ro&immutable=1"
+        try:
+            db = sqlite3.connect(f"{path.as_uri()}?{flags}", uri=True)
+            db.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+        except sqlite3.Error:
+            if db is not None:
+                db.close()
+            db = None
+            if not wal:
+                raise
+    if db is None:
+        db, tmp = _readonly_copy(path)
+    else:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only = ON")
+    try:
+        yield db
+    finally:
+        db.close()
+        if tmp is not None:
+            tmp.cleanup()
+
+
+def has_table(db, name: str) -> bool:
+    return db is not None and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
 def _run(db, task_id, repo, title, run_id):
