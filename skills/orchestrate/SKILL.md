@@ -69,7 +69,8 @@ PR-y spoza repo czekają na właściciela. Etykiet `automerge` nie dokładasz po
    i wkleja do raportu, zakazy, ścieżka i format raportu, zdanie „nie wiesz, napisz to”. Agent ma przeczytać
    `AGENTS.md`, `SDLC.md`, `CODE_REVIEW.md` i pasujące `.claude/rules/*.md` w worktree. Repo `lintel` jest publiczne:
    w ticketach i briefach żadnych sekretów ani danych osobowych.
-5. **Start.** Worktree, potem launch (profil i model z routingu, nie z głowy; `ah budget check` pokaże, co wolno):
+5. **Start.** Raporty agentów w `~/.lintel-agents/reports/<data>/` (`--report-dir`); Codex w piaskownicy nie dostanie
+   zapisu do katalogu pod `~/.lintel-agents/<data>/`. Worktree, potem launch (profil i model z routingu, nie z głowy; `ah budget check` pokaże, co wolno):
    ```sh
    ah worktree new lintel feature/lin-125-opis --base origin/main     # drukuje ścieżkę
    ah launch --role impl --name lin-125-impl --brief BRIEF.md --cwd ŚCIEŻKA [--model M --effort E]
@@ -89,6 +90,8 @@ timeoucie kończy z kodem 1, więc pętla czeka dalej (do 6 h, potem sprawdź st
 jej fragmentu ekranu i odpowiadasz przez `hc send <adres> "..."`. Kilka agentów jednego ticketu: jedna pętla po
 `run_id`. Dla Codexa `ah wait` wciąga też raport z jego skrzynki, więc po nim możesz od razu zrobić `ah commit`.
 Nie używaj `sleep` na pierwszym planie ani `hc wait --output`.
+Powłoka to zsh: listę ID podawaj wprost albo jako tablicę (`ah wait "${ids[@]}"`); niecytowane `$ids` nie dzieli się
+na słowa i `ah wait` dostaje jeden argument („unknown attempt”).
 
 ## Budżety i routing
 
@@ -180,4 +183,6 @@ Digest pytań: `ah question digest`; kolejka powiadomień: `ah notify digest [--
 
 Polecenia z wierszy B-bridge i B-sup istnieją po scaleniu Bloku B; do tego czasu rób to ręcznie (Linear, `hc`) i zapisuj w raporcie.
 Podgląd agenta: `hc read ADRES`, wiadomość: `hc send ADRES "tekst"`, lista: `hc ls`. Pomocnicze procesy (np. `caffeinate -dims`)
-tylko przez `hc run --bg --name N --no-notify -- CMD`. Nowy folder raz pyta o zaufanie: `hc keys ADRES down enter`.
+tylko przez `hc run --bg --name N --no-notify -- CMD`. Pytanie o zaufanie nowego folderu obsługuje `ah launch`. Gdy trzeba ręcznie,
+najpierw `hc read ADRES`: Claude ma domyślnie zaznaczone „No, exit” (`hc keys ADRES down`, sprawdź `❯ Yes`, potem `enter`),
+Codex i agy domyślnie „Yes” (samo `enter`). agy zaraz po starcie chwilowo zgłasza `blocked (auth)`: odczekaj ok. 15 s.
