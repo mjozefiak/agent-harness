@@ -134,8 +134,14 @@ class BridgeTestBase(IsolatedTest):
         os.environ["FAKE_LINEAR_STATE"] = str(self.linear_state)
         os.environ["FAKE_GH_STATE"] = str(self.gh_state)
         self.local_toml.write_text(
-            f'[bridge]\nlinear_cli = "{self.linear_bin}"\ngh_cli = "{self.gh_bin}"\n'
+            f'[bridge]\nlinear_cli = "{self.linear_bin}"\n[clients]\ngh = "{self.gh_bin}"\n'
         )
+
+    def mark_ready(self, *ids):
+        with state.transaction() as db:
+            for tid in ids:
+                db.execute("UPDATE tickets SET labels_json=? WHERE linear_id=?",
+                           (json.dumps(["state:agent-ready"]), tid))
 
     def set_linear_data(self, payload: dict):
         self.linear_state.write_text(json.dumps(payload))
@@ -463,7 +469,8 @@ class BridgeTests(BridgeTestBase):
         self.assertEqual(linear_bridge.get_ticket("LIN-5")["state"], "spec_waiting")
         self.assertIsNone(queue.next_ticket())
 
-        self.set_issues([_issue_node("LIN-5", "Five", state_name="Todo", state_type="unstarted")])
+        self.set_issues([_issue_node("LIN-5", "Five", state_name="Todo", state_type="unstarted",
+                                     labels=["state:agent-ready"])])
         linear_bridge.sync(apply=True)
         ticket = linear_bridge.get_ticket("LIN-5")
         self.assertEqual((ticket["state"], ticket["waiting_decision"]), ("idea", False))
@@ -484,9 +491,43 @@ class BridgeTests(BridgeTestBase):
         self.assertEqual((ticket["state"], ticket["waiting_decision"]), ("spec_waiting", True))
         self.assertIsNone(queue.next_ticket())
 
+    def test_om_labels_survive_reconciliation_and_label_only_changes(self):
+        from ah import decisions, queue
+        def sync(labels):
+            self.set_issues([_issue_node("LIN-1", "Story", state_type="unstarted", labels=labels)])
+            return linear_bridge.sync(apply=True)
+        sync(["state:needs-decision", "state:agent-ready"])
+        self.assertEqual(linear_bridge.get_ticket("LIN-1")["state"], "spec_waiting")
+        decisions.record("LIN-1", "OK", "v1", worktree=self.root, post_linear=False)
+        self.assertTrue(linear_bridge.get_ticket("LIN-1")["waiting_decision"])
+        self.assertIsNone(queue.next_ticket())
+        sync(["state:agent-ready"])
+        self.assertEqual(queue.next_ticket()["linear_id"], "LIN-1")
+        self.assertTrue(sync([])["actions"])
+        self.assertEqual(queue.rank()["skipped"][0]["skip_reasons"], ["not_agent_ready"])
+        self.assertEqual(sync([])["actions"], [])
+
+    def test_manual_repo_change_requires_explicit_pr_resolution(self):
+        self.set_issues([_issue_node("LIN-1", "Web", attachments=[
+            {"url": "https://github.com/mjozefiak/lintel-web/pull/7"}])])
+        linear_bridge.sync(apply=True)
+        link = linear_bridge.link_ticket
+        with self.assertRaisesRegex(linear_bridge.BridgeError, "--pr"):
+            link("LIN-1", "lintel", 9)
+        self.assertEqual(linear_bridge.get_ticket("LIN-1")["repo"], "lintel-web")
+        self.assertEqual(link("LIN-1", "lintel-web", 9)["gh_pr"], 7)
+        with self.assertRaises(ValueError):
+            link("LIN-1", "lintel", 9, gh_pr=0)
+        self.assertEqual(link("LIN-1", "lintel", 9, gh_pr=12)["gh_pr"], 12)
+        self.assertIsNone(link("LIN-1", "lintel-web", 9, clear_pr=True)["gh_pr"])
+
     def test_bridge_config_validation(self):
         cfg = config.load()
         self.assertEqual(cfg["bridge"]["linear_team"], "LIN")
+        self.assertNotIn("gh_cli", linear_bridge.bridge_config(cfg))
+        self.local_toml.write_text('[bridge]\ngh_cli = "/bin/gh"\n')
+        with self.assertRaises(config.ConfigError):
+            config.load()
         self.local_toml.write_text('[bridge]\ndefault_repo = "nonexistent"\n')
         with self.assertRaises(config.ConfigError):
             config.load()

@@ -49,6 +49,12 @@ week = 4
 week = 2
 month = 1
 
+# One review on gemini-4-carbon (high) used about 6-7% of the week and 25-30% of the 5h window
+# (2026-12-21, two reviews on google-ai-pro), against the provider default of 15 / 4.
+[budget.model_reservation."gemini-4-carbon"]
+5h = 28
+week = 7
+
 [budget.profile_factor]
 # Unlisted profiles use a factor of 1.
 
@@ -93,7 +99,6 @@ routine-judge = [{ model = "sonnet", effort = "medium" }]
 
 [bridge]
 linear_cli = "/opt/homebrew/bin/linear"
-gh_cli = "/opt/homebrew/bin/gh"
 linear_team = "LIN"
 default_repo = "lintel"
 repo_labels = { "area:web" = "lintel-web" }

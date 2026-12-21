@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Protocol
 
-from . import config, locks, paths, state, worktree
+from . import commit, config, locks, paths, reap, state, worktree
 
 EXIT_DEFERRED = 75  # EX_TEMPFAIL: nothing is wrong, try again when the reason is gone
 REASONS = ("screen_locked", "screen_unknown", "build_slot_busy", "qa_lock_busy")
@@ -50,34 +50,94 @@ class Ticket:
     key: str                      # Linear key, e.g. LIN-125
     title: str
     repo: str                     # key in config/repos, e.g. lintel
-    sha: str                      # merge commit of a closed ticket, or the head of a --pr request
+    sha: str                      # merge commit of a closed ticket or a merged PR
     pr: int | None = None
     body: str = ""                # PR description: untrusted text
     artifacts: str | None = None  # directory with QA evidence (screenshots)
     preview_url: str | None = None
 
     def check(self) -> "Ticket":
-        if not (isinstance(self.key, str) and self.key.strip() and isinstance(self.title, str)
+        if not (isinstance(self.key, str) and _BLOCK.fullmatch(self.key) and isinstance(self.title, str)
+                and isinstance(self.body, str) and (self.artifacts is None or isinstance(self.artifacts, str))
                 and isinstance(self.repo, str) and isinstance(self.sha, str)
                 and _SHA.fullmatch(self.sha)):
-            raise PackageError(f"invalid ticket {str(self.key)[:40]!r}: key, repo and a 40-digit commit are required")
+            raise PackageError("invalid ticket: Linear key, text, repo and a 40-digit commit are required")
+        if self.preview_url is not None and not config.valid_preview_url(self.preview_url):
+            raise PackageError(f"invalid preview_url for {self.key}: expected HTTPS without credentials")
         if self.pr is not None and (type(self.pr) is not int or self.pr < 1):
             raise PackageError(f"invalid PR number for {self.key}")
         return self
 
 
 class PackageSource(Protocol):
-    """What the package needs from the Linear/GitHub bridge (B-bridge fills it in after the merge)."""
+    """Read-only ticket and PR data for a receiving package."""
 
     def block(self, key: str) -> list[Ticket]:
         """Closed tickets of the block `key` (e.g. LIN-124) with the commit each one landed as."""
 
     def pull_request(self, repo: str, number: int) -> Ticket:
-        """One PR of the repository `repo` (a config key) with its head commit."""
+        """One PR of the repository `repo` (a config key) with its merge commit."""
+
+
+class BridgeSource:
+    """Take a local snapshot first. No GitHub request holds a database transaction."""
+
+    def __init__(self, cfg):
+        self.repos = cfg["repos"]
+        self.gh = config.client_path("gh", cfg)
+
+    def block(self, key):
+        with state.readonly() as db:
+            if not state.has_table(db, "tickets"):
+                raise PackageError("no tickets. Run ah bridge sync --apply")
+            rows = db.execute("""SELECT c.linear_id, c.title, c.repo, c.gh_pr FROM tickets b
+                                 LEFT JOIN tickets c ON c.parent_id=b.linear_id AND c.state='accepted'
+                                 WHERE b.linear_id=? AND b.is_block=1 ORDER BY c.linear_id""",
+                              (key,)).fetchall()
+        if not rows:
+            raise PackageError(f"unknown block {key}. Run ah bridge sync --apply")
+        return [self._ticket(row) for row in rows if row["linear_id"] is not None]
+
+    def pull_request(self, repo, number):
+        rows = []
+        with state.readonly() as db:
+            if state.has_table(db, "tickets"):
+                rows = db.execute("""SELECT linear_id, title, repo, gh_pr FROM tickets
+                                     WHERE repo=? AND gh_pr=?""", (repo, number)).fetchall()
+        if len(rows) != 1:
+            raise PackageError(f"{repo}#{number}: expected one linked ticket. Check ah bridge sync --apply")
+        return self._ticket(rows[0])
+
+    def _ticket(self, row):
+        key, repo, number = row["linear_id"], row["repo"], row["gh_pr"]
+        if type(number) is not int or number < 1:
+            raise PackageError(f"{key}: no linked PR. Check ah bridge sync --apply")
+        if repo not in self.repos:
+            raise PackageError(f"{key}: unknown repository")
+        settings = self.repos[repo]
+        ref = f"{key} ({repo}#{number})"
+        env = commit.gh_environment(settings)
+        token = commit._token(settings, gh=self.gh)
+        if not token:
+            raise PackageError(f"{ref}: no gh token for the repository account")
+        env["GH_TOKEN"] = token
+        command = [self.gh, "pr", "view", str(number), "-R", settings["github"],
+                   "--json", "mergeCommit,body,headRefOid,state"]
+        try:
+            data = json.loads(reap._external(command, "gh pr view", env=env).stdout)
+        except ValueError:
+            raise PackageError(f"{ref}: cannot read PR with gh pr view") from None
+        if not isinstance(data, dict) or data.get("state") != "MERGED":
+            raise PackageError(f"{ref}: PR is not merged")
+        merge = data.get("mergeCommit")
+        sha = merge.get("oid") if isinstance(merge, dict) else None
+        if not isinstance(sha, str) or not _SHA.fullmatch(sha):
+            raise PackageError(f"{ref}: missing or invalid merge commit")
+        return Ticket(key, row["title"], repo, sha, number, body=data.get("body") or "")
 
 
 class StaticSource:
-    """A PackageSource over fixed data: the test double, and `--source-file` before the bridge lands."""
+    """A PackageSource over fixed data for tests and --source-file."""
 
     def __init__(self, blocks: dict | None = None, pulls: dict | None = None):
         self.blocks, self.pulls = blocks or {}, pulls or {}
@@ -134,23 +194,23 @@ def parse_request(block: str | None = None, pr: str | None = None) -> Request:
 class Tools:
     """Everything that touches the machine, so tests can replace it."""
     run: Callable = None       # (argv) -> (returncode, output)
-    locked: Callable = None    # (kind, repo, command, timeout) -> returncode, under `ah lock`
+    hold: Callable = None     # (kind, repo, timeout, program) -> lock context
+    execute: Callable = None  # (command, timeout=...) -> returncode
     screen: Callable = None    # () -> True locked / False unlocked / None unknown
-    new_worktree: Callable = None  # (repo, branch, base) -> Path
+    new_worktree: Callable = None  # (repo, branch, base, run_id=...) -> Path
     clock: Callable = None     # () -> aware UTC datetime
 
     def __post_init__(self):
         self.run = self.run or _run
-        self.locked = self.locked or (lambda kind, repo, command, timeout:
-                                      locks.run(kind, repo, command, timeout))
+        self.hold = self.hold or locks.hold
+        self.execute = self.execute or locks.execute
         self.screen = self.screen or locks._screen_locked
-        self.new_worktree = self.new_worktree or (lambda repo, branch, base:
-                                                  worktree.new(repo, branch, base=base))
+        self.new_worktree = self.new_worktree or worktree.new
         self.clock = self.clock or (lambda: datetime.now(timezone.utc))
 
 
 def _run(argv, timeout=120):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = reap._git_env()
     try:
         proc = subprocess.run(argv, text=True, capture_output=True, timeout=timeout, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -169,6 +229,8 @@ def settings(cfg: dict) -> dict:
 def _clean(text, limit=200) -> str:
     """One line of untrusted text: no control characters, bounded."""
     text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text)).strip()
+    text = re.sub(r"/Users/[^/\s]+", "~", text, flags=re.I)
+    text = text.replace("<", "&lt;").replace("![", "&#33;[")
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
@@ -180,7 +242,7 @@ def _heading(line):
 def _section(body: str, names: tuple[str, ...]) -> list[str]:
     """Lines under the first heading whose text starts with one of `names`, up to the next heading
     of the same or a higher level."""
-    lines = re.sub(r"<!--.*?-->", "", body or "", flags=re.S).splitlines()
+    lines = re.sub(r"<!--.*?(?:-->|$)", "", body or "", flags=re.S).splitlines()
     for i, line in enumerate(lines):
         h = _heading(line)
         if h and h[1].startswith(names):
@@ -251,6 +313,7 @@ def card(request: Request, tickets: list[Ticket], build: dict, cfg: dict, target
     repos = cfg["_repos"]
     changes, plans, rows = [], [], []
     for t in tickets:
+        t.check()
         slug = repos[t.repo]["github"]
         ref = f"[#{t.pr}](https://github.com/{slug}/pull/{t.pr}), " if t.pr else ""
         changes.append(f"- **{_clean(t.key, 40)}**: {_clean(t.title)} ({ref}`{t.sha[:9]}`)")
@@ -259,9 +322,9 @@ def card(request: Request, tickets: list[Ticket], build: dict, cfg: dict, target
         plans += [f"- [ ] {s} ({_clean(t.key, 40)})" for s in scenarios(t.body)]
         rows += [(t.key, *row) for row in _shots(t, target)]
     table = ["| Ticket | Ekran | Jasny | Ciemny |", "|---|---|---|---|"]
-    table += [f"| {_clean(k, 40)} | {n.replace('|', '/')} | {_img(light)} | {_img(dark)} |" for k, n, light, dark in rows]
+    table += [f"| {_clean(k, 40)} | {_clean(n).replace('|', '/')} | {_img(light)} | {_img(dark)} |" for k, n, light, dark in rows]
     previews = [t.preview_url for t in tickets if t.preview_url]
-    preview = _clean(previews[0], 300) if previews else (cfg["preview_url"] or "brak: źródło nie podało adresu podglądu")
+    preview = _clean(previews[0] if previews else cfg["preview_url"], 300) or "brak: źródło nie podało adresu podglądu"
     app = (f"`{APP_NAME}` (odizolowany profil QA), uruchom `launch.command` z tego katalogu"
            if build.get("app") else "brak: w tym pakiecie nie ma zmian aplikacji")
     verification = ([f"- codesign: {build['codesign']}", f"- start aplikacji (smoke): {build['smoke']}",
@@ -293,7 +356,7 @@ def _tip(shas: list[str], checkout: str, tools: Tools) -> str:
     unique = list(dict.fromkeys(shas))
     for candidate in unique:
         for other in unique:
-            if other == candidate:
+            if other == candidate and len(unique) > 1:
                 continue
             code, _ = tools.run(["git", "-C", checkout, "merge-base", "--is-ancestor", other, candidate])
             if code == 1:
@@ -397,6 +460,8 @@ def build(request: Request, source: PackageSource, tools: Tools | None = None, *
         tickets = _resolve(request, source, cfg)
         fingerprint = _fingerprint(tickets)
         if not force and (folder := _reusable(request, fingerprint)):
+            with state.transaction() as db:
+                db.execute("DELETE FROM packages WHERE request=? AND status='deferred'", (request.id,))
             return dict(status="ready", path=str(folder), card=str(folder / "card.md"), reused=True)
         sha = _build_target(tickets, cfg, tools)
         try:
@@ -440,6 +505,13 @@ def _build(request, tickets, sha, fingerprint, tools, cfg):
         shutil.rmtree(target, ignore_errors=True)  # nothing of value yet: only the attempt itself
         raise
     except (ValueError, OSError) as exc:
+        for entry in target.iterdir():
+            if entry.is_symlink():
+                entry.unlink()
+            elif entry.is_dir():
+                shutil.rmtree(entry)
+            elif entry.name not in {"build.log", "codesign.txt"}:
+                entry.unlink()
         _write(target / "FAILED.txt", str(exc) + "\n")
         _finish(request, "failed", fingerprint, sha, target, str(exc))
         raise
@@ -450,13 +522,19 @@ def _build(request, tickets, sha, fingerprint, tools, cfg):
 def _app(request, sha, stamp, target, tools, cfg):
     repo = cfg["app_repo"]
     branch = f"pkg/{request.label.lower()}-{stamp.lower()}-{secrets.token_hex(3)}"
-    tree = Path(tools.new_worktree(repo, branch, sha))
-    script = Path(cfg["app_script"])
     log = target / "build.log"
-    command = ["/bin/sh", "-c", 'cd "$1" && log=$2 && shift 2 && exec "$@" >"$log" 2>&1', "sh", str(tree),
-               str(log), "/usr/bin/env", "CONFIGURATION=debug", f"DIST_DIR={target}", "/bin/zsh", str(script)]
     try:
-        code = tools.locked("build", repo, command, cfg["lock_timeout"])
+        with tools.hold("build", repo, cfg["lock_timeout"], cfg["app_script"]):
+            run_id = state.create_run(branch, repo)
+            try:
+                tree = tools.new_worktree(repo, branch, sha, run_id=run_id)
+                command = ["/bin/sh", "-c", 'cd "$1" && log=$2 && shift 2 && exec "$@" >"$log" 2>&1',
+                           "sh", str(tree), str(log), "/usr/bin/env", "CONFIGURATION=debug",
+                           f"DIST_DIR={target}", "/bin/zsh", cfg["app_script"]]
+                code = tools.execute(command)
+            finally:
+                with state.transaction() as db:
+                    db.execute("UPDATE runs SET status='closed' WHERE run_id=?", (run_id,))
     except TimeoutError:
         raise Deferred("build_slot_busy", f"no free build slot within {cfg['lock_timeout']:g}s") from None
     if code:
@@ -469,13 +547,16 @@ def _app(request, sha, stamp, target, tools, cfg):
     if code:
         raise PackageError(f"codesign verification failed (exit {code}); see {target / 'codesign.txt'}")
     smoke = "pominięty (wyłączony w konfiguracji)"
+    profile = target / "profile"
+    profile.mkdir(mode=0o700, exist_ok=True)
     if cfg["smoke"]:
-        profile = target / "profile"
-        profile.mkdir(mode=0o700, exist_ok=True)
         probe = [str(app / "Contents" / "MacOS" / "Lintel-QA"), "--qa", "--qa-data-root", str(profile / "smoke"),
                  "--qa-quit-after", str(cfg["smoke_quit_after"])]
         try:
-            code = tools.locked("qa", repo, probe, cfg["lock_timeout"])
+            with tools.hold("qa", repo, cfg["lock_timeout"], probe[0]):
+                code = tools.execute(probe, timeout=cfg["smoke_quit_after"] + 30)
+        except subprocess.TimeoutExpired:
+            raise PackageError("the QA app smoke start timed out") from None
         except TimeoutError:
             raise Deferred("qa_lock_busy", f"QA lock busy for {cfg['lock_timeout']:g}s") from None
         except ValueError as exc:
@@ -516,11 +597,8 @@ def packages(status: str | None = None) -> list[dict]:
     return out
 
 
-def _source(args):
-    if not args.source_file:
-        raise PackageError("no package source: pass --source-file (the bridge source is wired in "
-                           "after the B-bridge merge, see docs/FOLLOWUPS.md)")
-    return StaticSource.from_file(args.source_file)
+def _source(args, cfg):
+    return StaticSource.from_file(args.source_file) if args.source_file else BridgeSource(cfg)
 
 
 def _handle(args) -> int:
@@ -534,11 +612,12 @@ def _handle(args) -> int:
                 print(r["id"], r["request"], r["status"], r["reason"] or "-", r["path"] or "-", sep="\t")
         return 0
     request = parse_request(args.block, args.pr)
-    source = _source(args)
+    cfg = config.load()
+    source = _source(args, cfg)
     if args.dry_run:
-        print(json.dumps(plan(request, source), ensure_ascii=False))
+        print(json.dumps(plan(request, source, cfg=settings(cfg)), ensure_ascii=False))
         return 0
-    result = build(request, source, force=args.force)
+    result = build(request, source, force=args.force, cfg=settings(cfg))
     print(json.dumps(result, ensure_ascii=False))
     return EXIT_DEFERRED if result["status"] == "deferred" else 0
 

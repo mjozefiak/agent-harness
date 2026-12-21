@@ -87,8 +87,11 @@ def evaluate(*, cap, used_now, used_start, held, est, resets_at, now, policy, st
 def effective_meter(meter: Meter, policy: dict, now_dt: datetime) -> Meter:
     """Adjust an old Codex sample instead of refusing it (Amendments 2, point 2).
 
-    A window whose reset time has passed is assumed to have reset (0%, `assumed_reset`).
-    The week window keeps the sampled value plus `codex_stale_margin` points per 24 h of
+    A window whose reset fell after the reading (`read_at < resets_at <= now`) is listed in
+    `meta["stale_reset"]` and left as sampled: the reading says nothing about the window now
+    running. `budget.check` refuses it, `snapshot` records no baseline for it, and `ah usage`
+    only shows it.
+    The week window, when it did not reset, keeps the sampled value plus `codex_stale_margin` points per 24 h of
     reading age, because other clients may have used the plan since.
 
     The windows carry the widened value, which is what the cap is checked against. The raw
@@ -106,29 +109,20 @@ def effective_meter(meter: Meter, policy: dict, now_dt: datetime) -> Meter:
     windows: dict[str, Window] = {}
     raw: dict[str, float] = {}
     added: dict[str, float] = {}
-    assumed: list[str] = []
+    stale: list[str] = []
     for name, win in meter.windows.items():
         reset = parse_iso(win.resets_at)
         measured, widened = float(win.used_percent), float(win.used_percent)
-        if reset is not None and reset <= now_dt:
-            assumed.append(name)
-            since = (now_dt - reset).total_seconds() / 86400.0
-            # The new cycle is taken to start at 0; the margin is what other clients may have used in it.
-            measured = 0.0
-            widened = 0.0 if name == "5h" else min(100.0, float(policy["codex_stale_margin"]) * max(1.0, since))
+        if reset is not None and read_dt < reset <= now_dt:
+            stale.append(name)
         elif name == "week":
             widened = min(100.0, measured + margin)
         raw[name] = measured
         added[name] = round(widened - measured, 6)
         windows[name] = Window(used_percent=widened, resets_at=win.resets_at) if widened != win.used_percent else win
     meta = dict(meter.meta)
-    reached = meta.get("rate_limit_reached_type")
-    if reached in ("primary", "secondary"):
-        limited = meta.get("limited_window") or ("5h" if reached == "primary" else "week")
-        if limited in assumed:
-            meta["rate_limit_reached_type"] = None
-    meta["assumed_reset"] = assumed
-    meta["stale_margin_points"] = round(margin, 2)
+    meta["stale_reset"] = stale
+    meta["stale_margin_points"] = round(added.get("week", 0.0), 2)
     meta["raw_used"] = raw
     meta["stale_margin"] = added
     return Meter(windows=windows, source=meter.source, read_at=meter.read_at, ok=meter.ok,
@@ -136,10 +130,13 @@ def effective_meter(meter: Meter, policy: dict, now_dt: datetime) -> Meter:
 
 
 def snapshot(account, meter, policy, now):
-    """Record each paced window's raw reading for the day. Missing baselines deny starts."""
+    """Record each paced window's raw reading for the day. Missing baselines deny starts.
+
+    A window that reset after the reading gets no baseline: the first fresh reading sets it."""
     result = {}
+    stale = meter.meta.get("stale_reset") or ()
     for window, win in meter.windows.items():
-        if window in PACED_WINDOWS and win.resets_at:
+        if window in PACED_WINDOWS and win.resets_at and window not in stale:
             try:
                 result[window] = used_at_day_start(account, window, raw_used(meter, window), win.resets_at,
                                                    now, policy, stale_margin(meter, window))
@@ -148,7 +145,10 @@ def snapshot(account, meter, policy, now):
     return result
 
 
-def record_day_start(meters, policy, now: datetime) -> None:
-    for account, meter in meters.items():
+def record_day_start(meters, policy, now: datetime) -> dict[str, Meter]:
+    """Return the same effective readings used for the snapshots."""
+    readings = {name: effective_meter(m, policy, now) for name, m in meters.items()}
+    for account, meter in readings.items():
         if meter.ok:
-            snapshot(account, effective_meter(meter, policy, now), policy, now)
+            snapshot(account, meter, policy, now)
+    return readings

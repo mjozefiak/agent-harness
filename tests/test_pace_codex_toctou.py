@@ -122,19 +122,19 @@ class CodexStaleTests(IsolatedTest):
                             now=NOW, meter=meter)
 
     def test_an_old_reading_is_not_refused_but_adjusted(self):
-        # Read 2 days ago: 5h window ended long ago -> 0%; week keeps its value plus 5 points per 24 h.
-        old = self.meter(95.0, 40.0, read_at="2026-12-18T20:00:00Z",
-                         five_reset="2026-12-19T01:00:00Z", week_reset="2026-12-24T00:00:00Z")
+        # Read 2 days ago, no window reset since: week keeps its value plus 5 points per 24 h.
+        old = self.meter(30.0, 40.0, read_at="2026-12-18T20:00:00Z",
+                         five_reset="2026-12-21T01:00:00Z", week_reset="2026-12-24T00:00:00Z")
         decision = self.check(old)
         self.assertTrue(decision.allowed, decision.reason)
         before = decision.meter_before
-        self.assertEqual(before["windows"]["5h"]["used_percent"], 0.0)
+        self.assertEqual(before["windows"]["5h"]["used_percent"], 30.0)
         self.assertEqual(before["windows"]["week"]["used_percent"], 50.0)
-        self.assertEqual(before["meta"]["assumed_reset"], ["5h"])
+        self.assertEqual(before["meta"]["stale_reset"], [])
 
     def test_first_usage_and_first_check_take_the_same_snapshot_of_raw_reading_and_margin(self):
-        sample = self.meter(100, 55, read_at="2026-12-17T20:00:00Z",
-                            five_reset="2026-12-18T01:00:00Z", week_reset="2026-12-24T20:00:00Z")
+        sample = self.meter(20, 55, read_at="2026-12-17T20:00:00Z",
+                            five_reset="2026-12-21T01:00:00Z", week_reset="2026-12-24T20:00:00Z")
         for usage_first in (True, False):
             if usage_first:
                 pace.record_day_start({"codex-plus": sample}, config.load()["policy"], NOW)
@@ -144,18 +144,9 @@ class CodexStaleTests(IsolatedTest):
                 self.assertEqual((row["used"], row["stale_margin"]), (55, 15))  # raw 55 + 3 days x 5
                 db.execute("DELETE FROM pace_snapshots")
 
-    def test_only_the_expired_codex_limit_flag_is_cleared(self):
-        sample = self.meter(100, 20, read_at="2026-12-19T20:00:00Z",
-                            five_reset="2026-12-20T01:00:00Z", week_reset="2026-12-24T20:00:00Z")
-        sample.meta["rate_limit_reached_type"] = "primary"
-        self.assertTrue(self.check(sample).allowed)
-        for flag in ("secondary", "unknown"):
-            sample.meta["rate_limit_reached_type"] = flag
-            self.assertFalse(self.check(sample).allowed)
-
     def test_the_stale_margin_can_still_close_the_week(self):
         old = self.meter(30.0, 82.0, read_at="2026-12-18T20:00:00Z",
-                         five_reset="2026-12-19T01:00:00Z", week_reset="2026-12-24T00:00:00Z")
+                         five_reset="2026-12-21T01:00:00Z", week_reset="2026-12-24T00:00:00Z")
         est = {"5h": 5.0, "week": 4.0}
         # 82 + 2 days x 5 margin = 92; 4 more points pass the 95 cap only if the margin is ignored.
         decision = budget.check("codex-plus", "gpt-6.2-sol", "worker-web", est, now=NOW, meter=old)
@@ -203,18 +194,37 @@ class CodexStaleTests(IsolatedTest):
         self.assertIn("daily pace: 13.00 points today", denied.reason)
         self.assertIn("+15.0 stale margin, cap only", denied.reason)
 
-    def test_a_week_that_reset_is_assumed_reset(self):
+    def test_a_reading_from_before_a_reset_is_refused_until_refreshed(self):
         old = self.meter(60.0, 90.0, read_at="2026-12-05T20:00:00Z",
                          five_reset="2026-12-06T01:00:00Z", week_reset="2026-12-12T00:00:00Z")
         decision = self.check(old)
-        self.assertTrue(decision.allowed, decision.reason)
-        self.assertEqual(sorted(decision.meter_before["meta"]["assumed_reset"]), ["5h", "week"])
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.meter_before["meta"]["stale_reset"], ["5h", "week"])
+        self.assertIn("predates the reset of window 5h, week", decision.reason)
+        self.assertIn(budget.CODEX_REFRESH_COMMAND, decision.reason)
+        self.assertIn("refresh", decision.reason)
+        # Nothing is guessed: the reading is shown as sampled.
+        self.assertEqual(decision.meter_before["windows"]["week"]["used_percent"], 90.0)
 
     def test_a_fresh_reading_gets_no_margin(self):
         fresh = self.meter(20.0, 40.0, read_at="2026-12-20T19:59:00Z",
                            five_reset="2026-12-21T00:00:00Z", week_reset="2026-12-24T00:00:00Z")
         decision = self.check(fresh)
         self.assertEqual(decision.meter_before["windows"]["week"]["used_percent"], 40.0 + 5 * (60 / 86400))
+
+    def test_a_reading_must_postdate_the_last_release_when_no_window_reset(self):
+        aid = state.record_intent(task_id="T", repo="lintel", name="cx", role="impl", profile="worker-web",
+                                  provider="codex", account="codex-plus", client="codex",
+                                  model="gpt-6.2-sol", cwd="/tmp",
+                                  reservation=(state.Reservation("5h", 1.0, 50.0),))
+        with state.transaction() as db:
+            db.execute("UPDATE reservations SET released=? WHERE attempt_id=?", ("2026-12-20T19:40:00Z", aid))
+        sample = self.meter(30.0, 30.0, read_at="2026-12-20T18:00:00Z",
+                            five_reset="2026-12-21T00:00:00Z", week_reset="2026-12-24T00:00:00Z")
+        self.assertIn("not newer", self.check(sample).reason)
+        fresh = self.meter(31.0, 31.0, read_at="2026-12-20T19:45:00Z",
+                           five_reset="2026-12-21T00:00:00Z", week_reset="2026-12-24T00:00:00Z")
+        self.assertTrue(self.check(fresh).allowed)
 
     def test_rollout_must_postdate_release_even_after_the_retry_time(self):
         created, released = "2026-12-20T19:00:00Z", "2026-12-20T19:59:50Z"
@@ -239,6 +249,121 @@ class CodexStaleTests(IsolatedTest):
         self.assertFalse(self.check(sample).allowed)
         sample.read_at = "2026-12-20T19:30:00.000001Z"
         self.assertTrue(self.check(sample).allowed)
+
+
+def at(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+class CodexResetRefusalTests(IsolatedTest):
+    """PR #7 review: a reading from before a window reset is refused, never estimated."""
+    EST = {"5h": 5.0, "week": 2.0}
+
+    def meter(self, five_h, week, *, read_at, five_reset, week_reset):
+        return Meter(windows={"5h": Window(five_h, five_reset), "week": Window(week, week_reset)},
+                     source="codex_rollout", read_at=read_at, ok=True, error=None,
+                     meta={"has_credits": False, "unlimited": False, "balance": "0",
+                           "rate_limit_reached_type": None})
+
+    def release(self, when, five_h, week, created):
+        aid = state.record_intent(task_id="T", repo="lintel", name=f"cx{when}", role="impl", profile="worker-web",
+                                  provider="codex", account="codex-plus", client="codex", model="gpt-6.2-sol",
+                                  cwd="/tmp", reservation=(state.Reservation("5h", five_h, 100.0),
+                                                           state.Reservation("week", week, 100.0)))
+        with state.transaction() as db:
+            db.execute("UPDATE reservations SET created=?, released=? WHERE attempt_id=?", (created, when, aid))
+
+    def check(self, meter, now, est=None):
+        return budget.check("codex-plus", "gpt-6.2-sol", "worker-web", est or self.EST, now=at(now), meter=meter)
+
+    def snapshots(self):
+        with state.transaction() as db:
+            return [tuple(r) for r in db.execute(
+                "SELECT window, used, resets_at FROM pace_snapshots ORDER BY window")]
+
+    def assertRefreshRefusal(self, decision, windows):
+        self.assertFalse(decision.allowed)
+        self.assertIn(f"predates the reset of window {windows}", decision.reason)
+        self.assertIn("refresh the counter", decision.reason)
+        self.assertIn(budget.CODEX_REFRESH_COMMAND, decision.reason)
+        self.assertIn("codex exec --skip-git-repo-check -s read-only -m gpt-6.2-sol", decision.reason)
+
+    def test_a_work_released_in_the_new_five_hour_window_is_refused_after_each_reset(self):
+        sample = self.meter(90.0, 80.0, read_at="2026-12-20T16:30:00Z",
+                            five_reset="2026-12-20T17:00:00Z", week_reset="2026-12-20T18:00:00Z")
+        self.release("2026-12-20T17:40:00Z", 10.0, 2.0, "2026-12-20T17:05:00Z")
+        for now, windows in (("2026-12-20T17:50:00Z", "5h"), ("2026-12-20T18:01:00Z", "5h, week")):
+            with self.subTest(now=now):
+                self.assertRefreshRefusal(self.check(sample, now), windows)
+
+    def test_b_a_five_hour_reset_with_unmeasured_week_usage_is_refused(self):
+        sample = self.meter(20.0, 91.5, read_at="2026-12-20T12:00:00Z",
+                            five_reset="2026-12-20T17:00:00Z", week_reset="2026-12-21T02:00:00Z")
+        self.release("2026-12-20T13:00:00Z", 10.0, 4.0, "2026-12-20T12:30:00Z")
+        # Before the reset nothing changed: the release is newer than the reading.
+        self.assertIn("not newer than last reservation release", self.check(sample, "2026-12-20T16:50:00Z").reason)
+        for est in (self.EST, {"5h": 1.0, "week": 1.0}):
+            self.assertRefreshRefusal(self.check(sample, "2026-12-20T17:01:00Z", est), "5h")
+
+    def test_a_five_hour_reset_after_a_release_is_refused_even_with_room_in_the_week(self):
+        sample = self.meter(100.0, 30.0, read_at="2026-12-20T18:00:00Z",
+                            five_reset="2026-12-20T19:30:00Z", week_reset="2026-12-24T00:00:00Z")
+        self.release("2026-12-20T19:00:00Z", 10.0, 3.0, "2026-12-20T18:10:00Z")
+        self.assertRefreshRefusal(self.check(sample, "2026-12-20T20:00:00Z"), "5h")
+        self.assertEqual(self.snapshots(), [])
+
+    def test_c1_a_week_that_reset_is_refused_not_paced(self):
+        sample = self.meter(10.0, 80.0, read_at="2026-12-20T09:00:00Z",
+                            five_reset="2026-12-20T13:00:00Z", week_reset="2026-12-20T10:00:00Z")
+        decision = self.check(sample, "2026-12-20T10:05:00Z", {"5h": 10.0, "week": 50.0})
+        self.assertRefreshRefusal(decision, "week")
+        week = decision.meter_before["windows"]["week"]
+        self.assertEqual((week["used_percent"], week["resets_at"]), (80.0, "2026-12-20T10:00:00Z"))
+        self.assertEqual(self.snapshots(), [])
+
+    def test_c2_a_week_that_reset_is_refused_even_for_a_tiny_start(self):
+        stale = self.meter(10.0, 80.0, read_at="2026-12-20T09:00:00Z",
+                           five_reset="2026-12-20T13:00:00Z", week_reset="2026-12-20T10:00:00Z")
+        self.assertRefreshRefusal(self.check(stale, "2026-12-20T10:05:00Z", {"5h": 10.0, "week": 1.0}), "week")
+        self.assertEqual(self.snapshots(), [])
+
+    def test_a_fresh_reading_after_the_reset_passes_and_sets_the_baseline(self):
+        stale = self.meter(10.0, 80.0, read_at="2026-12-20T09:00:00Z",
+                           five_reset="2026-12-20T13:00:00Z", week_reset="2026-12-20T10:00:00Z")
+        self.assertFalse(self.check(stale, "2026-12-20T10:05:00Z").allowed)
+        fresh = self.meter(10.0, 25.0, read_at="2026-12-20T10:29:59Z",
+                           five_reset="2026-12-20T15:00:00Z", week_reset="2026-12-27T10:00:00Z")
+        decision = self.check(fresh, "2026-12-20T10:35:00Z", {"5h": 10.0, "week": 10.0})
+        self.assertTrue(decision.allowed, decision.reason)
+        self.assertEqual(self.snapshots(), [("week", 25.0, "2026-12-27T10:00:00Z")])
+        # The baseline is the first fresh reading: 25% gone later in the day is spending, not a reset.
+        later = self.meter(10.0, 45.0, read_at="2026-12-20T12:59:59Z",
+                           five_reset="2026-12-20T15:00:00Z", week_reset="2026-12-27T10:00:00Z")
+        denied = self.check(later, "2026-12-20T13:00:00Z", {"5h": 10.0, "week": 10.0})
+        self.assertFalse(denied.allowed)
+        self.assertIn("daily pace", denied.reason)
+        self.assertEqual(self.snapshots(), [("week", 25.0, "2026-12-27T10:00:00Z")])
+
+    def test_record_day_start_skips_a_window_that_reset_after_the_reading(self):
+        policy = config.load()["policy"]
+        both = self.meter(10.0, 80.0, read_at="2026-12-20T09:00:00Z",
+                          five_reset="2026-12-20T13:00:00Z", week_reset="2026-12-20T10:00:00Z")
+        readings = pace.record_day_start({"codex-plus": both}, policy, at("2026-12-20T10:05:00Z"))
+        self.assertEqual(self.snapshots(), [])
+        self.assertEqual(readings["codex-plus"].meta["stale_reset"], ["week"])
+        self.assertEqual(readings["codex-plus"].windows["week"].used_percent, 80.0)
+        # A week that did not reset keeps its baseline even when the five-hour window did.
+        five = self.meter(100.0, 30.0, read_at="2026-12-20T09:00:00Z",
+                          five_reset="2026-12-20T10:00:00Z", week_reset="2026-12-24T00:00:00Z")
+        pace.record_day_start({"codex-plus": five}, policy, at("2026-12-20T10:05:00Z"))
+        self.assertEqual([row[:2] for row in self.snapshots()], [("week", 30.0)])
+
+    def test_a_reading_taken_after_the_reset_time_is_not_stale(self):
+        sample = self.meter(10.0, 30.0, read_at="2026-12-20T10:30:00Z",
+                            five_reset="2026-12-20T10:00:00Z", week_reset="2026-12-24T00:00:00Z")
+        decision = self.check(sample, "2026-12-20T11:00:00Z")
+        self.assertTrue(decision.allowed, decision.reason)
+        self.assertEqual(decision.meter_before["meta"]["stale_reset"], [])
 
 
 class ReleaseRaceTests(IsolatedTest):

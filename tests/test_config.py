@@ -112,7 +112,7 @@ class ConfigTests(IsolatedTest):
             self.assertEqual(cfg["policy"].get(key), value)
         self.assertNotIn("pace_margin", cfg["policy"])  # replaced by the daily allowance
         self.assertTrue(all(p.startswith("/") for p in cfg["policy"]["agent_path"]))
-        self.assertEqual(set(cfg["clients"]), {"ah", "hc", "claude", "codex", "agy", "opencode"})
+        self.assertEqual(set(cfg["clients"]), {"ah", "hc", "claude", "codex", "agy", "opencode", "gh"})
         self.assertEqual(cfg["budget"]["default_reservation"], {
             "anthropic": {"5h": 5, "week": 1}, "codex": {"5h": 10, "week": 2},
             "google": {"5h": 15, "week": 4}, "go": {"5h": 5, "week": 2, "month": 1}})
@@ -144,6 +144,9 @@ class ConfigTests(IsolatedTest):
             '[budget.default_reservation.go]\nweek=0', '[budget.default_reservation.go]\nmonth=true',
             '[budget.default_reservation.google]\nmonth=1', '[budget.default_reservation.typo]\nweek=1',
             '[budget.profile_factor]\nreview=nan', '[budget.profile_factor]\ntypo=1',
+            '[budget.model_reservation.typo]\nweek=1', '[budget.model_reservation."gemini-4-carbon"]\nmonth=1',
+            '[budget.model_reservation."gemini-4-carbon"]\nweek=0', '[budget.model_reservation."gemini-4-carbon"]\nweek=true',
+            '[models]\n"gemini-4-carbon" = false', '[models]\n"gemini-4-carbon" = "x"',
             '[profiles]\nroutine=[{model="hy4-flash",effort="low"}]',
             '[profiles]\nresearch=[{model="gemini-4-neon-high",effort="low"}]',
             '[profiles]\nworker-web=[{model="gpt-6-astra"}]',

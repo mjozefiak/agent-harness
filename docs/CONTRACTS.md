@@ -35,7 +35,7 @@ Python callers receive exceptions or the explicit negative results below.
   `config.validate(cfg: dict) -> None` raises ConfigError(ValueError) on an
   invalid schema or reference. Missing required files raise OSError.
   `config.client_path(name: str, cfg: dict | None = None) -> str` is the one way `ah`
-  finds `hc`, `agy`, an agent client or `ah`: the absolute `[clients]` path (merged with
+  finds `hc`, `agy`, the package reader’s `gh`, an agent client or `ah` through the absolute `[clients]` path (merged with
   local.toml, `~` expanded, same validation). Without `cfg` it reads only `[clients]`.
   A legacy `<state dir>/ah-local.toml` is copied once to the new place (0600, never over an
   existing file), kept as `ah-local.toml.migrated`, and the move is warned about on stderr; an
@@ -130,6 +130,14 @@ points for each window (calibration of 2026-12-20).
 | codex | 10 | 2 | — |
 | google | 15 | 4 | — |
 | go | 5 | 2 | 1 |
+
+Optional `[budget.model_reservation."<model>"]` tables hold points measured for one
+canonical model. A table needs a known model, may cover only some of the provider's
+windows, and takes finite numbers in (0, 100]; a non-table model entry is a
+configuration error. Order of estimation per window: the built-in provider default,
+then `[budget.default_reservation.<provider>]`, then `[budget.model_reservation."<model>"]`,
+multiplied by the profile factor; ledger history replaces the result when it has
+samples; an explicit `est_points` for that window wins over all of them.
 
 `[budget.profile_factor]` maps profile names to positive factors. Omitted
 profiles use 1.
@@ -259,10 +267,18 @@ account.set_enabled(name: str, enabled: bool) -> None
   reading and deny if it still fails that test. After every reading the release
   is checked again; a release that landed during the read forces one more fresh
   reading, and a second change denies. Codex rollout readings have no maximum
-  age: an expired `primary.resets_at` means 5h = 0 % (`assumed_reset`), and the
-  week gets the stale margin. A limit flag expires only with its own window.
-  The 120 s Codex retry hint never waives freshness after release. Read the
-  latest release and active holds together in one SQLite snapshot after estimation.
+  age, and the week window of a still-open reading gains the stale margin.
+  **Fail closed on a reset.** When a Codex window has `read_at < resets_at <= now`
+  (listed in `meta["stale_reset"]`), `budget.check` denies with a reason naming the
+  window and the refresh command (`codex exec --skip-git-repo-check -s read-only
+  -m gpt-6.2-sol "Reply with the single word: ok"`). It does not guess 0 %, move
+  `resets_at` or count released work. Such a reading writes no `pace_snapshots` row
+  for the reset window, in `budget.check` or in `pace.record_day_start` (`ah usage`);
+  the first fresh reading sets the day's baseline. `ah usage` still shows the window,
+  marked `stale: refresh`. A reading without a reset keeps the rule above: `read_at`
+  must be later than the last release. The 120 s retry hint alone never waives
+  freshness after release. Read the latest release and active holds together in one
+  SQLite snapshot after estimation.
 - Go peak handling lives in `budget.check`: a `skip_peak` route is skipped
   during the peak (the launcher goes to the next route), batch and routine work
   is deferred to the peak end, other work is charged at the multiplier once.
@@ -537,15 +553,26 @@ notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
 
 - `PackageSource` (Protocol): `block(key) -> list[Ticket]` (closed tickets of a Linear block) and
   `pull_request(repo, number) -> Ticket`. `Ticket(key, title, repo, sha, pr=None, body="", artifacts=None,
-  preview_url=None)`: `repo` is a `config/repos` key, `sha` a 40-digit commit (merge commit of a closed
-  ticket; head of a `--pr` request), `body` the PR description (untrusted text), `artifacts` a directory
-  of QA evidence. `StaticSource` is the stand-in (and `--source-file`). Errors: `PackageError(ValueError)`.
+  preview_url=None)` uses a `config/repos` key, a 40-digit merge SHA, the untrusted PR description
+  and an optional QA evidence directory. `Ticket.check` requires a Linear key and any preview URL
+  must use HTTPS without user information. Card text neutralizes HTML, Markdown images and home paths.
+- The CLI defaults to `qa_package.BridgeSource(cfg)`. It reads `tickets` through `state.readonly()`.
+  A block has `is_block=1` and contributes direct children with `parent_id` equal to the block key
+  and `state='accepted'`. A `--pr` request selects one row by `(repo, gh_pr)`. Outside SQLite, run
+  `clients.gh auth token` with the repository’s `gh_config_dir` and pass the token only in the
+  environment of `gh pr view N -R OWNER/NAME --json mergeCommit,body,headRefOid,state`.
+  Both modes require `MERGED` and `mergeCommit.oid`. Planning fails with `PackageError(ValueError)`
+  on absent links, unreadable PRs or missing merges. `StaticSource` backs `--source-file` for tests.
 - `parse_request(block=None, pr=None) -> Request(kind, key)`; `plan(request, source, tools=None) -> dict`
   reads only; `build(request, source, tools=None, force=False) -> dict` returns
-  `{"status": "ready", "path", "card", "build_sha", "reused"}` or
-  `{"status": "deferred", "reason", "resume_when", "request"}`. `Tools` injects `run`, `locked`,
-  `screen`, `new_worktree`, `clock`; the defaults are `subprocess`, `locks.run`, `locks._screen_locked`,
-  `worktree.new`, UTC now.
+  `{"status": "ready", "path", "card", "reused"}` (plus `build_sha` on a new build) or
+  `{"status": "deferred", "reason", "resume_when", "request"}`. `Tools` injects `run`, `hold`,
+  `execute`, `screen`, `new_worktree` and `clock`. The plan verifies even one app commit with Git.
+  `locks.hold` reserves a build slot before run creation and `worktree.new(..., run_id=...)`.
+  The run closes in a finally block after compilation or failure. Worktree ownership remains
+  registered for cleanup. The smoke process has `smoke_quit_after + 30` seconds under the QA lock.
+  A process timeout fails the package. A lock timeout defers it. Failed folders retain only
+  `FAILED.txt` and any `build.log` and `codesign.txt`. Reuse also clears a pending deferral.
 - Deferral contract for the supervisor (B-sup): exit code `qa_package.EXIT_DEFERRED == 75`;
   `REASONS`/`RESUME` map a reason to its `resume_when` (`screen_unlocked`, `build_slot_free`,
   `qa_lock_free`); `deferred_requests()` lists open deferrals; re-running the same request replaces its
@@ -563,7 +590,7 @@ notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
 Migration v6 (`state._MIGRATIONS[5]`) is independent and idempotent (`IF NOT EXISTS`),
 adding `tickets`, `ticket_dependencies`, `decision_records`, `ticket_questions`, and
 `bridge_digest_runs`. Optional `[bridge]` config in `policy.toml` defines `linear_cli`,
-`gh_cli`, `linear_team`, `default_repo`, `repo_labels`, and `digest_hours`.
+`linear_team`, `default_repo`, `repo_labels`, and `digest_hours`.
 
 ```python
 linear_bridge.linear_api(query: str, variables: dict | None = None, *, cfg=None) -> dict
@@ -592,8 +619,7 @@ questions.answer(question_id: int, text: str, *, spec_sha=None, head=None, workt
   pull requests on GitHub). There is no `ah bridge push`, no `ah:linear` marker and no code that
   calls `gh`; GitHub issue/PR numbers come only from Linear attachments and from local rows. The
   only write to Linear is the decision comment of `decisions.post_comment` (`linear issue comment
-  add`); `linear_api` is used for the read-only issues query. `gh_cli` stays in the config schema
-  but nothing reads it.
+  add`). `linear_api` reads issues. The package reader handles PR queries separately.
 - `sync` **never writes to GitHub or Linear**. `sync(apply=False)` opens `state.db` through
   `state.readonly()` (no file created in the state directory, no migration; a missing database is
   an empty state; a database with a `-wal` but no `-shm`, e.g. a copy of an active one, is read from
@@ -608,17 +634,21 @@ questions.answer(question_id: int, text: str, *, spec_sha=None, head=None, workt
   `default_repo` apply only to tickets that have no link. Two different links, a PR in another repo
   than the issue or than the stored PR, or a number already owned by another ticket skip the
   ticket (`link_conflict`, `gh_issue_taken`) and leave its row untouched: a changed repo never
-  carries the stored PR number over.
+  carries the stored PR number over. Manual `bridge link` requires an explicit positive
+  `--pr N` or `--clear-pr` when changing the repository of a ticket with a stored PR.
 - `waiting_decision` is recomputed from facts on every sync: open questions, a pending
-  re-approval after a spec change, or Linear's `Needs decision`. `linear_bridge.reconcile_ticket`
+  re-approval after a spec change, Linear's `Needs decision` workflow state or the
+  `state:needs-decision` label. A label-only change appears in the sync plan. `linear_bridge.reconcile_ticket`
   applies the same rule inside the transactions of `ask`, `answer`, `record` and `update_spec`.
 - `decisions.record` = `prepare` (validation, worktree, symlink check: before anything is
   published) -> `post_comment` -> `insert` (one `BEGIN IMMEDIATE` transaction; the
   `.ai/decisions/<LIN>.md` write is its last step, so a refused write rolls the decision back and
   it is active only after the file exists). It never commits, supersedes prior active decisions,
   refuses a decision whose spec SHA or QA head differs from the ticket's current one
-  (`StaleDecision`, checked in `check_fresh` before the Linear comment and again in `insert`, so a
-  refusal makes zero Linear calls), and never clears the ticket's `qa_head`. A direct decision (no
+  and never clears the ticket's `qa_head`. A preflight `StaleDecision` makes zero Linear calls.
+  If the version moves during publication, `insert` rechecks freshness and rolls back. The comment
+  remains in Linear. `record` returns `stale=true`, `ticket_id`, `reason` and `linear_comment_id`
+  (null if unavailable). The CLI exits 1 and reports the posted comment. A direct decision (no
   question) also closes (`stale`) the ticket's open questions of that version, so answering one of
   them later is `late_answer_superseded`. `decisions.validate` returns
   `valid=False` (CLI exit 1) on spec SHA change, new commit after QA (`head != qa_head` or missing
@@ -644,7 +674,10 @@ questions.answer(question_id: int, text: str, *, spec_sha=None, head=None, workt
   comment is posted in between; a comment posted for an answer rejected there is reported in
   `linear_comment_id`). A rejected answer only closes its question and recomputes the ticket's
   waiting flag and state; it changes no decision, spec or QA head.
-- `queue.rank` also skips tickets the supervisor holds: a `deferred` row with `ready_at IS NULL`
+- `queue.rank` requires the exact `state:agent-ready` label for stories, otherwise
+  `skip_reasons` includes `not_agent_ready`. Waiting still takes precedence if both OM labels
+  are present. Block parents retain their existing `block_parent` / `include_blocks` behavior.
+  The queue also skips tickets the supervisor holds: a `deferred` row with `ready_at IS NULL`
   (`supervisor_deferred`) and any ticket in `retry_stops` (`retry_exhausted`), as the B-sup
   contract asks of queue readers.
 
@@ -676,8 +709,11 @@ questions.answer(question_id: int, text: str, *, spec_sha=None, head=None, workt
   `retry_stops`. A ready row remains until a new intent or replacement.
   The supervisor queues a deduplicated parent notice for L0 to retry. It never
   replays stored commands. Optional v6 `tickets` contribute queue metadata to
-  the resume file. Optional v7 `packages` with deferred screen waits contribute
-  one row per request until the package leaves that state.
+  the resume file. Optional v7 `packages` contribute one row per deferred request.
+  Screen waits require a confirmed unlock. `build_slot_busy` and `qa_lock_busy` also
+  require a successful nonblocking probe of the corresponding app lock. L0 retries.
+- The generated plist appends the directory of `clients.gh` to the system PATH.
+  Under the supervisor lock a pass truncates `logs/supervisor.log` above 5 MiB in place.
 - `retry.note(task, layer) -> dict` and `retry.status(task) -> dict` return
   `task_id, used, limit, review_rounds, review_rounds_max, exhausted, reason, events`.
   Each accepted note appends a timestamped `retry_events` row under BEGIN

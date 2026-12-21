@@ -24,6 +24,7 @@ class QuestionTests(BridgeTestBase):
                     linear_id, repo, title, state, in_active_cycle, priority, updated_at
                 ) VALUES (?, 'lintel', ?, 'in_progress', 1, ?, ?)""", (tid, tid, prio, state.now()))
 
+        self.mark_ready("LIN-10", "LIN-11")
         self.assertEqual(queue.next_ticket()["linear_id"], "LIN-10")
 
         # Ask non-blocking question on LIN-10 -> queue immediately skips LIN-10 and picks LIN-11.
@@ -107,6 +108,7 @@ class QuestionTests(BridgeTestBase):
     @patch("ah.notify._desktop", return_value=True)
     def test_multiple_open_questions_keep_ticket_waiting_until_all_answered(self, _desktop):
         q1 = questions.ask("LIN-60", "First?", "Rec 1", spec_sha="s60")
+        self.mark_ready("LIN-60")
         q2 = questions.ask("LIN-60", "Second?", "Rec 2", spec_sha="s60")
         questions.answer(q1["id"], "Answer 1", worktree=self.wt, post_linear=False)
         self.assertTrue(linear_bridge.get_ticket("LIN-60")["waiting_decision"])

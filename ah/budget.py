@@ -29,6 +29,8 @@ STRICT_EPS = Decimal("0.0001")
 DEFAULT_METER_MAX_AGE_SECONDS = 300.0
 # Suggested retry time only. Waiting never makes a pre-release reading valid.
 CODEX_ROLLOUT_FLUSH_SECONDS = 120.0
+# The smallest call that makes Codex write a rollout with current rate limits.
+CODEX_REFRESH_COMMAND = 'codex exec --skip-git-repo-check -s read-only -m gpt-6.2-sol "Reply with the single word: ok"'
 
 # 2026-12-20 calibration defaults when [budget.default_reservation.<provider>] is not yet in policy.toml.
 DEFAULT_RESERVATIONS: dict[str, dict[str, float]] = {
@@ -308,10 +310,13 @@ def estimate_points(
     budget_cfg = cfg.get("budget") if isinstance(cfg.get("budget"), dict) else {}
     cfg_defaults = budget_cfg.get("default_reservation") if isinstance(budget_cfg.get("default_reservation"), dict) else {}
     provider_defaults = dict(DEFAULT_RESERVATIONS.get(provider, {}))
-    if isinstance(cfg_defaults.get(provider), dict):
-        for win_key, win_val in cfg_defaults[provider].items():
-            if isinstance(win_val, (int, float)) and not isinstance(win_val, bool) and win_val > 0:
-                provider_defaults[win_key] = float(win_val)
+    per_model = budget_cfg.get("model_reservation") if isinstance(budget_cfg.get("model_reservation"), dict) else {}
+    # A model measured on its own beats the provider default (`[budget.model_reservation."<model>"]`).
+    for table in (cfg_defaults.get(provider), per_model.get(model_name)):
+        if isinstance(table, dict):
+            for win_key, win_val in table.items():
+                if isinstance(win_val, (int, float)) and not isinstance(win_val, bool) and win_val > 0:
+                    provider_defaults[win_key] = float(win_val)
 
     factors = budget_cfg.get("profile_factor") if isinstance(budget_cfg.get("profile_factor"), dict) else {}
     raw_factor = factors.get(profile, factors.get(resolved_profile, 1.0))
@@ -330,7 +335,8 @@ def estimate_points(
 
 def _max_meter_age(source: str, policy: dict[str, Any]) -> float | None:
     """Codex readings come from rollouts only Codex writes, so their age is handled by
-    `pace.effective_meter` (assumed resets and a margin), not by a refusal."""
+    `pace.effective_meter` (a margin on the week; a window that reset since the reading is
+    refused by `check`), not by a maximum age."""
     if source == "codex_rollout":
         return None
     return float(policy.get("meter_max_age_seconds", DEFAULT_METER_MAX_AGE_SECONDS))
@@ -459,6 +465,17 @@ def check(
             f"{canonical_acct}: stale meter reading (age {int(age_seconds)}s > max {int(max_age)}s)",
             (),
             meter_before=meter_dict,
+        )
+    # A reading taken before a window reset says nothing about the window now running: refuse
+    # (fail closed) instead of estimating it, and leave `pace_snapshots` untouched.
+    stale_reset = (meter.meta.get("stale_reset") or []) if meter.source == "codex_rollout" else []
+    if stale_reset:
+        return Decision(
+            False,
+            f"{canonical_acct}: meter reading ({meter.read_at}) predates the reset of window "
+            f"{', '.join(stale_reset)}; refresh the counter with the smallest call: "
+            f"{CODEX_REFRESH_COMMAND}",
+            (), meter_before=meter_dict,
         )
     if last_released is not None and read_dt <= last_released:
         resume = None

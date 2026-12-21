@@ -7,6 +7,7 @@ import sys
 import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import models, paths
@@ -306,7 +307,7 @@ def _choices(cfg, key, profile, choices):
 
 def _budget(cfg):
     budget = cfg["budget"]
-    _fields(budget, "budget", dict(default_reservation=dict, profile_factor=dict))
+    _fields(budget, "budget", dict(default_reservation=dict, profile_factor=dict), dict(model_reservation=dict))
     defaults = budget["default_reservation"]
     _fields(defaults, "budget.default_reservation", dict.fromkeys(_CLIENTS, dict))
     for provider, points in defaults.items():
@@ -316,13 +317,19 @@ def _budget(cfg):
             _check(_positive(value) and value <= 100, f"{where}.{window}")
     for profile, factor in budget["profile_factor"].items():
         _check(profile in cfg["profiles"] and _positive(factor), f"budget.profile_factor.{profile}")
+    for model, points in budget.get("model_reservation", {}).items():
+        where = "budget.model_reservation." + model
+        _check(model in cfg["models"] and isinstance(points, dict) and points, where)
+        _check(points.keys() <= _windows(cfg["models"][model].get("provider")), where)
+        for window, value in points.items():
+            _check(_positive(value) and value <= 100, f"{where}.{window}")
 
 
 def _clients(clients):
-    _fields(clients, "clients", dict.fromkeys(("claude", "codex", "agy", "opencode", "ah", "hc"), str))
+    _fields(clients, "clients", dict.fromkeys(("claude", "codex", "agy", "opencode", "ah", "hc", "gh"), str))
     for name, location in clients.items():
         _check(location.startswith(("/", "~/")) and ":" not in location, f"clients.{name}")
-        if name in ("ah", "hc"):
+        if name in ("ah", "hc", "gh"):
             _check(Path(location).name == name, f"clients.{name}")
 
 
@@ -343,12 +350,11 @@ def _bridge(cfg):
     if section is None:
         return
     _fields(section, "bridge", {}, dict(
-        linear_cli=str, gh_cli=str, linear_team=str, default_repo=str,
+        linear_cli=str, linear_team=str, default_repo=str,
         repo_labels=dict, digest_hours=list))
-    for key in ("linear_cli", "gh_cli"):
-        if key in section:
-            _check(section[key].startswith(("/", "~/")) and ":" not in section[key],
-                   f"bridge.{key}")
+    if "linear_cli" in section:
+        path = section["linear_cli"]
+        _check(path.startswith(("/", "~/")) and ":" not in path, "bridge.linear_cli")
     if "default_repo" in section:
         _check(section["default_repo"] in cfg["repos"], "bridge.default_repo")
     for label, repo in section.get("repo_labels", {}).items():
@@ -358,6 +364,16 @@ def _bridge(cfg):
         hours = section["digest_hours"]
         _check(bool(hours) and all(type(h) is int and 0 <= h <= 23 for h in hours)
                and len(hours) == len(set(hours)), "bridge.digest_hours")
+
+
+def valid_preview_url(value):
+    if not isinstance(value, str) or not re.fullmatch(r"https://[^\s\x00-\x1f\x7f<>\\]+", value):
+        return False
+    try:
+        parsed = urlsplit(value)
+        return bool(parsed.hostname and parsed.username is None and parsed.port != 0 and "![" not in value)
+    except ValueError:
+        return False
 
 
 def _pkg(cfg):
@@ -375,7 +391,7 @@ def _pkg(cfg):
     if "smoke_quit_after" in section:
         _check(1 <= section["smoke_quit_after"] <= 120, "pkg.smoke_quit_after")
     if "preview_url" in section:
-        _check(section["preview_url"] == "" or re.fullmatch(r"https://[^\s]+", section["preview_url"]),
+        _check(section["preview_url"] == "" or valid_preview_url(section["preview_url"]),
                "pkg.preview_url")
 
 
@@ -387,6 +403,8 @@ def validate(cfg: dict) -> None:
     for name, a in cfg["accounts"].items():
         _account(name, a)
     _clients(cfg["clients"])
+    for name, m in cfg["models"].items():
+        _check(isinstance(m, dict), f"models.{name}")
     _budget(cfg)
     for name, m in cfg["models"].items():
         _model(cfg, name, m)

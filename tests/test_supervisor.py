@@ -157,6 +157,7 @@ class SupervisorTests(HcTest):
     def test_install_generates_only_and_escapes_paths(self):
         home = self.root / "home & spaces"
         target = home / "supervisor.plist"
+        self.local_toml.write_text(f'[clients]\ngh = "{home}/gh tools/gh"\n')
         env = dict(os.environ, HOME=str(home), AH_STATE_DIR=str(home / ".lintel-agents"))
         result = subprocess.run([paths.ROOT / "bin/ah-supervisor-install", "--output", target],
                                 capture_output=True, text=True, env=env, check=True)
@@ -166,10 +167,44 @@ class SupervisorTests(HcTest):
         variables = plist["EnvironmentVariables"]
         self.assertEqual(variables["AH_STATE_DIR"], env["AH_STATE_DIR"])
         self.assertIn("/usr/sbin", variables["PATH"].split(":"))
+        self.assertIn(str(home / "gh tools"), variables["PATH"].split(":"))
         for key in ("StandardOutPath", "StandardErrorPath"):
             self.assertEqual(Path(plist[key]).parent, home / ".lintel-agents/logs")
         self.assertIn("launchctl bootstrap", result.stdout)
         self.assertFalse((home / "Library/LaunchAgents").exists())
+
+    def test_only_oversized_supervisor_log_is_truncated(self):
+        logs = self.root / "logs"
+        logs.mkdir()
+        log = logs / "supervisor.log"
+        log.write_text("keep")
+        self.once()
+        self.assertEqual(log.read_text(), "keep")
+        with log.open("ab") as f:
+            f.truncate(5 * 1024 * 1024 + 1)
+            self.once()
+            self.assertEqual(os.fstat(f.fileno()).st_size, 0)
+            f.write(b"more")
+        self.assertEqual(log.read_text(), "more")
+
+    def test_package_waits_for_free_build_and_qa_locks(self):
+        from ah import qa_package as qp
+        self.local_config("[repos.lintel]\nbuild_slots=1\n")
+        self.hc.add("t3", labels={"role": "l0"})
+        qp._defer(qp.parse_request(block="LIN-12"), "build_slot_busy", "")
+        qp._defer(qp.parse_request(pr="lintel#7"), "qa_lock_busy", "")
+        with patch.object(locks, "_screen_locked", return_value=False):
+            with locks.state_lock("qa"):
+                with locks.state_lock("build-1"):
+                    self.assertEqual({r["reason"] for r in self.once()["deferred"]},
+                                     {"build_slot_busy", "qa_lock_busy"})
+                    self.assertFalse(self.hc.sent)
+                self.assertEqual([r["task_id"] for r in self.once()["ready"]], ["block:LIN-12"])
+            self.assertEqual(len(self.once()["ready"]), 2)
+            self.assertEqual(len(self.hc.sent), 2)
+            with state.transaction() as db:
+                db.execute("DELETE FROM packages")
+            self.assertEqual(self.once()["ready"], [])
 
     def test_denied_cli_launch_defers_until_budget_reset(self):
         from ah import budget

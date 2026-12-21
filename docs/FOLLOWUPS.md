@@ -58,19 +58,17 @@ Przed włączeniem `--apply` trzeba zamknąć wszystkie punkty 1–6 poniżej.
 - **Tracker moved to Linear** (decision of 2026-12-21, round 2): `ah bridge push`, the `ah:linear`
   marker and every GitHub read of the bridge were removed; `ah bridge sync` only reads Linear and
   writes the local `state.db`. Any future GitHub write (issue edit/close) needs its own design.
-  The `gh_cli` key of `[bridge]` is now unused and can be dropped from the config schema.
-- A comment posted to Linear for an answer that is rejected in the final transaction (the spec or QA
+- A comment posted to Linear for a decision or answer that is rejected in the final transaction (the spec or QA
   head moved while publishing) stays in Linear; the CLI reports its id but nothing retracts it.
 - Retry after a refused decision file *after* a posted comment (not the symlink case, which is checked
   first) posts a second comment.
 
 ## B-pkg (paczka odbiorcza, skill orchestrate)
 
-10. **Źródło ticketów z mostu.** `ah package build` czyta tickety przez `PackageSource`; do czasu scalenia B-bridge
-    działa tylko `--source-file` (JSON). Po scaleniu: adapter w `ah/linear_bridge.py` zwracający `Ticket`
-    (PR, SHA scalenia, opis PR, katalog artefaktów QA, adres podglądu) i domyślne źródło w `qa_package._source`.
-11. **Nadzorca ponawia odroczone paczki.** Kontrakt: kod 75, `deferred_requests()`, `resume_when`
-    (`docs/CONTRACTS.md`, B-pkg). Do spięcia z kolejką `deferred` B-sup przy scalaniu (mapowanie powodów).
+10. **Źródło ticketów z mostu.** Rozwiązane w Bloku C przez `qa_package.BridgeSource`.
+    Lokalna tabela `tickets` nie zawiera ścieżek artefaktów QA. Do ustalenia pozostaje źródło zrzutów.
+11. **Odroczone paczki.** W Bloku C nadzorca sprawdza ekran, slot buildu i blokadę QA.
+    Po sygnale `READY` L0 ponawia polecenie (`docs/CONTRACTS.md`).
 12. **Numery migracji.** Rozwiązane przy scalaniu (2026-12-21): v5 = B-sup, v6 = B-bridge, v7 = B-pkg;
     `tests/test_migration_order.py` pilnuje kolejności.
 13. **Nieweryfikowane na żywo** (nie budowałem ani nie uruchamiałem aplikacji): kod wyjścia `Lintel-QA --qa
@@ -79,9 +77,49 @@ Przed włączeniem `--apply` trzeba zamknąć wszystkie punkty 1–6 poniżej.
 14. **Zrzuty w karcie.** Karta kopiuje zrzuty z artefaktów QA tak, jak leżą; `docs/qa.md` każe obejrzeć je przed
     publikacją (ścieżki domowe, nazwa konta, host). Paczka jest lokalna, ale zanim ktoś wklei kartę do Lineara,
     trzeba to sprawdzić. Automatyczne wykrywanie takich danych poza zakresem.
-15. **Worktree po odroczeniu lub błędzie.** Build tworzy worktree `pkg/<blok>-<UTC>-<hex>` (własność runa w `state.db`);
-    odroczenie po jego utworzeniu (zajęty slot, blokada QA) zostawia go do sprzątania (`ah reap` po włączeniu `--apply`).
-    Można go użyć ponownie zamiast tworzyć nowy.
+15. **Worktree paczki.** Od Bloku C zajęty slot nie tworzy worktree. Run `pkg/…` zamyka się po kompilacji,
+    również przy błędzie. Do czasu włączenia sprzątania katalogi i `.build/` zostają na dysku.
+    Do rozważenia ponowne użycie drzewa po odroczeniu QA.
 16. **Podgląd `lintel-web`.** Adres bierze się z `Ticket.preview_url` albo `pkg.preview_url`; w repo nie znalazłem
     udokumentowanego sposobu hostowania podglądu, więc bez źródła karta pisze „brak”.
 17. **Przyciski „Akceptuję / Zgłaszam problem”** w Linearze należą do mostu (B-bridge); karta tylko opisuje, co zrobić.
+
+## B-sup po Bloku C
+
+18. **Budzenie L0.** Sprawdzić na żywo, czy `READY` budzi bezczynną sesję w `hc` 0.1.23.
+    Testy z atrapą potwierdzają wysłanie wiadomości.
+19. **Identyfikatory odroczeń.** `supervisor.defer()` odrzuca `:` i `#` w `task_id`.
+    Ustalić zasady ręcznego odraczania paczek bez kolizji z automatycznymi wpisami `block:…` i `pr:…#…`.
+
+## PR #7, runda 2 (zasada „fail closed” po resecie Codexa)
+
+20. **Automatyczne odświeżanie licznika Codexa.** Po resecie okna `budget.check` odmawia i wskazuje ręczne
+    `codex exec --skip-git-repo-check -s read-only -m gpt-6.2-sol "Reply with the single word: ok"`.
+    `ah` powinien wykonywać to minimalne wywołanie sam (z limitem częstotliwości) zamiast czekać na człowieka.
+21. **Próba trwająca przez reset tygodnia.** Koszt próby, która zaczęła się przed resetem week i trwała po nim,
+    nie liczy się do tempa nowego dnia (blocker 2 z `r-c-harness-2`): baseline nowego tygodnia ustawia dopiero
+    pierwszy świeży odczyt. Dotyczy każdej próby, której koszt trafił do pierwszego świeżego odczytu
+    (`r-c-harness-3`: dwie równoległe rezerwacje przed resetem przeszły obie); limit 95% nadal działa.
+22. **Niedoszacowanie rezerwacji w otwartym oknie przy granicy.** Start po zwolnieniu rezerwacji, której
+    faktyczne zużycie przekroczyło szacunek, odpada już po zasadzie „fail closed” (stary odczyt po zwolnieniu
+    jest odrzucany). Ryzyko niedoszacowania zostaje dla aktywnych rezerwacji przy granicy 95%.
+    Ustalić wymagany zapas albo świeży pomiar przy granicy.
+
+## PR #7, runda 3 (scalone z tymi pozycjami; wyścig sprzed PR, obecny już w `c8203f5`)
+
+23. **Reset w trakcie `budget.check` (priorytet: wysoki).** `ah/budget.py` bierze `now_dt` przed transakcjami,
+    skanem rolloutów i estymacją, a reset sprawdza tym samym czasem. Gdy reset wypada w tych ~150 ms, start
+    dostaje zgodę na starym rolloucie, a `pace_snapshots` zapisuje wygasły tydzień (`r-c-harness-3`, bloker 1,
+    odtworzenie przez CLI). Tak samo między decyzją a `record_intent` w `launch` (np. opóźnienie w `trust.prepare`).
+    Naprawa: w produkcji odczytać czas ponownie po ostatnim odczycie danych i blokadach; sprawdzać ważność próbki
+    pod blokadą zapisu snapshotu i w transakcji zapisu intencji, przerywać z instrukcją odświeżenia; testy
+    z przesunięciem zegara (brak snapshotu, brak intencji, brak `hc run`).
+24. **`pace.snapshot` ufa `meta.stale_reset`.** Bezpośrednie `pace.snapshot(..., codex.read(), ...)` po resecie
+    zapisze wygasły tydzień; obecni wywołujący idą przez `effective_meter`. Współdzielić warunek czasowy.
+25. **Martwe `limited_window`** w `ah/meters/codex.py:125–130` (jest w publicznym JSON — sprawdzić zgodność przed usunięciem).
+26. **Dokumentacja budżetu.** `docs/CONTRACTS.md:134–140,300–302` — drugi, niepełny opis szacowania (tylko domyślne
+    dostawcy; historia wymaga ≥3 przyrostów na okno). `docs/USAGE.md:94–105`, `skills/orchestrate/SKILL.md:121–125`
+    sugerują `resume_at` przy każdej odmowie — po resecie Codexa jest puste.
+27. **Ułamki sekund w resecie.** `ah/meters/codex.py:34`, `ah/meters/common.py:40–45,76–78` obcinają ułamki;
+    przy resecie 10:00:00,800 i odczycie 10:00:00,100 reset staje się 10:00:00 i odczyt nie jest „sprzed resetu”.
+    Sprawdzić, czy prawdziwy Codex wysyła ułamkowe terminy.

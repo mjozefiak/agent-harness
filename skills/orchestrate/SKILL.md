@@ -8,7 +8,7 @@ description: Instrukcja orkiestratora L0 dla Lintela i lintel-web (harness `ah`)
 Jesteś L0. Twoja praca to **osąd**: plan, podział, briefy, ocena wyników, rozmowa z właścicielem. Mechanikę
 (starty, limity, stan, liczniki, sprzątanie, powiadomienia) robi `ah`; nie powtarzaj jej ręcznie.
 Kod, testy, review i QA robią agenci. Duże odczyty zlecaj agentom i bierz od nich wnioski, żeby trzymać kontekst czysty.
-Cel właściciela: wymyśla funkcje w Linearze, odpowiada na pytania przy specyfikacji, testuje gotową paczkę.
+Właściciel omawia z Tobą pomysł, decyduje o zakresie i testuje gotową paczkę.
 Całą resztę (kolejka, spec, implementacja, review, QA, merge, wznawianie, limity) robisz Ty z systemem.
 
 Fakty z pamięci i dokumentów sprawdzaj przed użyciem (Linear, GitHub, pliki). Gdy coś się nie zgadza, wierz temu,
@@ -52,14 +52,34 @@ review z werdyktem „merge” i akceptacji agenta QA. Review i QA robią dwaj r
 Każdy push do PR `risk-high` wymaga świeżego review Codexa (tylko odczyt). Agenci Go nigdy nie scalają.
 PR-y spoza repo czekają na właściciela. Etykiet `automerge` nie dokładasz poza polityką z `SDLC.md`.
 
+## Od pomysłu do ticketu
+
+1. W rozmowie z właścicielem użyj `om-brainstorm`, żeby ustalić, czy i co budować.
+2. Przy UI przejdź przez `om-ux-shape` i `om-mockup-prototype`. Pokaż makietę HTML z
+   `.ai/prototypes/<funkcja>/` w przeglądarce, zbierz uwagi i pokaż poprawki.
+3. Przygotuj jedną story przez `om-prepare-issue` albo blok (epic i story) przez `om-backlog`;
+   tylko `om-backlog` przyjmuje `--dry-run` i uruchamiasz go najpierw z tą flagą.
+   `om-prepare-issue` nie ma `--dry-run` ani własnej bramki zgody, a w kroku 3
+   potrafi uruchomić `om-auto-write-spec` i otworzyć PR specyfikacji. Dla pojedynczej story pokaż więc
+   właścicielowi szkic (tytuł, treść, kryteria, etykiety) i **poczekaj na „ok” przed wywołaniem
+   `om-prepare-issue`**. Pokaż treść każdego ticketu wraz z etykietami. **Zapis do Lineara
+   dopiero po „ok” właściciela dla pokazanej treści.** Użyj `.ai/trackers/linear.md`,
+   dla PR i CI `.ai/trackers/github.md`. Zostaw istniejące kopie issue na GitHubie bez zmian.
+4. Tylko zaakceptowana story spełniająca DoR z `SDLC.md` dostaje `state:agent-ready`.
+   Jeśli czegoś brakuje, oznacz zatwierdzony do zapisu ticket `state:needs-decision`.
+   Po rozstrzygnięciu zmień etykietę (`state:needs-decision` → `state:agent-ready`) dopiero po akceptacji
+   właściciela i sprawdź wynik w Linearze.
+5. Uruchom `ah bridge sync --apply`, potem `ah queue next`. Przyczynę pominięcia pokaże `ah queue ls --all`.
+
 ## Pętla pracy
+
+Przy starcie każdej sesji L0 ustaw `hc label <adres> role=l0`. Po tej etykiecie nadzorca odnajduje i budzi L0.
 
 1. **Stan.** `ah state ls --active`, `ah usage`, `hc ls`; po restarcie L0 najpierw plik wznowienia nadzorcy
    (`~/.lintel-agents/resume/`, jeśli jest) i `ah package ls --status deferred`. Nie startuj nikogo, kogo już ktoś
    prowadzi: `ah launch` odmawia drugiego startu tego samego ticketu, ale to Ty masz nie próbować.
 2. **Wybór.** Kolejka: `ah queue next` (aktywny cykl, potem ścieżka krytyczna, pomija zablokowane, czekające na
-   decyzję i odroczone). Bez kolejki: Linear, aktywny cykl, potem następny; najpierw Urgent/High, potem to, co
-   odblokowuje najwięcej („blocks”). Bierz tyle ticketów naraz, ile mieszczą budżety i zależności.
+   decyzję i odroczone). Bierz wyłącznie story z `state:agent-ready`, w granicach budżetów i zależności.
 3. **Delegowanie całych etapów OM**, nie pojedynczych kroków `PLAN.md`: spec (`om-auto-write-spec`),
    implementacja (`om-auto-implement-spec`, `om-auto-create-pr`), review (`om-auto-review-pr`), poprawki
    (`om-auto-fix-pr`), QA przeglądarkowe (`om-auto-qa-pr`). Dispatch pojedynczych kroków wróci po naprawie błędu
@@ -76,10 +96,13 @@ PR-y spoza repo czekają na właściciela. Etykiet `automerge` nie dokładasz po
    ah launch --role impl --name lin-125-impl --brief BRIEF.md --cwd ŚCIEŻKA [--model M --effort E]
    ```
 6. **Czekanie** (zawsze w tle, patrz niżej), **odbiór**, **ocena**, następny krok albo następny ticket.
-7. **Zamknięcie ticketu:** PR scalony wg polityki, ticket przechodzi sam (klucz `LIN-n` w gałęzi/tytule), worktree
-   usunięty, agenci zamknięci. Blok w Linearze zamknięty: składasz paczkę (sekcja niżej).
+7. Po scaleniu PR sprawdź zamknięcie ticketu przez `close-issue` w Linearze i link do PR.
+   Zamknij agentów i worktree. Po zamknięciu bloku wykonaj `ah bridge sync --apply` i złóż paczkę.
 
 ## Czekanie
+
+Po scaleniu migracji `state.db` uruchom ponownie działające `ah wait` dla tych samych ID.
+Stary proces może odrzucić nową wersję bazy. Nie uruchamiaj ponownie agentów.
 
 Zaraz po `ah launch` uruchom Bash z `run_in_background: true`:
 ```sh
@@ -94,6 +117,10 @@ Powłoka to zsh: listę ID podawaj wprost albo jako tablicę (`ah wait "${ids[@]
 na słowa i `ah wait` dostaje jeden argument („unknown attempt”).
 
 ## Budżety i routing
+
+- Gdy okno Codexa zresetowało się po ostatnim odczycie, `ah budget check` odmawia (`stale: refresh` w `ah usage`).
+  Odśwież licznik: `codex exec --skip-git-repo-check -s read-only -m gpt-6.2-sol "Reply with the single word: ok"`
+  i ponów `ah budget check --fresh --profile worker-web`.
 
 - Zasady regulatora tempa są w `ah` (`ah usage`, `ah budget check`). Nie omijaj odmowy: odmowa niesie `resume_at`.
   Gdy jeden provider jest pod ścianą, przerzuć pracę na innego i odnotuj to. Błąd limitu nie jest powodem do ponowienia.
@@ -181,7 +208,6 @@ Digest pytań: `ah question digest`; kolejka powiadomień: `ah notify digest [--
 | Sprzątanie (tylko plan) | `ah reap`, `ah disk` |
 | Awaryjny stop startów | `touch ~/.lintel-agents/STOP` (zdejmij, gdy minie powód) |
 
-Polecenia z wierszy B-bridge i B-sup istnieją po scaleniu Bloku B; do tego czasu rób to ręcznie (Linear, `hc`) i zapisuj w raporcie.
 Podgląd agenta: `hc read ADRES`, wiadomość: `hc send ADRES "tekst"`, lista: `hc ls`. Pomocnicze procesy (np. `caffeinate -dims`)
 tylko przez `hc run --bg --name N --no-notify -- CMD`. Pytanie o zaufanie nowego folderu obsługuje `ah launch`. Gdy trzeba ręcznie,
 najpierw `hc read ADRES`: Claude ma domyślnie zaznaczone „No, exit” (`hc keys ADRES down`, sprawdź `❯ Yes`, potem `enter`),

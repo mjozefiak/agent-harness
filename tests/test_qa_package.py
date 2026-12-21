@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from ah import cli, config, paths, qa_package as qp, state
+from ah import cli, config, locks, paths, qa_package as qp, state
 
 from support import IsolatedTest
 
@@ -45,7 +45,7 @@ class Fakes:
         self.calls = []
 
     def tools(self):
-        return _Tools(run=self.run, locked=self.locked, screen=lambda: self.screen_state,
+        return _Tools(run=self.run, hold=self.hold, execute=self.execute, screen=lambda: self.screen_state,
                       new_worktree=self.worktree,
                       clock=lambda: datetime(2026, 12, 21, 10, 30, tzinfo=timezone.utc))
 
@@ -61,22 +61,33 @@ class Fakes:
             return self.codesign
         raise AssertionError(argv)
 
-    def locked(self, kind, repo, command, timeout):
-        self.calls.append((kind, repo))
-        if kind == "build":
-            if self.build_error:
-                raise self.build_error
+    @contextlib.contextmanager
+    def hold(self, kind, repo, timeout, program):
+        error = self.build_error if kind == "build" else self.qa_error
+        if error:
+            raise error
+        self.slot = kind, repo
+        try:
+            yield
+        finally:
+            self.slot = None
+
+    def execute(self, command, *, timeout=None):
+        self.calls.append(self.slot)
+        if self.slot[0] == "build":
             self.build_command = command
             dist = next(a for a in command if a.startswith("DIST_DIR=")).split("=", 1)[1]
             if not self.build_rc:
                 (Path(dist) / "Lintel-QA.app" / "Contents" / "MacOS").mkdir(parents=True)
             return self.build_rc
-        if self.qa_error:
-            raise self.qa_error
+        self.smoke_timeout = timeout
+        if isinstance(self.qa_rc, Exception):
+            raise self.qa_rc
         self.qa_command = command
         return self.qa_rc
 
-    def worktree(self, repo, branch, base):
+    def worktree(self, repo, branch, base, *, run_id):
+        self.test.assertEqual(self.slot, ("build", repo))
         self.calls.append(("worktree", base))
         path = self.test.root / "wt" / branch
         path.mkdir(parents=True)
@@ -155,6 +166,8 @@ class RequestAndText(IsolatedTest):
         tools = qp.Tools()
         self.assertEqual(qp._tip([shas[1], shas[2], shas[0]], str(repo), tools), shas[2])
         self.assertEqual(qp._tip([shas[0]], str(repo), tools), shas[0])
+        with self.assertRaisesRegex(qp.PackageError, "cannot compare"):
+            qp._tip(["d" * 40], str(repo), tools)
         with self.assertRaisesRegex(qp.PackageError, "one line"):
             qp._tip([shas[2], side], str(repo), tools)
         with self.assertRaisesRegex(qp.PackageError, "cannot compare"):
@@ -213,7 +226,7 @@ class Building(PackageTest):
         self.assertIn("--qa-data-root", launcher.read_text())
         self.assertEqual([r["status"] for r in qp.packages()], ["ready"])
 
-    def test_a_pr_request_builds_the_head_commit(self):
+    def test_a_pr_request_builds_the_supplied_commit(self):
         request = qp.parse_request(pr="lintel#412")
         fakes, result = self.build([ticket(sha=MID, pr=412)], request=request)
         self.assertEqual(Path(result["path"]).name, "pr-lintel-412-20261221T103000Z")
@@ -247,6 +260,33 @@ class Building(PackageTest):
         self.assertIn("- [ ] {{app}} ", card)
         self.assertNotIn("\x1b", card)
 
+    def test_untrusted_fields_cannot_hide_verification_or_escape_screenshots(self):
+        for key in ("..", "../outside", "LIN-1\n"):
+            with self.assertRaises(qp.PackageError):
+                self.build([ticket(key)])
+        for url in ("file:///Users/example/file", "https://user:pass@example.org",
+                    "https://@example.org/", "https:///empty", "https://example.org\n# Heading"):
+            with self.assertRaisesRegex(qp.PackageError, "preview_url"):
+                self.build([ticket(preview_url=url)])
+        self.assertFalse(self.packages_dir().exists())
+        art = self.artifacts()
+        (Path(art) / "<img>![x]\n|name-light.png").write_bytes(b"png")
+        evil = qp.Ticket("LIN-125", "Title <!-- /Users/name/mail", "lintel", LATE,
+                         body="## Summary\n<img> ![x](https://bad) /Users/name/file\n"
+                              "## Test plan\n- first <!-- hide", artifacts=art)
+        _, result = self.build([evil])
+        card = Path(result["card"]).read_text()
+        for unsafe in ("<", "![x]", "/Users/", "\n|name"):
+            self.assertNotIn(unsafe, card)
+        self.assertIn("## Weryfikacja techniczna", card)
+        self.assertIn("first", card)
+
+    def test_profile_exists_without_smoke(self):
+        self.cfg["smoke"] = False
+        fake, result = self.build([ticket()])
+        self.assertTrue((Path(result["path"]) / "profile").is_dir())
+        self.assertNotIn(("qa", "lintel"), fake.calls)
+
     def test_bad_requests_fail_before_anything_is_created(self):
         for tickets, message in (([], "no closed tickets"), ([ticket(repo="nowhere")], "unknown repo"),
                                  ([ticket(sha="abc")], "40-digit"),
@@ -265,7 +305,9 @@ class Failures(PackageTest):
         (row,) = qp.packages("failed")
         folder = Path(row["path"])
         self.assertRegex((folder / "FAILED.txt").read_text(), message)
-        self.assertFalse((folder / "card.md").exists())
+        self.assertLessEqual({p.name for p in folder.iterdir()}, {"FAILED.txt", "build.log", "codesign.txt"})
+        with state.transaction() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT status FROM runs")], ["closed"])
         self.assertEqual(qp.packages("ready"), [])
         return folder
 
@@ -279,9 +321,15 @@ class Failures(PackageTest):
     def test_an_app_that_does_not_start_is_no_package(self):
         self.failed(Fakes(self, qa=1), "did not start cleanly")
 
+    def test_smoke_timeout_is_a_failure_and_releases_the_lock(self):
+        fake = Fakes(self, qa=subprocess.TimeoutExpired("qa", 36))
+        self.failed(fake, "smoke start timed out")
+        self.assertEqual(fake.smoke_timeout, self.cfg["smoke_quit_after"] + 30)
+        self.assertIsNone(fake.slot)
+
     def test_a_failed_worktree_is_recorded_not_lost(self):
         fakes = Fakes(self)
-        fakes.worktree = lambda *a: (_ for _ in ()).throw(ValueError("git worktree add failed (exit 128)"))
+        fakes.worktree = lambda *a, **kw: (_ for _ in ()).throw(ValueError("git worktree add failed (exit 128)"))
         self.failed(fakes, "git worktree add failed")
 
 
@@ -323,6 +371,58 @@ class Scenario5Deferral(PackageTest):
         self.assertEqual(len(qp.deferred_requests()), 1)
         self.assertEqual(list(self.packages_dir().iterdir()), [])
 
+    def test_build_owns_a_registered_closed_worktree(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        def git(*args):
+            return subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c",
+                                   "user.email=test@example.com", *args], check=True,
+                                  text=True, capture_output=True).stdout.strip()
+        git("init", "-q", "-b", "main")
+        git("commit", "-q", "--allow-empty", "-m", "base")
+        sha = git("rev-parse", "HEAD")
+        # Worktrees must be outside AH_STATE_DIR.
+        with patch.dict(os.environ, AH_STATE_DIR=str(self.root / "state")):
+            self.local_toml.write_text(f'[repos.lintel]\ncheckout="{repo}"\n'
+                                       f'worktree_base="{self.root}/trees"\nsubmodules=false\n')
+            fake = Fakes(self, order=[sha])
+            tools = fake.tools()
+            tools.new_worktree = qp.worktree.new
+            qp.build(qp.parse_request(block="LIN-124"), qp.StaticSource({"LIN-124": [ticket(sha=sha)]}), tools)
+            with state.transaction() as db:
+                row, = db.execute("SELECT w.*,r.status FROM worktrees w JOIN runs r USING(run_id)")
+            self.assertEqual(row["status"], "closed")
+            self.assertTrue(row["branch"].startswith("pkg/"))
+            self.assertTrue(Path(row["path"]).is_dir())
+            self.assertEqual(git("branch", "--show-current"), "main")
+
+    def test_slot_precedes_worktree_and_all_runs_close(self):
+        fakes = Fakes(self)
+        tools = fakes.tools()
+        tools.hold = locks.hold
+        self.cfg["lock_timeout"] = 0
+        self.local_toml.write_text("[repos.lintel]\nbuild_slots=1\n")
+        with locks.state_lock("build-1"):
+            result = qp.build(qp.parse_request(block="LIN-124"), qp.StaticSource({"LIN-124": [ticket()]}),
+                              tools, cfg=self.cfg)
+        self.assertEqual(result["reason"], "build_slot_busy")
+        self.assertNotIn(("worktree", LATE), fakes.calls)
+        with state.transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
+        self.build([ticket()], Fakes(self, qa_error=TimeoutError()))
+        self.build([ticket()])
+        with state.transaction() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT status FROM runs WHERE task_id LIKE 'pkg/%'")],
+                             ["closed", "closed"])
+
+    def test_reuse_clears_a_deferred_force_build(self):
+        self.build([ticket()])
+        self.build([ticket()], Fakes(self, screen=True), force=True)
+        self.assertEqual(len(qp.deferred_requests()), 1)
+        _, result = self.build([ticket()])
+        self.assertTrue(result["reused"])
+        self.assertFalse(qp.deferred_requests())
+
     def test_a_different_request_has_its_own_deferral(self):
         self.build([ticket()], Fakes(self, screen=True))
         request = qp.parse_request(pr="lintel#412")
@@ -363,10 +463,75 @@ class Command(PackageTest):
         code, out, _ = self.run_cli("package", "ls")
         self.assertIn("block:LIN-124\tready", out)
 
+    def seed_bridge(self):
+        self.gh = self.root / "gh"
+        self.local_toml.write_text(f'[clients]\ngh="{self.gh}"\n[repos.lintel]\ngh_config_dir="{self.root}/account"\n')
+        with state.transaction() as db:
+            db.executemany("""INSERT INTO tickets
+                              (linear_id,title,repo,is_block,parent_id,state,gh_pr,updated_at)
+                              VALUES (?,?,'lintel',?,?,?,?,?)""", [
+                ("LIN-124", "Block", 1, None, "accepted", None, state.now()),
+                ("LIN-125", "Story", 0, "LIN-124", "accepted", 412, state.now()),
+                ("LIN-126", "Open", 0, "LIN-124", "idea", None, state.now()),
+                ("LIN-127", "Canceled", 0, "LIN-124", "canceled", None, state.now()),
+            ])
+
+    def test_default_source_reads_merged_pr_for_block_and_single_request(self):
+        self.seed_bridge()
+        def fake_gh(argv, **kwargs):
+            env = kwargs["env"]
+            self.assertEqual(env["GH_CONFIG_DIR"], str(self.root / "account"))
+            self.assertNotIn("GITHUB_TOKEN", env)
+            self.assertEqual(argv[0], str(self.gh))
+            if argv[1:] == ["auth", "token"]:
+                self.assertNotIn("GH_TOKEN", env)
+                return subprocess.CompletedProcess(argv, 0, "test-account\n")
+            self.assertEqual(argv[1:], ["pr", "view", "412", "-R", "mjozefiak/lintel",
+                                         "--json", "mergeCommit,body,headRefOid,state"])
+            self.assertEqual(env["GH_TOKEN"], "test-account")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(
+                dict(state="MERGED", mergeCommit={"oid": MID}, headRefOid=LATE, body=BODY)))
+        with patch.dict(os.environ, GH_TOKEN="ambient", GITHUB_TOKEN="ambient"), \
+                patch.object(subprocess, "run", side_effect=fake_gh):
+            rc, out, err = self.run_cli("package", "build", "--block", "LIN-124", "--dry-run", fakes=Fakes(self))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["tickets"], [
+                {"key": "LIN-125", "repo": "lintel", "pr": 412, "sha": MID}])
+            self.assertFalse(self.packages_dir().exists())
+            rc, out, err = self.run_cli("package", "build", "--pr", "lintel#412", fakes=Fakes(self))
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["build_sha"], MID)
+            card = Path(json.loads(out)["card"]).read_text()
+            self.assertIn("Snap a window", card)
+            self.assertIn("Story", card)
+            self.assertNotIn("test-account", card)
+
+    def test_plan_rejects_missing_or_unmerged_pr_without_exposing_gh_output(self):
+        self.seed_bridge()
+        def plan_error(message):
+            rc, out, err = self.run_cli("package", "build", "--block", "LIN-124", "--dry-run", fakes=Fakes(self))
+            self.assertEqual(rc, 1)
+            self.assertIn(message, err)
+            self.assertNotIn("private-output", out + err)
+        with patch.object(subprocess, "run") as run:
+            for data, reason in (({"state": "OPEN", "headRefOid": MID}, "not merged"),
+                                 ({"state": "MERGED", "mergeCommit": None}, "merge commit"),
+                                 (None, "cannot read PR")):
+                run.side_effect = [subprocess.CompletedProcess([], 0, "test-account"),
+                                   subprocess.CompletedProcess([], 0 if data else 1, json.dumps(data), "private-output")]
+                plan_error(reason)
+            with state.transaction() as db:
+                db.execute("UPDATE tickets SET gh_pr=NULL")
+            run.reset_mock()
+            plan_error("LIN-125: no linked PR")
+            run.assert_not_called()
+        self.assertFalse(self.packages_dir().exists())
+
     def test_usage_errors_and_a_missing_source(self):
         code, _, err = self.run_cli("package", "build", "--block", "LIN-124")
         self.assertEqual(code, 1)
-        self.assertIn("--source-file", err)
+        self.assertIn("ah bridge sync --apply", err)
+        self.assertFalse(paths.database().exists())
         code, _, err = self.run_cli("package", "build", "--block", "x")
         self.assertEqual(code, 1)
         self.assertIn("Linear key", err)

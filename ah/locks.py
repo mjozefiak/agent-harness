@@ -80,13 +80,34 @@ def run(kind: str, repo: str, command: list[str], timeout: float = 3600,
         raise ValueError("a command is required after --")
     if not math.isfinite(timeout) or timeout < 0:
         raise ValueError("lock timeout must be a finite nonnegative number")
-    filenames, screen_required = _settings(kind, repo)
     if dry_run:
+        filenames, screen_required = _settings(kind, repo)
         screen = "not required"
         if screen_required:
             screen = {True: "locked", False: "unlocked", None: "unknown"}[_screen_locked()]
         print(f"locks={','.join(filenames)} screen={screen} timeout={timeout:g}s")
         return 0
+    with hold(kind, repo, timeout, command[0]):
+        return execute(command)
+
+
+def available(kind, repo):
+    """Probe the same slots without waiting or rewriting owner metadata."""
+    filenames, _ = _settings(kind, repo)
+    root = _directory()
+    with ExitStack() as stack:
+        handles = [stack.enter_context((root / name).open("a+")) for name in filenames]
+        try:
+            _acquire(handles, 0)
+        except TimeoutError:
+            return False
+        return True
+
+
+@contextmanager
+def hold(kind, repo, timeout, program):
+    """Hold a slot across preparation and execution of a command."""
+    filenames, screen_required = _settings(kind, repo)
     if screen_required:
         _check_screen()
     root = _directory()
@@ -98,15 +119,18 @@ def run(kind: str, repo: str, command: list[str], timeout: float = 3600,
         # For diagnosing a stuck slot: who holds it and what it runs.
         owner.seek(0)
         owner.truncate()
-        program = re.sub(r"[^a-zA-Z0-9._+-]", "_", os.path.basename(command[0]))
+        program = re.sub(r"[^a-zA-Z0-9._+-]", "_", os.path.basename(program))
         owner.write(f"pid={os.getpid()} program={program} time={state.now()}\n")
         owner.flush()
-        try:
-            # The descriptor is deliberately not inherited (close_fds, no pass_fds): a helper
-            # that outlives the command, such as a build daemon, must not pin the slot forever.
-            code = subprocess.run(command, close_fds=True).returncode
-        except OSError as exc:
-            raise ValueError("could not execute locked command") from exc
+        yield
+
+
+def execute(command, *, timeout=None):
+    try:
+        # A daemon started by the child must not keep the lock.
+        code = subprocess.run(command, close_fds=True, timeout=timeout).returncode
+    except OSError as exc:
+        raise ValueError("could not execute locked command") from exc
     return code if code >= 0 else 128 - code
 
 
