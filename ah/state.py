@@ -261,6 +261,32 @@ def transaction():
         yield db
 
 
+@contextmanager
+def readonly():
+    """Read-only view for plans: never creates, migrates or writes anything.
+
+    Yields None when there is no database yet (an empty state). A clean database (no WAL
+    files, so no writer holds it open) is opened `immutable`, which also creates no `-shm`/`-wal`
+    side files; otherwise the live files are read with `mode=ro`. The schema may be older than the
+    current one, so callers must tolerate missing tables (see `has_table`).
+    """
+    path = paths.database()
+    if not path.is_file():
+        yield None
+        return
+    live = any(path.with_name(path.name + suffix).exists() for suffix in ("-wal", "-shm"))
+    flags = "mode=ro" if live else "mode=ro&immutable=1"
+    with closing(sqlite3.connect(f"{path.as_uri()}?{flags}", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only = ON")
+        yield db
+
+
+def has_table(db, name: str) -> bool:
+    return db is not None and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
 def _run(db, task_id, repo, title, run_id):
     if not task_id.strip() or not repo.strip():
         raise StateError("task_id and repo required")

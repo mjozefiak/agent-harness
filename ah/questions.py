@@ -9,14 +9,28 @@ from zoneinfo import ZoneInfo
 from . import config, decisions, linear_bridge, notify, state
 
 
-def _dedupe_key(ticket_id: str, text: str, explicit: str | None) -> str:
+def _dedupe_key(ticket_id: str, text: str, spec_sha: str | None, qa_head: str | None,
+                explicit: str | None) -> str:
+    """Derived keys carry the spec and QA head the question was asked against, so the same
+    wording asked for a newer version is a new question, never the old closed one."""
     if explicit is not None:
         key = explicit.strip()
         if not key:
             raise ValueError("dedupe_key cannot be empty")
         return key
     digest = hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:16]
-    return f"question:{ticket_id}:{digest}"
+    return f"question:{ticket_id}:{spec_sha or '-'}:{qa_head or '-'}:{digest}"
+
+
+def _bind(label: str, given: str | None, current: str | None, lin_id: str) -> str | None:
+    """The value a question is bound to: the ticket's current one, or the one it is first given."""
+    if given is None:
+        return current
+    clean = decisions._clean_sha(given, label)
+    if current and current != clean:
+        raise ValueError(f"{lin_id}: {label} is {current}, not {clean}; "
+                         f"run `ah decision spec-update` first if the spec moved")
+    return clean
 
 
 def ask(
@@ -31,7 +45,7 @@ def ask(
     repo: str | None = None,
     cfg: dict | None = None,
 ) -> dict:
-    """Register a question, mark the ticket waiting for decision, and notify per policy."""
+    """Register a question bound to the spec/QA head of this moment; mark the ticket waiting."""
     lin_id = linear_bridge.normalize_ticket_id(ticket_id)
     text = (text or "").strip()
     recommendation = (recommendation or "").strip()
@@ -44,27 +58,25 @@ def ask(
     target_repo = repo or linear_bridge.bridge_config(cfg)["default_repo"]
     if target_repo not in cfg["repos"]:
         raise ValueError(f"unknown repo: {target_repo}")
-    dkey = _dedupe_key(lin_id, text, dedupe_key)
     now = state.now()
 
     with state.transaction() as db:
+        ticket = db.execute("SELECT * FROM tickets WHERE linear_id=?", (lin_id,)).fetchone()
+        eff_spec = _bind("spec_sha", spec_sha, ticket["spec_sha"] if ticket else None, lin_id)
+        eff_head = _bind("head", qa_head, ticket["qa_head"] if ticket else None, lin_id)
+        dkey = _dedupe_key(lin_id, text, eff_spec, eff_head, dedupe_key)
+
         existing_q = db.execute(
-            "SELECT * FROM ticket_questions WHERE dedupe_key=?", (dkey,)
-        ).fetchone()
+            "SELECT * FROM ticket_questions WHERE dedupe_key=?", (dkey,)).fetchone()
         if existing_q is not None:
+            if dedupe_key is not None and existing_q["status"] != "open":
+                raise ValueError(f"dedupe_key {dkey!r} already belongs to a {existing_q['status']} "
+                                 f"question (#{existing_q['id']}); use a new key")
             row = dict(existing_q)
             row["blocking"] = bool(row["blocking"])
             row["duplicate"] = True
             row["notified"] = False
             return row
-
-        ticket = db.execute("SELECT * FROM tickets WHERE linear_id=?", (lin_id,)).fetchone()
-        eff_spec = decisions._clean_sha(spec_sha, "spec_sha") if spec_sha is not None else (
-            ticket["spec_sha"] if ticket else None
-        )
-        eff_head = decisions._clean_sha(qa_head, "head") if qa_head is not None else (
-            ticket["qa_head"] if ticket else None
-        )
 
         if ticket is None:
             db.execute("""INSERT INTO tickets (
@@ -76,11 +88,13 @@ def ask(
             next_state = (ticket["state"] if ticket["state"] in linear_bridge.TERMINAL_STATES
                           else "spec_waiting")
             db.execute("""UPDATE tickets
-                          SET state=?, waiting_decision=1,
-                              spec_sha=coalesce(?, spec_sha),
-                              qa_head=coalesce(?, qa_head),
+                          SET state=?, waiting_decision=?,
+                              spec_sha=coalesce(spec_sha, ?),
+                              qa_head=coalesce(qa_head, ?),
                               updated_at=?
-                          WHERE linear_id=?""", (next_state, eff_spec, eff_head, now, lin_id))
+                          WHERE linear_id=?""", (
+                next_state, 0 if next_state in linear_bridge.TERMINAL_STATES else 1,
+                eff_spec, eff_head, now, lin_id))
 
         cur = db.execute("""INSERT INTO ticket_questions (
             ticket_id, text, recommendation, blocking, spec_sha, qa_head,
@@ -220,26 +234,62 @@ def digest(
     }
 
 
-def _stale_reason(question: dict, ticket: dict | None, latest_decision: dict | None,
-                  *, spec_sha: str | None, head: str | None) -> str | None:
+def _stale_reason(question: dict, ticket: dict | None, newer: dict | None, *,
+                  spec_arg: str | None, head_arg: str | None) -> str | None:
+    """Why an answer can no longer be used. The question carries the spec and QA head of the
+    moment it was asked; the ticket's current ones and the caller's arguments must all match it."""
     if ticket is not None and ticket["state"] == "canceled":
         return "ticket_canceled"
-    asked_spec = question.get("spec_sha")
-    current_spec = spec_sha or (ticket["spec_sha"] if ticket else None)
-    if asked_spec and current_spec and asked_spec != current_spec:
+    asked_spec = question["spec_sha"]
+    if asked_spec != (ticket["spec_sha"] if ticket else None):
         return "late_answer_spec_changed"
-    asked_head = question.get("qa_head")
-    current_head = head or (ticket["qa_head"] if ticket else None)
-    if asked_head and current_head and asked_head != current_head:
+    if spec_arg is not None and asked_spec is not None and spec_arg != asked_spec:
+        return "late_answer_spec_changed"
+    asked_head = question["qa_head"]
+    if asked_head != (ticket["qa_head"] if ticket else None):
         return "late_answer_head_changed"
-    if latest_decision is not None and latest_decision["recorded_at"] > question["asked_at"]:
-        if latest_decision["superseded_at"] is None and latest_decision["invalid_reason"] is None:
-            # Answering a sibling question on the same spec SHA does not invalidate other open questions.
-            if latest_decision.get("question_id") is None or (
-                asked_spec and latest_decision["spec_sha"] != asked_spec
-            ):
-                return "late_answer_superseded"
+    if head_arg is not None and head_arg != asked_head:
+        return "late_answer_head_changed"
+    if newer is not None:
+        # A decision taken on the same spec by answering a sibling question does not void this one.
+        if newer["question_id"] is None or (asked_spec and newer["spec_sha"] != asked_spec):
+            return "late_answer_superseded"
     return None
+
+
+def _load(db, question_id: int) -> tuple[dict, dict | None, dict | None]:
+    q_row = db.execute("SELECT * FROM ticket_questions WHERE id=?", (question_id,)).fetchone()
+    if q_row is None:
+        raise ValueError(f"unknown question {question_id}")
+    question = dict(q_row)
+    t_row = db.execute("SELECT * FROM tickets WHERE linear_id=?", (question["ticket_id"],)).fetchone()
+    n_row = db.execute("""SELECT * FROM decision_records
+                          WHERE ticket_id=? AND recorded_at > ?
+                            AND superseded_at IS NULL AND invalid_reason IS NULL
+                          ORDER BY id DESC LIMIT 1""",
+                       (question["ticket_id"], question["asked_at"])).fetchone()
+    return question, (dict(t_row) if t_row else None), (dict(n_row) if n_row else None)
+
+
+def _close_stale(db, question: dict, text: str, now: str) -> None:
+    """Close a rejected question. Decisions, spec and QA head are left exactly as they were;
+    only the ticket's waiting flag and pre-build state are recomputed."""
+    if question["status"] == "open":
+        db.execute("""UPDATE ticket_questions SET status='stale', answer_text=?, answered_at=?
+                      WHERE id=?""", (text, now, question["id"]))
+    linear_bridge.reconcile_ticket(db, question["ticket_id"], now)
+
+
+def _stale_result(question: dict, reason: str, comment_id: str | None = None) -> dict:
+    return {
+        "question_id": question["id"],
+        "ticket_id": question["ticket_id"],
+        "status": "stale",
+        "stale": True,
+        "reason": reason,
+        "decision": None,
+        "linear_comment_id": comment_id,
+    }
 
 
 def answer(
@@ -253,100 +303,64 @@ def answer(
     post_linear: bool = True,
     cfg: dict | None = None,
 ) -> dict:
-    """Answer an open question; fresh answers record a decision, late answers are rejected as stale."""
+    """Answer an open question. A fresh answer records a decision; a late one is rejected.
+
+    The freshness check (current spec and QA head vs the question and the arguments) runs inside
+    a `BEGIN IMMEDIATE` transaction twice: before anything is published, and again in the
+    transaction that writes the decision, because publishing to Linear happens in between.
+    """
     text = (text or "").strip()
     if not text:
         raise ValueError("answer text is required")
+    spec_arg = decisions._clean_sha(spec_sha, "spec_sha") if spec_sha is not None else None
+    head_arg = decisions._clean_sha(head, "head") if head is not None else None
+    cfg = cfg if cfg is not None else config.load()
 
     with state.transaction() as db:
-        q_row = db.execute("SELECT * FROM ticket_questions WHERE id=?", (question_id,)).fetchone()
-        if q_row is None:
-            raise ValueError(f"unknown question {question_id}")
-        question = dict(q_row)
-        if question["status"] != "open":
-            raise ValueError(f"question {question_id} is already {question['status']}")
-        lin_id = question["ticket_id"]
-        t_row = db.execute("SELECT * FROM tickets WHERE linear_id=?", (lin_id,)).fetchone()
-        ticket = dict(t_row) if t_row else None
-        d_row = db.execute("""SELECT * FROM decision_records WHERE ticket_id=?
-                              ORDER BY id DESC LIMIT 1""", (lin_id,)).fetchone()
-        latest_decision = dict(d_row) if d_row else None
-
-    stale = _stale_reason(question, ticket, latest_decision, spec_sha=spec_sha, head=head)
-    now = state.now()
-
-    if stale is not None:
-        with state.transaction() as db:
-            db.execute("""UPDATE ticket_questions
-                          SET status='stale', answer_text=?, answered_at=?
-                          WHERE id=?""", (text, now, question_id))
-            # If there is no newer valid decision protecting the ticket, record an explicitly
-            # invalidated audit entry so `decision valid` reports the late answer clearly.
-            has_newer_valid = (
-                latest_decision is not None
-                and latest_decision["recorded_at"] > question["asked_at"]
-                and latest_decision["superseded_at"] is None
-                and latest_decision["invalid_reason"] is None
-            )
-            if not has_newer_valid:
-                db.execute("""INSERT INTO decision_records (
-                    ticket_id, question_id, decision_text, spec_sha, qa_head,
-                    recorded_at, superseded_at, invalid_reason
-                ) VALUES (?,?,?,?,?,?,?,?)""", (
-                    lin_id, question_id, text,
-                    question["spec_sha"] or spec_sha or "unknown",
-                    question["qa_head"] or head,
-                    now, now, stale,
-                ))
-            remaining = db.execute(
-                "SELECT COUNT(*) FROM ticket_questions WHERE ticket_id=? AND status='open'",
-                (lin_id,),
-            ).fetchone()[0]
-            if remaining == 0:
-                db.execute("UPDATE tickets SET waiting_decision=0, updated_at=? WHERE linear_id=?",
-                           (now, lin_id))
+        question, ticket, newer = _load(db, question_id)
+        if question["status"] == "answered":
+            raise ValueError(f"question {question_id} is already answered")
+        reason = _stale_reason(question, ticket, newer, spec_arg=spec_arg, head_arg=head_arg)
+        if reason is None and question["status"] != "open":
+            reason = "question_closed"
+        if reason is not None:
+            _close_stale(db, question, text, state.now())
+    if reason is not None:
         notify.acknowledge([question["dedupe_key"]])
-        return {
-            "question_id": question_id,
-            "ticket_id": lin_id,
-            "status": "stale",
-            "stale": True,
-            "reason": stale,
-            "decision": None,
-        }
+        return _stale_result(question, reason)
 
-    eff_spec = question["spec_sha"] or spec_sha or (ticket["spec_sha"] if ticket else None)
+    lin_id = question["ticket_id"]
+    eff_spec = question["spec_sha"] or spec_arg
     if not eff_spec:
         raise ValueError("spec_sha is required to record decision (pass --spec-sha)")
-    eff_head = head or question["qa_head"]
+    prep = decisions.prepare(lin_id, text, eff_spec, worktree=worktree,
+                             qa_head=question["qa_head"],
+                             repo=ticket["repo"] if ticket else None, cfg=cfg)
+    comment_id = decisions.post_comment(prep, reply_to=reply_to, post_linear=post_linear)
 
-    decision = decisions.record(
-        lin_id, text, eff_spec,
-        worktree=worktree,
-        qa_head=eff_head,
-        question_id=question_id,
-        reply_to=reply_to,
-        post_linear=post_linear,
-        repo=ticket["repo"] if ticket else None,
-        cfg=cfg,
-    )
-
+    decision = None
     with state.transaction() as db:
-        db.execute("""UPDATE ticket_questions
-                      SET status='answered', answer_text=?, answered_at=?, decision_id=?
-                      WHERE id=?""", (text, now, decision["id"], question_id))
-        remaining = db.execute(
-            "SELECT COUNT(*) FROM ticket_questions WHERE ticket_id=? AND status='open'",
-            (lin_id,),
-        ).fetchone()[0]
-        if remaining == 0:
-            db.execute("""UPDATE tickets
-                          SET waiting_decision=0,
-                              state=CASE WHEN state='spec_waiting' THEN 'spec_approved' ELSE state END,
-                              updated_at=?
-                          WHERE linear_id=?""", (now, lin_id))
-    notify.acknowledge([question["dedupe_key"]])
+        question, ticket, newer = _load(db, question_id)
+        if question["status"] == "answered":
+            raise ValueError(f"question {question_id} is already answered")
+        reason = _stale_reason(question, ticket, newer, spec_arg=spec_arg, head_arg=head_arg)
+        if reason is None and question["status"] != "open":
+            reason = "question_closed"  # closed meanwhile (e.g. a spec update staled it)
+        if reason is not None:
+            _close_stale(db, question, text, state.now())
+        else:
+            answered_at = state.now()
 
+            def mark_answered(db_, decision_id):
+                db_.execute("""UPDATE ticket_questions
+                               SET status='answered', answer_text=?, answered_at=?, decision_id=?
+                               WHERE id=?""", (text, answered_at, decision_id, question_id))
+
+            decision = decisions.insert(db, prep, question_id=question_id, reply_to=reply_to,
+                                        comment_id=comment_id, after_db=mark_answered)
+    notify.acknowledge([question["dedupe_key"]])
+    if reason is not None:
+        return _stale_result(question, reason, comment_id)
     return {
         "question_id": question_id,
         "ticket_id": lin_id,
@@ -354,6 +368,7 @@ def answer(
         "stale": False,
         "reason": "ok",
         "decision": decision,
+        "linear_comment_id": comment_id,
     }
 
 
@@ -403,6 +418,9 @@ def _handle(args):
             print(json.dumps(res, indent=2, ensure_ascii=False))
         elif res["stale"]:
             print(f"question #{res['question_id']} stale ({res['reason']})")
+            if res.get("linear_comment_id"):
+                print(f"ah: a Linear comment ({res['linear_comment_id']}) was already posted "
+                      "for the rejected answer", file=sys.stderr)
         else:
             print(res["decision"]["file_path"])
         if res["stale"]:

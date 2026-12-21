@@ -5,7 +5,7 @@ import re
 import sys
 from pathlib import Path
 
-from . import config, linear_bridge, state
+from . import config, linear_bridge, notify, state
 
 _SHA_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
 
@@ -54,19 +54,28 @@ def _resolve_worktree(ticket_id: str, worktree: Path | str | None, cfg: dict) ->
     raise ValueError("worktree is required (pass --worktree or register an active worktree for this ticket)")
 
 
+class StaleDecision(ValueError):
+    """The decision was prepared against a spec or QA head that has since moved."""
+
+
+def _check_decision_path(worktree_path: Path, ticket_id: str) -> Path:
+    """Refuse symlinked `.ai`, `.ai/decisions` or target before anything is published."""
+    ai_dir = worktree_path / ".ai"
+    decisions_dir = ai_dir / "decisions"
+    target = decisions_dir / f"{ticket_id}.md"
+    for p in (ai_dir, decisions_dir, target):
+        if p.is_symlink():
+            raise ValueError(f"refusing to write through symlink: {p}")
+    return target
+
+
 def _write_decision_file(worktree_path: Path, ticket_id: str, *, decision_id: int,
                          recorded_at: str, spec_sha: str, qa_head: str | None,
                          text: str, question_id: int | None,
                          comment_id: str | None) -> Path:
-    ai_dir = worktree_path / ".ai"
-    decisions_dir = ai_dir / "decisions"
-    for p in (ai_dir, decisions_dir):
-        if p.is_symlink():
-            raise ValueError(f"refusing to write through symlink: {p}")
-    decisions_dir.mkdir(parents=True, exist_ok=True)
-    target = decisions_dir / f"{ticket_id}.md"
-    if target.is_symlink():
-        raise ValueError(f"refusing to write through symlink: {target}")
+    target = _check_decision_path(worktree_path, ticket_id)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _check_decision_path(worktree_path, ticket_id)
 
     entry_lines = [
         f"## {recorded_at} (decision #{decision_id})",
@@ -87,9 +96,101 @@ def _write_decision_file(worktree_path: Path, ticket_id: str, *, decision_id: in
         content = f"# Decisions for {ticket_id}\n\n" + entry
 
     tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, target)
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
     return target
+
+
+def prepare(ticket_id: str, text: str, spec_sha: str, *, worktree: Path | str | None = None,
+            qa_head: str | None = None, repo: str | None = None, cfg: dict | None = None) -> dict:
+    """Validate everything that can be checked before a Linear comment is posted."""
+    lin_id = linear_bridge.normalize_ticket_id(ticket_id)
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("decision text is required")
+    clean_spec = _clean_sha(spec_sha, "spec_sha")
+    clean_head = _clean_sha(qa_head, "head") if qa_head is not None else None
+    cfg = cfg if cfg is not None else config.load()
+    wt_path = _resolve_worktree(lin_id, worktree, cfg)
+    target_repo = repo or linear_bridge.bridge_config(cfg)["default_repo"]
+    if target_repo not in cfg["repos"]:
+        raise ValueError(f"unknown repo: {target_repo}")
+    _check_decision_path(wt_path, lin_id)
+    return {"ticket_id": lin_id, "text": text, "spec_sha": clean_spec, "qa_head": clean_head,
+            "worktree": wt_path, "repo": target_repo, "cfg": cfg}
+
+
+def post_comment(prep: dict, *, reply_to: str | None, post_linear: bool) -> str | None:
+    if not post_linear:
+        return None
+    header = f"**Decision recorded** (`spec: {prep['spec_sha']}`"
+    if prep["qa_head"]:
+        header += f", `qa-head: {prep['qa_head']}`"
+    header += ")"
+    comment = linear_bridge.linear_comment_add(
+        prep["ticket_id"], f"{header}\n\n{prep['text']}", reply_to=reply_to, cfg=prep["cfg"])
+    return comment.get("comment_id")
+
+
+def insert(db, prep: dict, *, question_id: int | None, reply_to: str | None,
+           comment_id: str | None, after_db=None) -> dict:
+    """Write the decision inside the caller's transaction; the file is the very last step.
+
+    The decision only becomes active when the transaction commits, and that happens only after
+    the file was written: a refused write rolls everything back. The ticket's spec and QA head
+    must still be the ones the decision was prepared against; a QA head is never cleared here.
+    """
+    lin_id, spec, head = prep["ticket_id"], prep["spec_sha"], prep["qa_head"]
+    recorded_at = state.now()
+    ticket = db.execute("SELECT spec_sha, qa_head FROM tickets WHERE linear_id=?", (lin_id,)).fetchone()
+    if ticket is not None:
+        if ticket["spec_sha"] and ticket["spec_sha"] != spec:
+            raise StaleDecision(f"{lin_id}: spec moved to {ticket['spec_sha']}; "
+                                f"run `ah decision spec-update` or use the current SHA")
+        if head and ticket["qa_head"] and ticket["qa_head"] != head:
+            raise StaleDecision(f"{lin_id}: QA head is {ticket['qa_head']}, not {head}")
+    decision_file = prep["worktree"] / ".ai" / "decisions" / f"{lin_id}.md"
+
+    db.execute("""UPDATE decision_records SET superseded_at=?
+                  WHERE ticket_id=? AND superseded_at IS NULL""", (recorded_at, lin_id))
+    cur = db.execute("""INSERT INTO decision_records (
+        ticket_id, question_id, decision_text, spec_sha, qa_head, recorded_at,
+        linear_comment_id, reply_to_comment_id, file_path
+    ) VALUES (?,?,?,?,?,?,?,?,?)""", (
+        lin_id, question_id, prep["text"], spec, head, recorded_at,
+        comment_id, reply_to, str(decision_file),
+    ))
+    decision_id = cur.lastrowid
+    if ticket is None:
+        db.execute("""INSERT INTO tickets (linear_id, repo, state, spec_sha, qa_head, updated_at)
+                      VALUES (?,?,'idea',?,?,?)""", (lin_id, prep["repo"], spec, head, recorded_at))
+    else:
+        db.execute("""UPDATE tickets SET spec_sha=?, qa_head=coalesce(?, qa_head), updated_at=?
+                      WHERE linear_id=?""", (spec, head, recorded_at, lin_id))
+    if after_db is not None:
+        after_db(db, decision_id)
+    linear_bridge.reconcile_ticket(db, lin_id, recorded_at)
+
+    written_path = _write_decision_file(
+        prep["worktree"], lin_id, decision_id=decision_id, recorded_at=recorded_at,
+        spec_sha=spec, qa_head=head, text=prep["text"], question_id=question_id,
+        comment_id=comment_id,
+    )
+    return {
+        "id": decision_id,
+        "ticket_id": lin_id,
+        "text": prep["text"],
+        "spec_sha": spec,
+        "qa_head": head,
+        "recorded_at": recorded_at,
+        "file_path": str(written_path),
+        "linear_comment_id": comment_id,
+        "reply_to": reply_to,
+        "question_id": question_id,
+    }
 
 
 def record(
@@ -106,95 +207,10 @@ def record(
     cfg: dict | None = None,
 ) -> dict:
     """Record an owner decision in Linear, state.db and <worktree>/.ai/decisions/<LIN>.md."""
-    lin_id = linear_bridge.normalize_ticket_id(ticket_id)
-    text = (text or "").strip()
-    if not text:
-        raise ValueError("decision text is required")
-    clean_spec = _clean_sha(spec_sha, "spec_sha")
-    clean_head = _clean_sha(qa_head, "head") if qa_head is not None else None
-    cfg = cfg if cfg is not None else config.load()
-    wt_path = _resolve_worktree(lin_id, worktree, cfg)
-    bcfg = linear_bridge.bridge_config(cfg)
-    target_repo = repo or bcfg["default_repo"]
-    if target_repo not in cfg["repos"]:
-        raise ValueError(f"unknown repo: {target_repo}")
-
-    comment_id = None
-    if post_linear:
-        header = f"**Decision recorded** (`spec: {clean_spec}`"
-        if clean_head:
-            header += f", `qa-head: {clean_head}`"
-        header += ")"
-        comment = linear_bridge.linear_comment_add(
-            lin_id, f"{header}\n\n{text}", reply_to=reply_to, cfg=cfg,
-        )
-        comment_id = comment.get("comment_id")
-
-    recorded_at = state.now()
-    decision_file = wt_path / ".ai" / "decisions" / f"{lin_id}.md"
-
+    prep = prepare(ticket_id, text, spec_sha, worktree=worktree, qa_head=qa_head, repo=repo, cfg=cfg)
+    comment_id = post_comment(prep, reply_to=reply_to, post_linear=post_linear)
     with state.transaction() as db:
-        db.execute("""UPDATE decision_records SET superseded_at=?
-                      WHERE ticket_id=? AND superseded_at IS NULL""",
-                   (recorded_at, lin_id))
-        cur = db.execute("""INSERT INTO decision_records (
-            ticket_id, question_id, decision_text, spec_sha, qa_head, recorded_at,
-            linear_comment_id, reply_to_comment_id, file_path
-        ) VALUES (?,?,?,?,?,?,?,?,?)""", (
-            lin_id, question_id, text, clean_spec, clean_head, recorded_at,
-            comment_id, reply_to, str(decision_file),
-        ))
-        decision_id = cur.lastrowid
-
-        other_open = db.execute(
-            "SELECT COUNT(*) FROM ticket_questions WHERE ticket_id=? AND status='open' AND (? IS NULL OR id != ?)",
-            (lin_id, question_id, question_id),
-        ).fetchone()[0]
-        waiting = 1 if other_open > 0 else 0
-
-        existing = db.execute("SELECT state FROM tickets WHERE linear_id=?", (lin_id,)).fetchone()
-        if existing is None:
-            new_state = "spec_waiting" if waiting else "spec_approved"
-            db.execute("""INSERT INTO tickets (
-                linear_id, repo, state, waiting_decision, spec_sha, qa_head, updated_at
-            ) VALUES (?,?,?,?,?,?,?)""", (
-                lin_id, target_repo, new_state, waiting, clean_spec, clean_head, recorded_at,
-            ))
-        else:
-            cur_state = existing["state"]
-            if cur_state in ("idea", "spec_waiting") and not waiting:
-                next_state = "spec_approved"
-            else:
-                next_state = cur_state
-            db.execute("""UPDATE tickets
-                          SET state=?, waiting_decision=?, spec_sha=?, qa_head=?, updated_at=?
-                          WHERE linear_id=?""", (
-                next_state, waiting, clean_spec, clean_head, recorded_at, lin_id,
-            ))
-
-    written_path = _write_decision_file(
-        wt_path, lin_id,
-        decision_id=decision_id,
-        recorded_at=recorded_at,
-        spec_sha=clean_spec,
-        qa_head=clean_head,
-        text=text,
-        question_id=question_id,
-        comment_id=comment_id,
-    )
-
-    return {
-        "id": decision_id,
-        "ticket_id": lin_id,
-        "text": text,
-        "spec_sha": clean_spec,
-        "qa_head": clean_head,
-        "recorded_at": recorded_at,
-        "file_path": str(written_path),
-        "linear_comment_id": comment_id,
-        "reply_to": reply_to,
-        "question_id": question_id,
-    }
+        return insert(db, prep, question_id=question_id, reply_to=reply_to, comment_id=comment_id)
 
 
 def record_qa_head(ticket_id: str, head: str) -> dict:
@@ -216,21 +232,43 @@ def record_qa_head(ticket_id: str, head: str) -> dict:
 
 def update_spec(ticket_id: str, spec_sha: str, *, repo: str | None = None,
                 cfg: dict | None = None) -> dict:
-    """Record that a ticket's specification moved to a new SHA (invalidates older approvals/questions)."""
+    """Move a ticket to a new spec SHA, voiding what was approved or asked against the old one.
+
+    On a real change the active decision is invalidated (`spec_sha_changed`), its QA head is
+    dropped, open questions of the old version are closed as stale, and the ticket returns to
+    `spec_waiting` until a new decision is recorded.
+    """
     lin_id = linear_bridge.normalize_ticket_id(ticket_id)
     clean_spec = _clean_sha(spec_sha, "spec_sha")
     cfg = cfg if cfg is not None else config.load()
     target_repo = repo or linear_bridge.bridge_config(cfg)["default_repo"]
     now = state.now()
+    stale_keys: list[str] = []
+    changed = False
     with state.transaction() as db:
-        exists = db.execute("SELECT 1 FROM tickets WHERE linear_id=?", (lin_id,)).fetchone()
-        if exists:
-            db.execute("UPDATE tickets SET spec_sha=?, updated_at=? WHERE linear_id=?",
-                       (clean_spec, now, lin_id))
-        else:
+        row = db.execute("SELECT spec_sha FROM tickets WHERE linear_id=?", (lin_id,)).fetchone()
+        if row is None:
             db.execute("INSERT INTO tickets (linear_id, repo, spec_sha, updated_at) VALUES (?,?,?,?)",
                        (lin_id, target_repo, clean_spec, now))
-    return {"ticket_id": lin_id, "spec_sha": clean_spec, "updated_at": now}
+        elif row["spec_sha"] != clean_spec:
+            changed = True
+            db.execute("UPDATE tickets SET spec_sha=?, qa_head=NULL, updated_at=? WHERE linear_id=?",
+                       (clean_spec, now, lin_id))
+            db.execute("""UPDATE decision_records SET invalid_reason='spec_sha_changed'
+                          WHERE ticket_id=? AND superseded_at IS NULL AND invalid_reason IS NULL
+                            AND spec_sha != ?""", (lin_id, clean_spec))
+            stale = db.execute("""SELECT id, dedupe_key FROM ticket_questions
+                                  WHERE ticket_id=? AND status='open'
+                                    AND (spec_sha IS NULL OR spec_sha != ?)""",
+                               (lin_id, clean_spec)).fetchall()
+            for q in stale:
+                db.execute("UPDATE ticket_questions SET status='stale', answered_at=? WHERE id=?",
+                           (now, q["id"]))
+            stale_keys = [q["dedupe_key"] for q in stale]
+            linear_bridge.reconcile_ticket(db, lin_id, now)
+    if stale_keys:
+        notify.acknowledge(stale_keys)
+    return {"ticket_id": lin_id, "spec_sha": clean_spec, "updated_at": now, "changed": changed}
 
 
 def validate(ticket_id: str, *, spec_sha: str, head: str | None = None) -> dict:

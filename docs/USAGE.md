@@ -268,6 +268,7 @@ Configure `[bridge]` in `config/policy.toml` (overridable in `local.toml`):
 ah bridge sync [--dry-run | --apply] [--repo REPO] [--team TEAM] [--json]
 ah bridge ls [--state STATE] [--repo REPO] [--json]
 ah bridge show LIN-124
+ah bridge push LIN-124 [--repo REPO] [--apply] [--json]
 ah bridge link LIN-124 --repo lintel --gh 532 [--pr 518]
 ah bridge defer LIN-124 --until 2026-12-22T08:00:00Z --reason "screen locked"
 ah bridge undefer LIN-124
@@ -277,6 +278,7 @@ ah queue ls [--repo REPO] [--all] [--json]
 
 ah decision record LIN-42 --text "Use native sheet" --spec-sha SHA [--head HEAD] [--worktree DIR] [--reply-to COMMENT_ID]
 ah decision qa-head LIN-42 --head HEAD
+ah decision spec-update LIN-42 --spec-sha SHA
 ah decision valid LIN-42 --spec-sha SHA [--head HEAD] [--json]
 ah decision ls [LIN-42] [--json]
 
@@ -286,23 +288,30 @@ ah question answer 1 --text "Hide by default" [--spec-sha SHA] [--head HEAD] [--
 ah question ls [LIN-42] [--all] [--json]
 ```
 
-- **Bridge (`ah bridge sync`)**: dry-run by default; pass `--apply` to mutate GitHub and
-  `state.db`. Reads Linear via `linear api` (checks GraphQL `errors` even when exit status is 0)
-  and GitHub via `gh` using the repository's `gh_config_dir` token. Persists durable `LIN <-> GH#`
-  links, syncs edits, cancellations, reopenings (an `accepted` ticket reopened enters `fixes`),
-  and `blocks` dependencies.
+- **Bridge (`ah bridge sync`)**: reads Linear via `linear api` (checks GraphQL `errors` even when
+  the exit status is 0) and GitHub via `gh` with the repository's `gh_config_dir` token. It
+  **never writes to GitHub or Linear**: `--apply` only records local `LIN <-> GH#` links, states and
+  `blocks` dependencies in `state.db`. The default dry-run is read-only (it creates no database
+  file and runs no migration). The repo of a ticket comes from its link; conflicting links skip the
+  ticket and the plan says why. `unlinked` lists tickets with no GitHub issue.
+- **`ah bridge push LIN-n [--repo R] [--apply]`**: the one explicit GitHub write. It creates the
+  missing issue for a single ticket (never edits an existing one) and shows the plan without
+  `--apply`. An issue left by an interrupted push is found by its `ah:linear` marker and linked.
 - **Queue (`ah queue next`)**: orders eligible tickets by active cycle first, then critical path
   depth and downstream unblocked count, then priority. Skips blocked, waiting-for-decision,
   deferred, block-parent, `build_ready` and terminal (`accepted`, `canceled`) tickets.
 - **Decision registry (`ah decision`)**: records a Linear comment (`--reply-to` for replies),
   persists spec SHA and timestamp in `state.db`, and writes `.ai/decisions/<LIN>.md` in the
   project worktree (returning its path; committing stays with the orchestrator, and protected
-  checkouts are refused). `ah decision valid` exits 0 only while the spec SHA and QA HEAD match.
+  checkouts and symlinks are refused before anything is posted). The decision is active only once
+  the file was written. `ah decision spec-update` voids the previous approval (the ticket returns
+  to `spec_waiting`). `ah decision valid` exits 0 only while the spec SHA and QA HEAD match.
 - **Non-blocking questions (`ah question`)**: `ask` marks the ticket `spec_waiting` so the queue
   moves on immediately. Only `--blocking` questions send macOS notifications (deduplicated, capped
   at `notify_blocking_per_day = 3`; overflow moves to the digest). `digest` collects open
   questions with recommendations (2x daily with `--scheduled`). `answer` records the decision via
-  the registry and rejects late answers (spec changed, new commit after QA, or superseded) with
-  exit 1 so stale approvals can never be used.
+  the registry and rejects late answers (spec or QA head differs from the question's, or the
+  decision was superseded) with exit 1 so stale approvals can never be used; a rejected answer
+  changes no decision, spec or QA head. Identical wording for a newer spec is a new question.
 
 See [CONTRACTS.md](CONTRACTS.md) for APIs and policies.

@@ -544,6 +544,8 @@ adding `tickets`, `ticket_dependencies`, `decision_records`, `ticket_questions`,
 linear_bridge.linear_api(query: str, variables: dict | None = None, *, cfg=None) -> dict
 linear_bridge.linear_comment_add(issue_id: str, body: str, *, reply_to: str | None = None, cfg=None) -> dict
 linear_bridge.sync(apply: bool = False, *, repo: str | None = None, team: str | None = None, cfg=None) -> dict
+linear_bridge.push(ticket_id: str, *, repo: str | None = None, apply: bool = False, team=None, cfg=None) -> dict
+state.readonly() -> contextmanager yielding a read-only sqlite3 connection, or None without a database
 linear_bridge.get_ticket(ticket_id: str) -> dict | None
 queue.rank(*, repo: str | None = None, now: str | None = None, include_blocks: bool = False) -> dict
 queue.next_ticket(*, repo: str | None = None, now: str | None = None, include_blocks: bool = False) -> dict | None
@@ -564,18 +566,47 @@ questions.answer(question_id: int, text: str, *, spec_sha=None, head=None, workt
   replying to an existing comment.
 - GitHub calls obtain `GH_TOKEN` strictly via `gh auth token` under the repo's `gh_config_dir`
   (ambient tokens stripped) and redact the token from any error output.
-- `sync(apply=False)` is read-only and returns planned actions; `sync(apply=True)` executes
-  GitHub create/edit/close/reopen calls and updates `tickets` and `ticket_dependencies` in
-  `state.db`. States: `idea`, `spec_waiting`, `spec_approved`, `in_progress`, `build_ready`,
-  `accepted`, `fixes`, `canceled`.
-- `decisions.record` writes `.ai/decisions/<LIN>.md` in the project worktree (refusing protected
-  checkouts and symlinks), never commits, posts to Linear, and supersedes prior active decisions
-  for that ticket. `decisions.validate` returns `valid=False` (CLI exit 1) on spec SHA change,
-  new commit after QA (`head != qa_head` or missing `head` when `qa_head` is recorded), canceled
-  ticket, or invalidated/superseded record.
-- `questions.ask` marks the ticket waiting (`spec_waiting`, `waiting_decision=1`) and delegates
-  notifications to `notify.send` (non-blocking -> digest; blocking -> macOS desktop up to
-  `notify_blocking_per_day`, deduped, overflow -> digest). `questions.answer` detects late
-  answers (spec changed, HEAD changed after QA, ticket canceled, or superseded by a newer
-  decision), marks them `stale` without producing a valid approval (CLI exit 1), and records
-  fresh answers through `decisions.record`.
+- `sync` **never writes to GitHub or Linear**. `sync(apply=False)` opens `state.db` through
+  `state.readonly()` (no new file, no migration, no WAL side file; a missing database is an empty
+  state) and returns the plan: `actions` (only `link_existing` and `update_state`, both local),
+  `skipped` (ticket + reason) and `unlinked` (tickets with no GitHub issue). `sync(apply=True)`
+  writes only local links, states and `ticket_dependencies`, re-deriving state inside its
+  `BEGIN IMMEDIATE` transaction. States: `idea`, `spec_waiting`, `spec_approved`, `in_progress`,
+  `build_ready`, `accepted`, `fixes`, `canceled`.
+- The repo of a ticket always comes from its link (local row with a GitHub number, Linear
+  attachment, or `ah:linear:<LIN>` marker in a GitHub body), as a `(repo, number)` pair; the label
+  mapping and `default_repo` apply only to tickets that have no link. Two different links, a PR in
+  another repo than the issue, or a number already owned by another ticket skip the ticket
+  (`link_conflict`, `gh_issue_taken`) and leave its row untouched.
+- `waiting_decision` is recomputed from facts on every sync: open questions, a pending
+  re-approval after a spec change, or Linear's `Needs decision`. `linear_bridge.reconcile_ticket`
+  applies the same rule inside the transactions of `ask`, `answer`, `record` and `update_spec`.
+- `push(ticket)` is the only GitHub write: it creates the one missing issue for one ticket (never
+  edits an existing issue; refuses linked, canceled or unknown tickets) and is a plan without
+  `apply`. The issue body carries the `ah:linear` marker, so a retry after a crash links the issue
+  it finds instead of creating a duplicate; it refuses when `gh issue list` hit its limit.
+- `decisions.record` = `prepare` (validation, worktree, symlink check: before anything is
+  published) -> `post_comment` -> `insert` (one `BEGIN IMMEDIATE` transaction; the
+  `.ai/decisions/<LIN>.md` write is its last step, so a refused write rolls the decision back and
+  it is active only after the file exists). It never commits, supersedes prior active decisions,
+  refuses a decision whose spec SHA or QA head differs from the ticket's current one
+  (`StaleDecision`), and never clears the ticket's `qa_head`. `decisions.validate` returns
+  `valid=False` (CLI exit 1) on spec SHA change, new commit after QA (`head != qa_head` or missing
+  `head` when `qa_head` is recorded), canceled ticket, or invalidated/superseded record.
+- `decisions.update_spec` on a real change invalidates the active decision (`spec_sha_changed`),
+  drops the ticket's `qa_head`, closes open questions of the old version as `stale`, and moves the
+  ticket to `spec_waiting` (queue skips it) until a new decision is recorded.
+- `questions.ask` binds the question to the ticket's spec SHA and QA head of that moment (an
+  argument that differs from the ticket's current value is refused). The derived dedupe key
+  contains both, so identical wording for a newer version is a new question; an explicit key that
+  belongs to a closed question is refused. It marks the ticket waiting and delegates notifications
+  to `notify.send` (non-blocking -> digest; blocking -> macOS desktop up to
+  `notify_blocking_per_day`, deduped, overflow -> digest).
+- `questions.answer` accepts only when the ticket's current spec SHA and QA head equal those of
+  the question and of the `--spec-sha`/`--head` arguments; otherwise the result is `stale`
+  (`late_answer_spec_changed`, `late_answer_head_changed`, `late_answer_superseded`,
+  `ticket_canceled`, `question_closed`; CLI exit 1). The check runs in a `BEGIN IMMEDIATE`
+  transaction before publishing and again in the transaction that writes the decision (the Linear
+  comment is posted in between; a comment posted for an answer rejected there is reported in
+  `linear_comment_id`). A rejected answer only closes its question and recomputes the ticket's
+  waiting flag and state; it changes no decision, spec or QA head.

@@ -220,163 +220,249 @@ class BridgeTests(BridgeTestBase):
         self.assertFalse(calls[0]["has_token"])  # ambient GH_TOKEN stripped for auth token lookup
         self.assertEqual(calls[1]["token"], "repo_only_secret_999")
 
-    def test_sync_default_dry_run_then_apply_create_link_edit_cancel_reopen_deps(self):
-        # Initial Linear state:
-        # - LIN-101 already attached to GH #50 in mjozefiak/lintel
-        # - LIN-102 new issue in mjozefiak/lintel, blocked by LIN-101
-        # - LIN-103 web issue (area:web -> lintel-web)
-        self.set_gh_data({
-            "issues": {
-                "mjozefiak/lintel": {
-                    "50": {"number": 50, "title": "Old title", "body": "Old body",
-                           "state": "OPEN", "labels": [],
-                           "url": "https://github.com/mjozefiak/lintel/issues/50"},
-                },
-                "mjozefiak/lintel-web": {},
-            },
-        })
-        self.set_linear_data({
-            "api_response": {
-                "data": {
-                    "teams": {"nodes": [{"id": "t1", "key": "LIN", "activeCycle": {"id": "cyc-2", "number": 2}}]},
-                    "issues": {
-                        "pageInfo": {"hasNextPage": False, "endCursor": None},
-                        "nodes": [
-                            _issue_node(
-                                "LIN-101", "Core sync",
-                                attachments=[{"url": "https://github.com/mjozefiak/lintel/issues/50", "sourceType": "github"}],
-                                blocks=("LIN-102",),
-                            ),
-                            _issue_node("LIN-102", "Follow-up task", blocked_by=("LIN-101",)),
-                            _issue_node("LIN-103", "Landing page", labels=("area:web",)),
-                        ],
-                    },
-                }
-            }
-        })
+    # --- helpers -------------------------------------------------------------------------
 
-        # 1. Default CLI `ah bridge sync` is dry-run: plans changes, touches nothing.
+    def set_issues(self, nodes, cycle="cyc-2"):
+        self.set_linear_data({"api_response": {"data": {
+            "teams": {"nodes": [{"id": "t1", "key": "LIN", "activeCycle": {"id": cycle, "number": 2}}]},
+            "issues": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": list(nodes)},
+        }}})
+
+    def gh_issue(self, num, body="Old body", title="Old title", state="OPEN", slug="mjozefiak/lintel"):
+        return {"number": num, "title": title, "body": body, "state": state, "labels": [],
+                "url": f"https://github.com/{slug}/issues/{num}"}
+
+    def external_writes(self):
+        """Every call that could change GitHub or Linear (anything but reads)."""
+        gh = [c["args"] for c in self.gh_data().get("calls", [])
+              if c["args"][:2] not in (["auth", "token"], ["issue", "list"])]
+        linear = [c for c in self.linear_calls() if c[0] != "api" or "mutation" in c[-1].lower()]
+        return gh, linear
+
+    def db_files(self):
+        return sorted(p.name for p in self.root.iterdir() if p.name.startswith("state.db"))
+
+    # --- sync is local-only --------------------------------------------------------------
+
+    def test_sync_dry_run_then_apply_is_local_only_and_never_writes_externally(self):
+        self.set_gh_data({"issues": {
+            "mjozefiak/lintel": {"50": self.gh_issue(50)}, "mjozefiak/lintel-web": {}}})
+        self.set_issues([
+            _issue_node("LIN-101", "Core sync", blocks=("LIN-102",), attachments=[
+                {"url": "https://github.com/mjozefiak/lintel/issues/50", "sourceType": "github"}]),
+            _issue_node("LIN-102", "Follow-up task", blocked_by=("LIN-101",)),
+            _issue_node("LIN-103", "Landing page", labels=("area:web",)),
+        ])
+
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             self.assertEqual(cli.main(["bridge", "sync", "--json"]), 0)
         plan = json.loads(buf.getvalue())
         self.assertEqual(plan["mode"], "dry-run")
-        action_kinds = {(a["linear_id"], a["action"]) for a in plan["actions"]}
-        self.assertIn(("LIN-101", "link_existing"), action_kinds)
-        self.assertIn(("LIN-101", "update_gh_issue"), action_kinds)
-        self.assertIn(("LIN-102", "create_gh_issue"), action_kinds)
-        self.assertIn(("LIN-103", "create_gh_issue"), action_kinds)
+        kinds = {(a["linear_id"], a["action"]) for a in plan["actions"]}
+        self.assertIn(("LIN-101", "link_existing"), kinds)
+        self.assertEqual({a["action"] for a in plan["actions"]} - {"link_existing", "update_state"}, set())
+        self.assertEqual(plan["unlinked"], ["LIN-102", "LIN-103"])
         self.assertEqual(plan["dependencies"]["added"], [["LIN-101", "LIN-102"]])
-        # Verify nothing written to state.db or GH.
-        self.assertEqual(linear_bridge.list_tickets(), [])
-        self.assertEqual(set(self.gh_data()["issues"]["mjozefiak/lintel"]), {"50"})
-        self.assertEqual(self.gh_data()["issues"]["mjozefiak/lintel-web"], {})
+        self.assertEqual(self.db_files(), [])  # the dry-run created no database
 
-        # 2. Apply sync: persists durable LIN<->GH links, creates issues, updates deps.
         applied = linear_bridge.sync(apply=True)
         self.assertEqual(applied["mode"], "apply")
-        t101 = linear_bridge.get_ticket("LIN-101")
-        t102 = linear_bridge.get_ticket("LIN-102")
-        t103 = linear_bridge.get_ticket("LIN-103")
+        t101, t102 = linear_bridge.get_ticket("LIN-101"), linear_bridge.get_ticket("LIN-102")
         self.assertEqual((t101["repo"], t101["gh_issue"]), ("lintel", 50))
-        self.assertEqual((t102["repo"], t102["gh_issue"]), ("lintel", 51))
-        self.assertEqual((t103["repo"], t103["gh_issue"]), ("lintel-web", 101))
-        self.assertEqual(t101["blocks"], ["LIN-102"])
-        self.assertEqual(t102["blocked_by"], ["LIN-101"])
-        gh102_body = self.gh_data()["issues"]["mjozefiak/lintel"]["51"]["body"]
-        self.assertIn("Blocked by: LIN-101 (#50)", gh102_body)
-        gh101_body = self.gh_data()["issues"]["mjozefiak/lintel"]["50"]["body"]
-        self.assertIn("Blocks: LIN-102 (#51)", gh101_body)
+        self.assertIsNone(t102["gh_issue"])  # no GitHub issue is created by sync
+        self.assertEqual((t101["blocks"], t102["blocked_by"]), (["LIN-102"], ["LIN-101"]))
+        self.assertEqual(self.external_writes(), ([], []))
+        self.assertEqual(set(self.gh_data()["issues"]["mjozefiak/lintel"]), {"50"})
+        self.assertEqual(self.gh_data()["issues"]["mjozefiak/lintel"]["50"]["body"], "Old body")
 
-        # Idempotent: immediate dry-run sync plans zero actions.
-        noop = linear_bridge.sync(apply=False)
+        noop = linear_bridge.sync()
         self.assertEqual(noop["actions"], [])
         self.assertEqual(noop["dependencies"], {"added": [], "removed": []})
 
-        # 3. Cancel LIN-102 and edit LIN-101 title -> apply closes GH#101 and updates GH#50.
-        self.set_linear_data({
-            "api_response": {
-                "data": {
-                    "teams": {"nodes": [{"id": "t1", "key": "LIN", "activeCycle": {"id": "cyc-2", "number": 2}}]},
-                    "issues": {
-                        "pageInfo": {"hasNextPage": False, "endCursor": None},
-                        "nodes": [
-                            _issue_node("LIN-101", "Core sync v2", blocks=("LIN-102",)),
-                            _issue_node("LIN-102", "Follow-up task", state_name="Canceled",
-                                        state_type="canceled", blocked_by=("LIN-101",)),
-                            _issue_node("LIN-103", "Landing page", labels=("area:web",)),
-                        ],
-                    },
-                }
-            }
-        })
-        res_cancel = linear_bridge.sync(apply=True)
-        kinds = {(a["linear_id"], a["action"]) for a in res_cancel["actions"]}
-        self.assertIn(("LIN-101", "update_gh_issue"), kinds)
-        self.assertIn(("LIN-102", "close_gh_issue"), kinds)
-        self.assertEqual(self.gh_data()["issues"]["mjozefiak/lintel"]["51"]["state"], "CLOSED")
-        self.assertEqual(linear_bridge.get_ticket("LIN-102")["state"], "canceled")
-        self.assertEqual(self.gh_data()["issues"]["mjozefiak/lintel"]["50"]["title"], "Core sync v2")
+    def test_first_sync_of_132_tickets_on_a_new_database_makes_zero_external_writes(self):
+        issues = {str(n): self.gh_issue(n, body=f"gh note {n}", title=f"GH title {n}")
+                  for n in range(1, 133)}
+        self.set_gh_data({"issues": {"mjozefiak/lintel": issues, "mjozefiak/lintel-web": {}}})
+        self.set_issues([
+            _issue_node(f"LIN-{n}", f"Linear title {n}", description=f"linear text {n}",
+                        state_name="Done" if n % 7 == 0 else "In Progress",
+                        state_type="completed" if n % 7 == 0 else "started",
+                        cycle_id="cyc-2" if n > 2 else "cyc-1",
+                        attachments=[{"url": f"https://github.com/mjozefiak/lintel/issues/{n}",
+                                      "sourceType": "github"}])
+            for n in range(1, 133)])
+        applied = linear_bridge.sync(apply=True)
+        self.assertEqual(len(linear_bridge.list_tickets()), 132)
+        self.assertEqual({a["action"] for a in applied["actions"]}, {"link_existing"})
+        self.assertEqual(len(applied["actions"]), 132)
+        self.assertEqual(self.external_writes(), ([], []))
+        self.assertTrue(all(i["body"] == f"gh note {n}"
+                            for n, i in ((int(k), v) for k, v in
+                                         self.gh_data()["issues"]["mjozefiak/lintel"].items())))
 
-        # 4. Reopen LIN-102 (and remove blocks edge) -> reopens GH#101 and updates deps.
-        self.set_linear_data({
-            "api_response": {
-                "data": {
-                    "teams": {"nodes": [{"id": "t1", "key": "LIN", "activeCycle": {"id": "cyc-2", "number": 2}}]},
-                    "issues": {
-                        "pageInfo": {"hasNextPage": False, "endCursor": None},
-                        "nodes": [
-                            _issue_node("LIN-101", "Core sync v2"),
-                            _issue_node("LIN-102", "Follow-up task", state_name="Todo", state_type="unstarted"),
-                            _issue_node("LIN-103", "Landing page", labels=("area:web",)),
-                        ],
-                    },
-                }
-            }
-        })
-        res_reopen = linear_bridge.sync(apply=True)
-        kinds = {(a["linear_id"], a["action"]) for a in res_reopen["actions"]}
-        self.assertIn(("LIN-102", "reopen_gh_issue"), kinds)
-        self.assertEqual(res_reopen["dependencies"]["removed"], [["LIN-101", "LIN-102"]])
-        self.assertEqual(self.gh_data()["issues"]["mjozefiak/lintel"]["51"]["state"], "OPEN")
-        self.assertEqual(linear_bridge.get_ticket("LIN-102")["blocked_by"], [])
+        # The same 132 tickets with no links at all: still nothing is created, all reported.
+        self.set_gh_data({"issues": {"mjozefiak/lintel": {}, "mjozefiak/lintel-web": {}}})
+        self.set_issues([_issue_node(f"LIN-{n}", f"T{n}") for n in range(200, 332)])
+        fresh = linear_bridge.sync(apply=True)
+        self.assertEqual(len(fresh["unlinked"]), 132)
+        self.assertEqual(self.external_writes(), ([], []))
 
-        # 5. Complete LIN-103 -> accepted (GH closed), then reopen -> fixes (GH reopened).
-        self.set_linear_data({
-            "api_response": {
-                "data": {
-                    "teams": {"nodes": [{"id": "t1", "key": "LIN", "activeCycle": {"id": "cyc-2", "number": 2}}]},
-                    "issues": {
-                        "pageInfo": {"hasNextPage": False, "endCursor": None},
-                        "nodes": [
-                            _issue_node("LIN-103", "Landing page", state_name="Done",
-                                        state_type="completed", labels=("area:web",)),
-                        ],
-                    },
-                }
-            }
-        })
-        linear_bridge.sync(apply=True, repo="lintel-web")
-        self.assertEqual(linear_bridge.get_ticket("LIN-103")["state"], "accepted")
-        self.assertEqual(self.gh_data()["issues"]["mjozefiak/lintel-web"]["101"]["state"], "CLOSED")
+    def test_dry_run_creates_no_file_and_leaves_an_old_database_byte_identical(self):
+        import hashlib
+        self.set_issues([_issue_node("LIN-1", "One"), _issue_node("LIN-2", "Two")])
+        linear_bridge.sync()
+        linear_bridge.push("LIN-1")
+        self.assertEqual(self.db_files(), [])  # no database yet -> an empty state, no file
 
-        self.set_linear_data({
-            "api_response": {
-                "data": {
-                    "teams": {"nodes": [{"id": "t1", "key": "LIN", "activeCycle": {"id": "cyc-2", "number": 2}}]},
-                    "issues": {
-                        "pageInfo": {"hasNextPage": False, "endCursor": None},
-                        "nodes": [
-                            _issue_node("LIN-103", "Landing page", state_name="In Progress",
-                                        state_type="started", labels=("area:web",)),
-                        ],
-                    },
-                }
-            }
-        })
-        linear_bridge.sync(apply=True, repo="lintel-web")
-        self.assertEqual(linear_bridge.get_ticket("LIN-103")["state"], "fixes")
-        self.assertEqual(self.gh_data()["issues"]["mjozefiak/lintel-web"]["101"]["state"], "OPEN")
+        with closing(sqlite3.connect(paths.database())) as con, con:
+            for migration in state._MIGRATIONS[:4]:
+                for stmt in migration:
+                    con.execute(stmt)
+            con.execute("PRAGMA user_version = 4")
+        def fingerprint():
+            return (paths.database().read_bytes(), self.db_files())
+        before = fingerprint()
+        result = linear_bridge.sync()
+        linear_bridge.push("LIN-1")
+        self.assertEqual(result["tickets_seen"], 2)
+        self.assertEqual(fingerprint(), before)
+        with closing(sqlite3.connect(paths.database())) as con:
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 4)  # not migrated
+
+        # A current database (WAL) is read without a write, a migration or a side file.
+        paths.database().unlink()
+        state.init()
+        before = fingerprint()
+        linear_bridge.sync()
+        self.assertEqual(fingerprint(), before)
+        self.assertEqual(hashlib.sha256(before[0]).hexdigest(),
+                         hashlib.sha256(paths.database().read_bytes()).hexdigest())
+
+    # --- repo always comes from the link --------------------------------------------------
+
+    def test_attachment_repo_wins_over_the_default_repo_of_a_local_row(self):
+        from ah import decisions
+        # `spec-update` made a local row with no GitHub link, in the default repo.
+        decisions.update_spec("LIN-1", "v1")
+        self.assertEqual(linear_bridge.get_ticket("LIN-1")["repo"], "lintel")
+        self.set_gh_data({"issues": {
+            "mjozefiak/lintel": {"7": self.gh_issue(7, body="a different, unrelated issue")},
+            "mjozefiak/lintel-web": {"7": self.gh_issue(7, slug="mjozefiak/lintel-web")}}})
+        self.set_issues([_issue_node("LIN-1", "Web thing", attachments=[
+            {"url": "https://github.com/mjozefiak/lintel-web/issues/7", "sourceType": "github"}])])
+        linear_bridge.sync(apply=True)
+        ticket = linear_bridge.get_ticket("LIN-1")
+        self.assertEqual((ticket["repo"], ticket["gh_issue"]), ("lintel-web", 7))
+        self.assertEqual(self.external_writes(), ([], []))  # the unrelated lintel#7 is untouched
+
+    def test_conflicting_links_skip_the_ticket_with_a_reason(self):
+        linear_bridge.link_ticket("LIN-1", "lintel", 3, title="kept")
+        self.set_gh_data({"issues": {
+            "mjozefiak/lintel": {"3": self.gh_issue(3)},
+            "mjozefiak/lintel-web": {"7": self.gh_issue(7, slug="mjozefiak/lintel-web")}}})
+        self.set_issues([
+            _issue_node("LIN-1", "Conflicted", attachments=[
+                {"url": "https://github.com/mjozefiak/lintel-web/issues/7", "sourceType": "github"}]),
+            _issue_node("LIN-2", "Steals #3", attachments=[
+                {"url": "https://github.com/mjozefiak/lintel/issues/3", "sourceType": "github"}]),
+        ])
+        plan = linear_bridge.sync()
+        reasons = {i["linear_id"]: i["reason"] for i in plan["skipped"]}
+        self.assertIn("link_conflict", reasons["LIN-1"])
+        self.assertIn("gh_issue_taken", reasons["LIN-2"])
+        applied = linear_bridge.sync(apply=True)
+        self.assertEqual(applied["tickets_seen"], 0)
+        one = linear_bridge.get_ticket("LIN-1")
+        self.assertEqual((one["repo"], one["gh_issue"], one["title"]), ("lintel", 3, "kept"))
+        self.assertIsNone(linear_bridge.get_ticket("LIN-2"))
+        self.assertEqual(self.external_writes(), ([], []))
+
+    # --- push: the one explicit GitHub write ----------------------------------------------
+
+    def test_push_shows_a_plan_and_creates_exactly_one_issue_only_with_apply(self):
+        self.set_gh_data({"issues": {"mjozefiak/lintel": {"50": self.gh_issue(50, body="untouched")},
+                                     "mjozefiak/lintel-web": {}}})
+        self.set_issues([
+            _issue_node("LIN-102", "Follow-up", description="Do it", blocked_by=("LIN-101",)),
+            _issue_node("LIN-103", "Landing page", labels=("area:web",)),
+        ])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(cli.main(["bridge", "push", "LIN-103", "--json"]), 0)
+        plan = json.loads(buf.getvalue())
+        self.assertEqual((plan["mode"], plan["action"], plan["repo"]), ("dry-run", "create_gh_issue", "lintel-web"))
+        self.assertEqual(self.external_writes(), ([], []))
+        self.assertEqual(self.db_files(), [])
+
+        done = linear_bridge.push("LIN-103", apply=True)
+        self.assertEqual(done["gh_issue"], 101)
+        writes, _ = self.external_writes()
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0][:2], ["issue", "create"])
+        created = self.gh_data()["issues"]["mjozefiak/lintel-web"]["101"]
+        self.assertIn("<!-- ah:linear:LIN-103 -->", created["body"])
+        ticket = linear_bridge.get_ticket("LIN-103")
+        self.assertEqual((ticket["repo"], ticket["gh_issue"]), ("lintel-web", 101))
+        self.assertIsNone(linear_bridge.get_ticket("LIN-102"))  # only the one ticket is touched
+        with self.assertRaisesRegex(linear_bridge.BridgeError, "already linked"):
+            linear_bridge.push("LIN-103", apply=True)
+        self.assertEqual(len(self.external_writes()[0]), 1)
+
+        # --repo picks the repository of a ticket with no link.
+        linear_bridge.push("LIN-102", repo="lintel-web", apply=True)
+        self.assertEqual(linear_bridge.get_ticket("LIN-102")["repo"], "lintel-web")
+        self.assertEqual(self.gh_data()["issues"]["mjozefiak/lintel"]["50"]["body"], "untouched")
+
+    def test_push_after_a_crash_links_the_issue_that_carries_the_marker_instead_of_duplicating(self):
+        self.set_gh_data({"issues": {
+            "mjozefiak/lintel": {"60": self.gh_issue(60, body="text\n<!-- ah:linear:LIN-9 -->\n")},
+            "mjozefiak/lintel-web": {}}})
+        self.set_issues([_issue_node("LIN-9", "Nine")])
+        res = linear_bridge.push("LIN-9", apply=True)
+        self.assertEqual((res["action"], res["gh_issue"]), ("link_existing", 60))
+        self.assertEqual(self.external_writes(), ([], []))
+        self.assertEqual(linear_bridge.get_ticket("LIN-9")["gh_issue"], 60)
+
+    def test_push_refuses_conflicting_or_unknown_tickets(self):
+        self.set_gh_data({"issues": {"mjozefiak/lintel": {}, "mjozefiak/lintel-web": {}}})
+        self.set_issues([_issue_node("LIN-1", "One", state_name="Canceled", state_type="canceled")])
+        with self.assertRaisesRegex(linear_bridge.BridgeError, "not found"):
+            linear_bridge.push("LIN-5", apply=True)
+        with self.assertRaisesRegex(linear_bridge.BridgeError, "canceled"):
+            linear_bridge.push("LIN-1", apply=True)
+        self.assertEqual(self.external_writes(), ([], []))
+
+    # --- waiting follows current facts -----------------------------------------------------
+
+    def test_needs_decision_cleared_in_linear_releases_the_ticket_to_the_queue(self):
+        from ah import queue
+        self.set_gh_data({"issues": {"mjozefiak/lintel": {}, "mjozefiak/lintel-web": {}}})
+        self.set_issues([_issue_node("LIN-5", "Five", state_name="Needs decision", state_type="unstarted")])
+        linear_bridge.sync(apply=True)
+        self.assertEqual(linear_bridge.get_ticket("LIN-5")["state"], "spec_waiting")
+        self.assertIsNone(queue.next_ticket())
+
+        self.set_issues([_issue_node("LIN-5", "Five", state_name="Todo", state_type="unstarted")])
+        linear_bridge.sync(apply=True)
+        ticket = linear_bridge.get_ticket("LIN-5")
+        self.assertEqual((ticket["state"], ticket["waiting_decision"]), ("idea", False))
+        self.assertEqual(queue.next_ticket()["linear_id"], "LIN-5")
+
+    def test_sync_keeps_a_ticket_waiting_for_reapproval_after_a_spec_change(self):
+        from ah import decisions, queue
+        wt = self.root / "wt-sync"
+        wt.mkdir()
+        self.set_gh_data({"issues": {"mjozefiak/lintel": {}, "mjozefiak/lintel-web": {}}})
+        self.set_issues([_issue_node("LIN-6", "Six", state_name="Todo", state_type="unstarted")])
+        decisions.record("LIN-6", "ok", "v1", worktree=wt, post_linear=False)
+        linear_bridge.sync(apply=True)
+        self.assertEqual(linear_bridge.get_ticket("LIN-6")["state"], "spec_approved")
+        decisions.update_spec("LIN-6", "v2")
+        linear_bridge.sync(apply=True)
+        ticket = linear_bridge.get_ticket("LIN-6")
+        self.assertEqual((ticket["state"], ticket["waiting_decision"]), ("spec_waiting", True))
+        self.assertIsNone(queue.next_ticket())
 
     def test_bridge_config_validation(self):
         cfg = config.load()
