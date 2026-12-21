@@ -338,9 +338,28 @@ def _commit(cfg):
                f"commit.coauthors.{model} (use \"Name <address>\")")
 
 
+def _pkg(cfg):
+    section = cfg.get("pkg", {})
+    _fields(section, "pkg", {}, dict(app_repo=str, app_script=str, lock_timeout=(int, float),
+                                     smoke=bool, smoke_quit_after=int, preview_url=(str,)))
+    if "app_repo" in section:
+        _check(section["app_repo"] in cfg["repos"], "pkg.app_repo")
+    if "app_script" in section:
+        parts = section["app_script"].split("/")
+        _check(not section["app_script"].startswith("/") and ".." not in parts and "\x00" not in section["app_script"],
+               "pkg.app_script")
+    if "lock_timeout" in section:
+        _check(0 <= section["lock_timeout"] < math.inf, "pkg.lock_timeout")
+    if "smoke_quit_after" in section:
+        _check(1 <= section["smoke_quit_after"] <= 120, "pkg.smoke_quit_after")
+    if "preview_url" in section:
+        _check(section["preview_url"] == "" or re.fullmatch(r"https://[^\s]+", section["preview_url"]),
+               "pkg.preview_url")
+
+
 def validate(cfg: dict) -> None:
     keys = "accounts clients models aliases policy budget profiles roles role_routes repos".split()
-    _fields(cfg, "config", dict.fromkeys(keys, dict), dict(commit=dict))
+    _fields(cfg, "config", dict.fromkeys(keys, dict), dict(commit=dict, pkg=dict))
     for key in keys:
         _check(cfg[key] or key == "role_routes", key)
     for name, a in cfg["accounts"].items():
@@ -350,6 +369,7 @@ def validate(cfg: dict) -> None:
     for name, m in cfg["models"].items():
         _model(cfg, name, m)
     _commit(cfg)
+    _pkg(cfg)
     for alias, name in cfg["aliases"].items():
         _check(isinstance(name, str) and name in cfg["models"] and alias not in cfg["models"],
                f"aliases.{alias}")

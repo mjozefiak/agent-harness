@@ -88,7 +88,20 @@ _STALE_MARGIN = (
     "ALTER TABLE pace_snapshots ADD COLUMN stale_margin REAL NOT NULL DEFAULT 0",
     "DELETE FROM pace_snapshots",
 )
-_MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY, _PACE_AND_NOTIFY, _STALE_MARGIN)
+# v7 (B-pkg): receiving packages. Independent of the other Block B migrations and idempotent. v5
+# (B-sup) and v6 (B-bridge) are reserved here so the numbers match; the merge replaces them.
+_RESERVED_V5 = ()
+_RESERVED_V6 = ()
+_PACKAGES = (
+    """CREATE TABLE IF NOT EXISTS packages (
+        id TEXT PRIMARY KEY, request TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('deferred','ready','failed')),
+        reason TEXT, fingerprint TEXT, build_sha TEXT, path TEXT,
+        created TEXT NOT NULL, updated TEXT NOT NULL, detail TEXT)""",
+    "CREATE INDEX IF NOT EXISTS packages_request ON packages(request, status)",
+)
+_MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY, _PACE_AND_NOTIFY, _STALE_MARGIN,
+               _RESERVED_V5, _RESERVED_V6, _PACKAGES)
 
 
 class StateError(ValueError):

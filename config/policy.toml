@@ -90,3 +90,14 @@ routine = [{ model = "hy4-flash" }, { model = "gpt-6-luna", effort = "low" }, { 
 
 [role_routes]
 routine-judge = [{ model = "sonnet", effort = "medium" }]
+
+# B-pkg: the receiving package (`ah package build`). The app is built from the commits of a block's
+# tickets under `ah lock build`, signed-checked, started once under `ah lock qa` (needs an unlocked
+# screen), then described in card.md. preview_url is the fallback when the source gives none.
+[pkg]
+app_repo = "lintel"
+app_script = "scripts/make-app.sh"
+lock_timeout = 3600
+smoke = true
+smoke_quit_after = 6
+preview_url = ""

@@ -52,3 +52,26 @@ Przed włączeniem `--apply` trzeba zamknąć wszystkie punkty 1–6 poniżej.
 ## Accepted risk at merge of PR #2 (orchestrator decision, 2026-12-21)
 - **Codex write dirs: swap between check and use (r-int6 #2).** A directory in `reports_root` replaced by a symlink after the check and before the client starts can redirect `--add-dir`. Outside the threat model for Block A: a sandboxed Codex agent has write access only inside `reports/<date>` and its own `inbox/<id>`, not to their parents, so it cannot perform the swap; unsandboxed clients are not bounded by this check at all. Block B: create and hold the directories via `openat`/`O_NOFOLLOW` descriptors, or give each attempt a private report dir created under a root-owned-by-harness parent; add race regression tests.
 - **First start with `reports_root` under the state dir and no `reports/` yet** refuses before `mkdir` (r-int6 follow-up). Workaround: `mkdir ~/.lintel-agents/reports` once at install.
+
+## B-pkg (paczka odbiorcza, skill orchestrate)
+
+10. **Źródło ticketów z mostu.** `ah package build` czyta tickety przez `PackageSource`; do czasu scalenia B-bridge
+    działa tylko `--source-file` (JSON). Po scaleniu: adapter w `ah/linear_bridge.py` zwracający `Ticket`
+    (PR, SHA scalenia, opis PR, katalog artefaktów QA, adres podglądu) i domyślne źródło w `qa_package._source`.
+11. **Nadzorca ponawia odroczone paczki.** Kontrakt: kod 75, `deferred_requests()`, `resume_when`
+    (`docs/CONTRACTS.md`, B-pkg). Do spięcia z kolejką `deferred` B-sup przy scalaniu (mapowanie powodów).
+12. **Numery migracji.** `state._MIGRATIONS` ma puste wpisy v5 i v6 jako zarezerwowane; przy scalaniu zastąpić
+    migracjami B-sup i B-bridge (konflikt w jednej linii). Baza dewelopera, która była już na v7 z pustymi v5/v6,
+    nie wykona później ich prawdziwych migracji: w razie potrzeby przenieść wersję ręcznie.
+13. **Nieweryfikowane na żywo** (nie budowałem ani nie uruchamiałem aplikacji): kod wyjścia `Lintel-QA --qa
+    --qa-quit-after N` (0 przy czystym zamknięciu), współdziałanie `--qa-data-root` z `--qa-persistent-settings`
+    w `launch.command`, ścieżka `DIST_DIR`/`dist/Lintel-QA.app` przy `CONFIGURATION=debug`. Wyłącznik: `pkg.smoke = false`.
+14. **Zrzuty w karcie.** Karta kopiuje zrzuty z artefaktów QA tak, jak leżą; `docs/qa.md` każe obejrzeć je przed
+    publikacją (ścieżki domowe, nazwa konta, host). Paczka jest lokalna, ale zanim ktoś wklei kartę do Lineara,
+    trzeba to sprawdzić. Automatyczne wykrywanie takich danych poza zakresem.
+15. **Worktree po odroczeniu lub błędzie.** Build tworzy worktree `pkg/<blok>-<UTC>-<hex>` (własność runa w `state.db`);
+    odroczenie po jego utworzeniu (zajęty slot, blokada QA) zostawia go do sprzątania (`ah reap` po włączeniu `--apply`).
+    Można go użyć ponownie zamiast tworzyć nowy.
+16. **Podgląd `lintel-web`.** Adres bierze się z `Ticket.preview_url` albo `pkg.preview_url`; w repo nie znalazłem
+    udokumentowanego sposobu hostowania podglądu, więc bez źródła karta pisze „brak”.
+17. **Przyciski „Akceptuję / Zgłaszam problem”** w Linearze należą do mostu (B-bridge); karta tylko opisuje, co zrobić.
