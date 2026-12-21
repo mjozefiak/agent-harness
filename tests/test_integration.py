@@ -7,6 +7,8 @@ and writing state does not re-run the change; picking a task up twice gives one 
 import contextlib
 import io
 import os
+import shutil
+import subprocess
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -16,7 +18,7 @@ from support import HcTest
 
 
 def now():
-    return datetime.now(timezone.utc)
+    return datetime(2026, 12, 20, 20, tzinfo=timezone.utc)
 
 
 def iso(delta):
@@ -53,6 +55,8 @@ class Integration(HcTest):
             program.write_text("#!/bin/sh\n")
             program.chmod(0o755)
         self.enterContext(patch.dict(os.environ, HOME=str(self.home), HC_TERMINAL_ID="t31p"))
+        self.enterContext(patch.object(budget, "utc_now", side_effect=now))
+        self.enterContext(patch.object(account, "utc_now", side_effect=now))
         self.meters = {"anthropic-private": claude_meter(), "go": go_meter()}
         self.enterContext(patch.object(usage, "read_account", side_effect=self.read))
         self.enterContext(patch.object(launch.trust, "prepare", return_value=True))
@@ -117,12 +121,25 @@ class FullFlowTests(Integration):
             wait.wait(attempt_id, "all", 0)
 
         # 5. The agent runs `ah done` with its attempt id in the environment.
-        with patch.dict(os.environ, AH_ATTEMPT_ID=attempt_id):
-            rc, out, err = self.cli("done", "--status", "completed", "--report", str(self.report))
-        self.assertEqual(rc, 0, err)
+        # Run the real wrapper through the launcher's env prefix without shell initialization.
+        agent_bin = self.home / ".local/bin"
+        (agent_bin / "hc").symlink_to(self.hc.dir / "hc")
+        security = agent_bin / "security"
+        security.write_text("#!/bin/sh\nexit 1\n")
+        security.chmod(0o755)
+        prefix = argv[:argv.index(str(agent_bin / "claude"))]
+        path = next(arg[5:] for arg in prefix if arg.startswith("PATH="))
+        self.assertEqual(shutil.which("ah", path=path), str(paths.ROOT / "bin/ah"))
+        self.assertIn(str(paths.ROOT / "bin/ah"), argv[-1])
+        for tool in ("hc", "agy", "security"):
+            self.assertEqual(shutil.which(tool, path=path), str(agent_bin / tool))
+        result = subprocess.run([*prefix, "ah", "done", "--status", "completed", "--report", str(self.report)],
+                                cwd=self.work, env={"HOME": str(self.home), "FAKE_HC_STATE": str(self.hc.state_file)},
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
         row = state.find_attempt(attempt_id)
         self.assertEqual(row["status"], "reported")
-        self.assertIsNotNone(row["meter_after"])
+        self.assertIsNone(row["meter_after"])  # unavailable Keychain must not block a report
         self.assertEqual(state.active_reservations("anthropic", "anthropic-private"), [])
         self.assertEqual(self.hc.sent, [["t31p", f"DONE {attempt_id} completed {self.report}"]])
         events = [e["ev"] for e in ledger.read()]
@@ -143,7 +160,7 @@ class FullFlowTests(Integration):
         with state.transaction() as db:
             db.execute("INSERT INTO worktrees (path, repo, branch, run_id, created) VALUES (?, 'lintel', 'mine', ?, ?)",
                        (str(mine), run_id, state.now()))
-            past = (now() - timedelta(days=3)).isoformat()
+            past = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
             db.execute("UPDATE attempts SET t_end=? WHERE attempt_id=?", (past, attempt_id))
         plan = reap.plan()
         self.assertEqual({item["attempt_id"] for item in plan if item["action"] == "close-terminal"},
@@ -264,9 +281,10 @@ class CrashAndDoublePickupTests(Integration):
 def _pickup_worker(barrier, index):
     # Runs in a fresh process: the parent's environment (state dir, HOME, fake hc on PATH) is inherited.
     from unittest.mock import patch as _patch
-    from ah import launch as _launch, usage as _usage
+    from ah import budget as _budget, launch as _launch, usage as _usage
     from test_integration import claude_meter as _meter
-    with _patch.object(_usage, "read_account", return_value=_meter()), \
+    with _patch.object(_budget, "utc_now", side_effect=now), \
+            _patch.object(_usage, "read_account", return_value=_meter()), \
             _patch.object(_launch.trust, "prepare", return_value=True), \
             _patch.object(_launch, "_client_version", return_value="1.0.0"):
         barrier.wait()

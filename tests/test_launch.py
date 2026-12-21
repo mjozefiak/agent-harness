@@ -193,7 +193,7 @@ class LaunchTests(IsolatedTest):
         self.assertEqual(state.attempts(), [])
         self.assertEqual(state.active_reservations("anthropic", "anthropic-private"), [])
 
-    def test_agent_path_is_node_then_the_fixed_system_list(self):
+    def test_agent_path_uses_configured_tools_and_system_list(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(cli.main(["launch", "--profile", "routine", "--name", "agent", "--brief",
@@ -201,8 +201,15 @@ class LaunchTests(IsolatedTest):
                                        "--effort", "low", "--dry-run"]), 0)
         value = next(a for a in shlex.split(out.getvalue()) if a.startswith("PATH=")).partition("=")[2]
         entries = value.split(":")
+        self.assertEqual(entries[0], str(paths.ROOT / "bin"))
+        self.assertIn(str(self.home / ".local/bin"), entries)
         self.assertEqual(entries[-6:], config.load()["policy"]["agent_path"])
-        self.assertNotIn(os.environ["PATH"].split(":")[0], entries[:-6])  # nothing is inherited
+        with patch.dict(os.environ, PATH="/caller/only"):
+            cfg = config.load()
+            cfg["clients"].update(ah="/custom/ah", hc="/tools/hc", agy="/gemini/agy")
+            value = launch._agent_path(cfg, cfg["repos"]["lintel"])
+        self.assertNotIn("/caller/only", value)
+        self.assertTrue({"/custom", "/tools", "/gemini"} <= set(value.split(":")))
 
     def test_a_corrupt_accounts_file_is_a_readable_refusal(self):
         (self.root / "accounts.json").write_text("{not json")

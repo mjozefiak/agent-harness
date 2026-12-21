@@ -23,6 +23,7 @@ def attempt(root, *, name=None, run_id=None, parent_terminal="t31p", launched=Tr
 class DoneTests(HcTest):
     def setUp(self):
         super().setUp()
+        self.enterContext(patch.object(done.usage, "read_account", side_effect=OSError("offline")))
         self.report = self.root / "agent report.md"
         self.report.write_text("Done\n")
 

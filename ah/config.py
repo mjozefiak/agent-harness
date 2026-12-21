@@ -46,6 +46,8 @@ def load(root: Path = paths.CONFIG) -> dict:
                 _check(new not in policy, f"policy.{new} (also set as {old})")
                 policy[new] = policy.pop(old)
     _merge(cfg, local)
+    if isinstance(cfg.get("clients"), dict):
+        cfg["clients"].setdefault("ah", str(paths.ROOT / "bin/ah"))
     _account_overrides(cfg.get("accounts"))
     validate(cfg)
     return cfg
@@ -234,9 +236,11 @@ def validate(cfg: dict) -> None:
         _check(cfg[key] or key == "role_routes", key)
     for name, a in cfg["accounts"].items():
         _account(name, a)
-    _fields(cfg["clients"], "clients", dict.fromkeys(("claude", "codex", "agy", "opencode"), str))
+    _fields(cfg["clients"], "clients", dict.fromkeys(("claude", "codex", "agy", "opencode", "ah", "hc"), str))
     for name, location in cfg["clients"].items():
-        _check(location.startswith(("/", "~/")), f"clients.{name}")
+        _check(location.startswith(("/", "~/")) and ":" not in location, f"clients.{name}")
+        if name in ("ah", "hc"):
+            _check(Path(location).name == name, f"clients.{name}")
     _budget(cfg)
     for name, m in cfg["models"].items():
         _model(cfg, name, m)

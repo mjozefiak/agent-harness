@@ -39,7 +39,7 @@ class AccountTests(IsolatedTest):
         # Even if ah-local.toml tried to enable it, legacy marker keeps it off until explicit accounts.json toggle.
         (self.root / "ah-local.toml").write_text("[accounts.anthropic-company]\nenabled = true\n")
         self.assertFalse(account.is_enabled("anthropic-company"))
-        st = account.status("stage24")
+        st = account.status("stage24", guard=False)
         self.assertEqual(st["source"], "legacy_marker")
         self.assertEqual(st["legacy_markers"], ["DISABLE-anthropic-company.off-2026-12-09"])
         self.assertTrue(marker.exists())
@@ -49,7 +49,7 @@ class AccountTests(IsolatedTest):
             account.set_enabled("stage24", True)
         self.assertTrue(account.is_enabled("anthropic-company"))
         self.assertTrue(marker.exists())
-        self.assertEqual(account.status("stage24")["source"], "accounts.json")
+        self.assertEqual(account.status("stage24", guard=False)["source"], "accounts.json")
 
     def test_company_enable_requires_live_extra_usage_false(self):
         # HTTP 401 gives clear login instructions.
@@ -113,7 +113,8 @@ class AccountTests(IsolatedTest):
         with self.assertRaises(ValueError):
             account.confirm("codex-plus", "use_balance_confirmed_off", True)
 
-    def test_account_cli(self):
+    @patch("ah.meters.read_meter", return_value=_ok_anthropic_meter())
+    def test_account_cli(self, _meter):
         buf = io.StringIO()
         with patch("sys.stdout", buf):
             rc = cli.main(["account", "anthropic-company", "status", "--json"])
@@ -165,6 +166,9 @@ class MarkersConfirmationsAndIdentityTests(IsolatedTest):
         self.assertFalse(account.is_confirmed("go", "use-balance-off"))  # a confirmation from the future is forged
 
     def test_status_says_whether_the_guard_lets_a_start_through_and_why(self):
+        meter = Meter({"month": Window(20, "2026-12-26T05:00:00Z")}, "go_usage",
+                      "2026-12-20T20:00:00Z", True, None)
+        self.enterContext(patch("ah.usage.read_account", return_value=meter))
         status = account.status("go")
         self.assertFalse(status["would_start"])
         self.assertFalse(status["guard_allows"])

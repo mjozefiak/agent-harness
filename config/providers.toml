@@ -1,6 +1,8 @@
 # Agent executables are started by absolute path, never resolved through the caller's PATH.
 # claude-go uses the claude executable with the Go config directory.
 [clients]
+# ah defaults to bin/ah in the running harness. Override with an absolute path in ah-local.toml.
+hc = "~/.local/bin/hc"
 claude = "~/.local/bin/claude"
 codex = "~/.local/bin/codex"
 agy = "~/.local/bin/agy"

@@ -106,6 +106,15 @@ def _check_stop():
         raise LaunchError("STOP is present")
 
 
+def _agent_path(cfg, repo):
+    clients = cfg["clients"]
+    directories = [Path(clients["ah"]).expanduser().parent, Path(repo["node_bin"]).expanduser(),
+                   Path(clients["hc"]).expanduser().parent]
+    directories.extend(Path(path).expanduser().parent for path in clients.values())
+    directories.extend(cfg["policy"]["agent_path"])
+    return os.pathsep.join(dict.fromkeys(map(str, directories)))
+
+
 def _routes(cfg, repo, role, profile, name, brief, cwd, overrides, add_dirs, estimates):
     explicit_model = overrides.get("model")
     override_effort = overrides.get("effort")
@@ -156,9 +165,8 @@ def _routes(cfg, repo, role, profile, name, brief, cwd, overrides, add_dirs, est
                 except ValueError as exc:
                     last_error = str(exc)
                     continue
-                # The agent's PATH never derives from the caller's: node_bin plus the system list.
-                env = {"PATH": os.pathsep.join([str(Path(repo["node_bin"]).expanduser()),
-                                                *cfg["policy"]["agent_path"]]),
+                env = {"PATH": _agent_path(cfg, repo),
+                       "AH_BIN": str(Path(cfg["clients"]["ah"]).expanduser()),
                        "GH_CONFIG_DIR": str(Path(repo["gh_config_dir"]).expanduser()), **command.env}
                 yielded = True
                 yield Route(model, effort, provider, account, client, replace(command, env=env), estimates, batch)
@@ -206,6 +214,8 @@ def _spec(cfg, client, model, effort, embedded_effort, profile, account, name, b
 
     rules = paths.ROOT / "templates/brief-rules.md"
     prompt = f"Przeczytaj {shlex.quote(str(rules))} i wykonaj brief {shlex.quote(str(brief))}"
+    executable = shlex.quote(str(Path(cfg["clients"]["ah"]).expanduser()))
+    prompt += f". Zgłoś raport przez {executable} done"
     return adapters.Spec(model, effort, prompt, cwd, sandbox, permission, account, name,
                          overrides.get("advisor"), add_dirs, profile == "l0")
 
