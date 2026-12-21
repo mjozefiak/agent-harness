@@ -3,6 +3,7 @@ import json
 import subprocess
 from typing import Any
 
+from .. import config
 from .common import (
     Meter,
     MeterError,
@@ -97,15 +98,16 @@ def _decode_agy_json(stdout: str, stderr: str) -> dict[str, Any]:
 def read(*, timeout: float = 25.0) -> Meter:
     now_iso = format_iso_us(utc_now())
     try:
+        # The configured agy, not whichever one the caller's PATH has (launchd's PATH has none).
         proc = subprocess.run(
-            ["agy", "usage", "--json"],
+            [config.client_path("agy"), "usage", "--json"],
             text=True,
             capture_output=True,
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         return Meter(windows={}, source="agy_usage", read_at=now_iso, ok=False, error="agy usage timed out")
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return Meter(
             windows={},
             source="agy_usage",

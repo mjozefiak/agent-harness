@@ -30,14 +30,18 @@ def _merge(base, patch):
             base[key] = value
 
 
+def _local():
+    try:
+        return _read(paths.state_dir() / "ah-local.toml")
+    except FileNotFoundError:
+        return {}
+
+
 def load(root: Path = paths.CONFIG) -> dict:
     cfg = {"repos": {p.stem: _read(p) for p in sorted((root / "repos").glob("*.toml"))}}
     for name in ("providers", "models", "policy"):
         _merge(cfg, _read(root / f"{name}.toml"))
-    try:
-        local = _read(paths.state_dir() / "ah-local.toml")
-    except FileNotFoundError:
-        local = {}
+    local = _local()
     policy = local.get("policy", {})
     if isinstance(policy, dict):
         for old, new in (("max_review_rounds", "review_rounds_max"),
@@ -46,11 +50,38 @@ def load(root: Path = paths.CONFIG) -> dict:
                 _check(new not in policy, f"policy.{new} (also set as {old})")
                 policy[new] = policy.pop(old)
     _merge(cfg, local)
-    if isinstance(cfg.get("clients"), dict):
-        cfg["clients"].setdefault("ah", str(paths.ROOT / "bin/ah"))
+    _default_ah(cfg.get("clients"))
     _account_overrides(cfg.get("accounts"))
     validate(cfg)
     return cfg
+
+
+def _default_ah(clients):
+    if isinstance(clients, dict):
+        clients.setdefault("ah", str(paths.ROOT / "bin/ah"))
+
+
+def client_path(name: str, cfg: dict | None = None) -> str:
+    """Absolute path of a configured client: the only way `ah` itself finds `hc`, `agy`, an
+    agent client or `ah` (the agent's `PATH` is built from the same table).
+
+    Without `cfg` only `[clients]` is read, so an unrelated problem in the rest of the
+    configuration cannot stop `hc` calls in the middle of a wait or a cleanup."""
+    if cfg is not None:
+        clients = cfg["clients"]
+    else:
+        clients = _read(paths.CONFIG / "providers.toml").get("clients", {})
+        local = _local().get("clients", {})
+        _check(isinstance(clients, dict) and isinstance(local, dict), "clients")
+        _merge(clients, local)
+        _default_ah(clients)
+        _clients(clients)
+    location = clients.get(name)
+    _check(isinstance(location, str), f"clients.{name}")
+    path = Path(location).expanduser()
+    if not path.is_absolute():
+        raise ConfigError(f"{name}: executable path must be absolute")
+    return str(path)
 
 
 def _check(condition, where):
@@ -232,21 +263,38 @@ def _budget(cfg):
         _check(profile in cfg["profiles"] and _positive(factor), f"budget.profile_factor.{profile}")
 
 
+def _clients(clients):
+    _fields(clients, "clients", dict.fromkeys(("claude", "codex", "agy", "opencode", "ah", "hc"), str))
+    for name, location in clients.items():
+        _check(location.startswith(("/", "~/")) and ":" not in location, f"clients.{name}")
+        if name in ("ah", "hc"):
+            _check(Path(location).name == name, f"clients.{name}")
+
+
+_COAUTHOR = re.compile(r"[^<>\r\n\x00]+ <[^<>\s@]+@[^<>\s@]+>")
+
+
+def _commit(cfg):
+    section = cfg.get("commit", {})
+    _fields(section, "commit", {}, dict(coauthors=dict))
+    for model, trailer in section.get("coauthors", {}).items():
+        _check(model in cfg["models"], f"commit.coauthors.{model}")
+        _check(isinstance(trailer, str) and _COAUTHOR.fullmatch(trailer),
+               f"commit.coauthors.{model} (use \"Name <address>\")")
+
+
 def validate(cfg: dict) -> None:
     keys = "accounts clients models aliases policy budget profiles roles role_routes repos".split()
-    _fields(cfg, "config", dict.fromkeys(keys, dict))
+    _fields(cfg, "config", dict.fromkeys(keys, dict), dict(commit=dict))
     for key in keys:
         _check(cfg[key] or key == "role_routes", key)
     for name, a in cfg["accounts"].items():
         _account(name, a)
-    _fields(cfg["clients"], "clients", dict.fromkeys(("claude", "codex", "agy", "opencode", "ah", "hc"), str))
-    for name, location in cfg["clients"].items():
-        _check(location.startswith(("/", "~/")) and ":" not in location, f"clients.{name}")
-        if name in ("ah", "hc"):
-            _check(Path(location).name == name, f"clients.{name}")
+    _clients(cfg["clients"])
     _budget(cfg)
     for name, m in cfg["models"].items():
         _model(cfg, name, m)
+    _commit(cfg)
     for alias, name in cfg["aliases"].items():
         _check(isinstance(name, str) and name in cfg["models"] and alias not in cfg["models"],
                f"aliases.{alias}")

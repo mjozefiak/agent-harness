@@ -595,13 +595,16 @@ def check(
         capacity = cap - used - (STRICT_EPS if strict else Decimal("0"))
         # Daily pace allowance for week, fable and month (Amendments 2 #1); 5h windows use the cap only.
         if w in pace.PACED_WINDOWS and win.resets_at:
-            used_start = day_start.get(w)
-            if used_start is None:
+            start = day_start.get(w)
+            if start is None:
                 denials.append(f"{canonical_acct}/{w}: pace snapshot unavailable")
                 continue
+            # Spending since the day began is counted from raw readings; the stale margin
+            # (already in `used` above) only ever narrows the cap check.
             pace_capacity, pace_reason, pace_resume = pace.evaluate(
-                cap=float(cap), used_now=float(used), used_start=used_start, held=float(held),
+                cap=float(cap), used_now=pace.raw_used(meter, w), used_start=start.used, held=float(held),
                 est=float(est), resets_at=win.resets_at, now=now_dt, policy=policy,
+                stale_margin=start.stale_margin,
             )
             if pace_reason:
                 denials.append(f"{canonical_acct}/{w}: {pace_reason}")

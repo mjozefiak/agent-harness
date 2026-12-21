@@ -61,10 +61,7 @@ class Command:
 
 def _executable(client: str, cfg: dict) -> str:
     """Clients start by the absolute path in the config, never through the caller's PATH."""
-    path = Path(cfg["clients"][client]).expanduser()
-    if not path.is_absolute():
-        raise ValueError(f"{client}: executable path must be absolute")
-    return str(path)
+    return config.client_path(client, cfg)
 
 
 class Adapter:

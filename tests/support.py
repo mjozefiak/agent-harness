@@ -241,7 +241,10 @@ class FakeHc:
 
 
 class HcTest(IsolatedTest):
-    """IsolatedTest plus a fake `hc` first on PATH."""
+    """IsolatedTest plus a fake `hc`: first on PATH, and the configured `clients.hc`.
+
+    `ah` starts `hc` only by its `[clients]` path, so the fake is wired in through
+    ah-local.toml. Tests that need other local settings write them with `local_config`."""
 
     def setUp(self):
         super().setUp()
@@ -249,3 +252,7 @@ class HcTest(IsolatedTest):
         env = patch.dict(os.environ, self.hc.environ())
         env.start()
         self.addCleanup(env.stop)
+        self.local_config()
+
+    def local_config(self, text=""):
+        (self.root / "ah-local.toml").write_text(f'{text}\n[clients]\nhc = "{self.hc.dir / "hc"}"\n')

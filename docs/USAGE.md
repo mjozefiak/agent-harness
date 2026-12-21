@@ -33,11 +33,16 @@ ah config validate
 ```
 
 - `[clients]` in `providers.toml`: absolute path of each client (`claude`, `codex`,
-  `agy`, `opencode`). Agents are started by that path, with `PATH` set to the
+  `agy`, `opencode`, `hc`, `ah`). Agents are started by that path, with `PATH` set to the
   harness bin directory, Node directory, hc and client directories, then
   the fixed `policy.agent_path` list. The launcher passes the absolute path
-  to `ah` in `AH_BIN` and the prompt. Override `clients.ah` and `clients.hc` in
-  `ah-local.toml` for nonstandard installations.
+  to `ah` in `AH_BIN` and the prompt. `ah` itself runs `hc` and `agy` by the same
+  paths (one helper, `config.client_path`), so it works under launchd's bare `PATH`;
+  a launch refuses to record anything when the configured `hc`, `ah` or agent client
+  is not executable. Override any of them in `ah-local.toml` for nonstandard installations.
+- `[commit.coauthors]` in `providers.toml`: the `Co-Authored-By` trailer `ah commit` adds, by
+  the attempt's canonical model ID. Only the Claude models ship with one; add the others in
+  `ah-local.toml` (`"gpt-6.2-sol" = "Codex <address>"`). A model without an entry gets no trailer.
 - `[policy]` keys worth knowing: `pace_burst` (1.5), `pace_relax_hours` (12),
   `pace_timezone` (Europe/Warsaw), `codex_stale_margin` (5 points per 24 h),
   `confirmation_valid_days` (30), `peak_lookahead_minutes` (30),
@@ -185,6 +190,32 @@ checkout must be clean, pushed and without stash, otherwise the worktree is left
 with a reason. The check covers all references, including local tags in
 nested and deinitialized repositories. No archives are kept in `.git`. Disk only watches the volume of
 the state directory and removes untracked `.build/` caches below the threshold.
+
+`ah reap --apply` and `ah disk --apply` read `hc` anew for every worktree or cache they
+remove, after the slow lookups (merged-PR query, submodule clearing) and right before the
+deletion; nothing is carried over from an earlier item.
+
+### Committing for a sandboxed agent
+
+Codex in `workspace-write` cannot write the worktree's Git directory, and the sandbox is
+deliberately not widened (a writable `.git` allows hooks and config that run outside it). Such
+an attempt only edits files, ends with `ah done` and names a proposed commit message in its
+report (`templates/brief-rules.md`). The orchestrator then commits from outside the sandbox:
+
+```sh
+ah commit [ATTEMPT_ID_OR_NAME] -m "feat: the thing" [--push]
+```
+
+It needs an attempt that has reported or ended (not `intent`/`launched`/`running`) and no other
+live attempt in that worktree. It proves the worktree belongs to the attempt's run, is a
+registered unlocked worktree of a configured checkout on its own branch, and that its `.git`
+file still points into that checkout. Then, with hooks disabled (`core.hooksPath=/dev/null`,
+`--no-verify`): `git add -A`, `git commit` with the repository's own `user.name`/`user.email` and the
+model's `Co-Authored-By` trailer. With nothing to commit it says so and succeeds. `--push` runs
+`git push --set-upstream origin HEAD:refs/heads/<branch>` (never forced) with the repository's
+`gh_config_dir` account: the token comes from `gh auth token` in that directory and goes only into
+the push environment; ambient `GH_TOKEN`/`GITHUB_TOKEN` are dropped. The result is one JSON line
+(`commit`, `committed`, `pushed`, `trailer`); a git failure is reported without git's output.
 
 `ah notify digest` prints queued notices as JSON; `--ack` marks what it printed
 as read. Build slots and the QA lock use the legacy lock files in

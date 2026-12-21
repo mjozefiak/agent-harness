@@ -28,7 +28,7 @@ class LaunchTests(IsolatedTest):
         self.cwd.mkdir()
         self.brief = self.root / "brief with spaces.md"
         self.brief.write_text("test prompt should not be read by the launcher")
-        for client in ("claude", "codex", "agy"):  # clients are started by absolute path from config
+        for client in ("claude", "codex", "agy", "hc"):  # clients are started by absolute path from config
             program = self.home / ".local/bin" / client
             program.parent.mkdir(parents=True, exist_ok=True)
             program.write_text("#!/bin/sh\n")
@@ -107,6 +107,19 @@ class LaunchTests(IsolatedTest):
                 self.start()
         self.hc.assert_not_called()
 
+    def test_missing_hc_or_ah_refuses_before_any_state_is_written(self):
+        (self.home / ".local/bin/hc").unlink()
+        with self.assertRaisesRegex(launch.LaunchError, "hc executable not found"):
+            self.start()
+        (self.home / ".local/bin/hc").write_text("#!/bin/sh\n")
+        (self.home / ".local/bin/hc").chmod(0o755)
+        (self.root / "ah-local.toml").write_text(f'[clients]\nah = "{self.root}/missing/ah"\n')
+        with self.assertRaisesRegex(launch.LaunchError, "ah executable not found"):
+            self.start()
+        self.assertEqual(state.attempts(), [])
+        self.assertEqual(state.active_reservations("anthropic", "anthropic-private"), [])
+        self.hc.assert_not_called()
+
     def test_definite_hc_failure_releases_reservation_and_sanitizes_error(self):
         self.hc.side_effect = [
             self.response([], code=1, stderr="SECRET"),
@@ -131,7 +144,8 @@ class LaunchTests(IsolatedTest):
         attempt_id = self.start()
         self.assertEqual(state.find_attempt(attempt_id)["terminal"], "t1ef")
         self.assertEqual(self.hc.call_args.args[0],
-                         ["hc", "ls", "--all", "--json", "--label", f"ah.attempt={attempt_id}"])
+                         [str(self.home / ".local/bin/hc"), "ls", "--all", "--json", "--label",
+                          f"ah.attempt={attempt_id}"])
 
     def test_transport_failure_without_proven_result_keeps_intent(self):
         self.hc.side_effect = [
@@ -162,7 +176,7 @@ class LaunchTests(IsolatedTest):
             self.response([]),
         ]
         self.start()
-        self.assertEqual(self.hc.call_args.args[0], ["hc", "keys", "t2a", "enter"])
+        self.assertEqual(self.hc.call_args.args[0], [str(self.home / ".local/bin/hc"), "keys", "t2a", "enter"])
         # The fallback acts after the dispatch lock is released and is not part of the ledger event.
         self.assertNotIn("trust_fallback_accepted", next(ledger.read()))
 

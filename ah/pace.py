@@ -32,8 +32,23 @@ def next_day_start(now: datetime, policy) -> datetime:
     return tomorrow.astimezone(now.tzinfo)
 
 
-def used_at_day_start(account, window, used, resets_at, now, policy) -> float:
-    return state.day_start_snapshot(account, window, local_day(now, policy), float(used), resets_at)
+def raw_used(meter: Meter, window: str) -> float:
+    """What the meter measured, before `effective_meter` widened a stale reading."""
+    raw = meter.meta.get("raw_used")
+    if isinstance(raw, dict) and window in raw:
+        return float(raw[window])
+    return float(meter.windows[window].used_percent)
+
+
+def stale_margin(meter: Meter, window: str) -> float:
+    """Points `effective_meter` added to the raw reading. They count against the cap only."""
+    margin = meter.meta.get("stale_margin")
+    return float(margin.get(window, 0.0)) if isinstance(margin, dict) else 0.0
+
+
+def used_at_day_start(account, window, used, resets_at, now, policy, margin=0.0) -> state.DayStart:
+    return state.day_start_snapshot(account, window, local_day(now, policy), float(used), resets_at,
+                                    float(margin))
 
 
 def allowance(cap: float, used_start: float, resets_at, now: datetime) -> float:
@@ -43,8 +58,11 @@ def allowance(cap: float, used_start: float, resets_at, now: datetime) -> float:
     return (cap - used_start) / days
 
 
-def evaluate(*, cap, used_now, used_start, held, est, resets_at, now, policy):
-    """Return (daily capacity before holds or None, reason, resume_at). The window cap itself is checked by the caller."""
+def evaluate(*, cap, used_now, used_start, held, est, resets_at, now, policy, stale_margin=0.0):
+    """Return (daily capacity before holds or None, reason, resume_at). The window cap itself is checked by the caller.
+
+    `used_now` and `used_start` are raw readings: today's spending is their difference.
+    A stale reading's margin (`stale_margin`, only named in the reason) belongs to the cap check."""
     reset = parse_iso(resets_at)
     relax = float(policy["pace_relax_hours"])
     if reset is None or (reset - now).total_seconds() <= relax * 3600.0:
@@ -59,7 +77,8 @@ def evaluate(*, cap, used_now, used_start, held, est, resets_at, now, policy):
         resume = reset
     else:
         resume = min(next_day_start(now, policy), reset - timedelta(hours=relax), reset)
-    reason = (f"daily pace: {spent_today:.2f} points today (since {used_start:.1f}% at day start, "
+    margin = f" (+{stale_margin:.1f} stale margin, cap only)" if stale_margin else ""
+    reason = (f"daily pace: {spent_today:.2f} points today (since {used_start:.1f}%{margin} at day start, "
               f"held {held:.1f} + est {est:.1f}) > {limit:.2f} = allowance {day_allowance:.2f}/day x "
               f"burst {burst:g}")
     return None, reason, format_iso(resume)
@@ -71,6 +90,11 @@ def effective_meter(meter: Meter, policy: dict, now_dt: datetime) -> Meter:
     A window whose reset time has passed is assumed to have reset (0%, `assumed_reset`).
     The week window keeps the sampled value plus `codex_stale_margin` points per 24 h of
     reading age, because other clients may have used the plan since.
+
+    The windows carry the widened value, which is what the cap is checked against. The raw
+    value and the margin stay in `meta["raw_used"]` and `meta["stale_margin"]`, so the daily
+    pace can count spending from raw readings: a fresh rollout that drops the margin must not
+    look like a reset of the day's baseline.
     """
     if not meter.ok or meter.source != "codex_rollout":
         return meter
@@ -80,18 +104,23 @@ def effective_meter(meter: Meter, policy: dict, now_dt: datetime) -> Meter:
     age_days = max(0.0, (now_dt - read_dt).total_seconds() / 86400.0)
     margin = float(policy["codex_stale_margin"]) * age_days
     windows: dict[str, Window] = {}
+    raw: dict[str, float] = {}
+    added: dict[str, float] = {}
     assumed: list[str] = []
     for name, win in meter.windows.items():
         reset = parse_iso(win.resets_at)
+        measured, widened = float(win.used_percent), float(win.used_percent)
         if reset is not None and reset <= now_dt:
             assumed.append(name)
             since = (now_dt - reset).total_seconds() / 86400.0
-            used = 0.0 if name == "5h" else min(100.0, float(policy["codex_stale_margin"]) * max(1.0, since))
-            windows[name] = Window(used_percent=used, resets_at=win.resets_at)
+            # The new cycle is taken to start at 0; the margin is what other clients may have used in it.
+            measured = 0.0
+            widened = 0.0 if name == "5h" else min(100.0, float(policy["codex_stale_margin"]) * max(1.0, since))
         elif name == "week":
-            windows[name] = Window(used_percent=min(100.0, win.used_percent + margin), resets_at=win.resets_at)
-        else:
-            windows[name] = win
+            widened = min(100.0, measured + margin)
+        raw[name] = measured
+        added[name] = round(widened - measured, 6)
+        windows[name] = Window(used_percent=widened, resets_at=win.resets_at) if widened != win.used_percent else win
     meta = dict(meter.meta)
     reached = meta.get("rate_limit_reached_type")
     if reached in ("primary", "secondary"):
@@ -100,17 +129,20 @@ def effective_meter(meter: Meter, policy: dict, now_dt: datetime) -> Meter:
             meta["rate_limit_reached_type"] = None
     meta["assumed_reset"] = assumed
     meta["stale_margin_points"] = round(margin, 2)
+    meta["raw_used"] = raw
+    meta["stale_margin"] = added
     return Meter(windows=windows, source=meter.source, read_at=meter.read_at, ok=meter.ok,
                  error=meter.error, meta=meta)
 
 
 def snapshot(account, meter, policy, now):
-    """Record effective usage for each paced window. Missing baselines deny starts."""
+    """Record each paced window's raw reading for the day. Missing baselines deny starts."""
     result = {}
     for window, win in meter.windows.items():
         if window in PACED_WINDOWS and win.resets_at:
             try:
-                result[window] = used_at_day_start(account, window, win.used_percent, win.resets_at, now, policy)
+                result[window] = used_at_day_start(account, window, raw_used(meter, window), win.resets_at,
+                                                   now, policy, stale_margin(meter, window))
             except (OSError, ValueError, sqlite3.Error):
                 result[window] = None
     return result

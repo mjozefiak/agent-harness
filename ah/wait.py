@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timezone
 from typing import Literal
 
-from . import ledger, state
+from . import config, ledger, state
 
 ATTEMPT_LABEL = "ah.attempt"
 ENDED = ("reported", *state.FINAL)
@@ -30,9 +30,17 @@ def is_address(value):
     return isinstance(value, str) and _ADDRESS.fullmatch(value) is not None
 
 
+def hc_path():
+    """The configured `hc`, never whichever one the caller's PATH happens to have."""
+    try:
+        return config.client_path("hc")
+    except (OSError, ValueError) as exc:
+        raise HcError("hc path is not configured") from exc
+
+
 def hc(*args, timeout=10):
     try:
-        proc = subprocess.run(["hc", *args], capture_output=True, text=True,
+        proc = subprocess.run([hc_path(), *args], capture_output=True, text=True,
                               errors="replace", timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         raise HcError(f"hc {args[0]} unavailable") from exc
@@ -243,9 +251,9 @@ class _Events:
                 continue
             try:
                 process = subprocess.Popen(
-                    ["hc", "events", "--json", "--label", f"{ATTEMPT_LABEL}={attempt_id}"],
+                    [hc_path(), "events", "--json", "--label", f"{ATTEMPT_LABEL}={attempt_id}"],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            except OSError:
+            except (OSError, HcError):
                 break
             self.processes[attempt_id] = process
             self.selector.register(process.stdout, selectors.EVENT_READ, attempt_id)

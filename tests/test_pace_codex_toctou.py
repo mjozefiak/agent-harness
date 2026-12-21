@@ -132,7 +132,7 @@ class CodexStaleTests(IsolatedTest):
         self.assertEqual(before["windows"]["week"]["used_percent"], 50.0)
         self.assertEqual(before["meta"]["assumed_reset"], ["5h"])
 
-    def test_first_usage_and_first_check_take_the_same_effective_snapshot(self):
+    def test_first_usage_and_first_check_take_the_same_snapshot_of_raw_reading_and_margin(self):
         sample = self.meter(100, 55, read_at="2026-12-17T20:00:00Z",
                             five_reset="2026-12-18T01:00:00Z", week_reset="2026-12-24T20:00:00Z")
         for usage_first in (True, False):
@@ -140,7 +140,8 @@ class CodexStaleTests(IsolatedTest):
                 pace.record_day_start({"codex-plus": sample}, config.load()["policy"], NOW)
             self.assertTrue(self.check(sample).allowed)
             with state.transaction() as db:
-                self.assertEqual(db.execute("SELECT used FROM pace_snapshots").fetchone()[0], 70)
+                row = db.execute("SELECT used, stale_margin FROM pace_snapshots WHERE window='week'").fetchone()
+                self.assertEqual((row["used"], row["stale_margin"]), (55, 15))  # raw 55 + 3 days x 5
                 db.execute("DELETE FROM pace_snapshots")
 
     def test_only_the_expired_codex_limit_flag_is_cleared(self):
@@ -155,9 +156,52 @@ class CodexStaleTests(IsolatedTest):
     def test_the_stale_margin_can_still_close_the_week(self):
         old = self.meter(30.0, 82.0, read_at="2026-12-18T20:00:00Z",
                          five_reset="2026-12-19T01:00:00Z", week_reset="2026-12-24T00:00:00Z")
-        decision = self.check(old)  # 82 + 10 margin > 95
+        est = {"5h": 5.0, "week": 4.0}
+        # 82 + 2 days x 5 margin = 92; 4 more points pass the 95 cap only if the margin is ignored.
+        decision = budget.check("codex-plus", "gpt-6.2-sol", "worker-web", est, now=NOW, meter=old)
         self.assertFalse(decision.allowed)
-        self.assertIn("codex-plus/week", decision.reason)
+        self.assertIn("codex-plus/week: projected 96.00%", decision.reason)
+        fresh = self.meter(30.0, 82.0, read_at=format_iso_us(NOW - timedelta(seconds=1)),
+                           five_reset="2026-12-21T01:00:00Z", week_reset="2026-12-24T00:00:00Z")
+        self.assertTrue(budget.check("codex-plus", "gpt-6.2-sol", "worker-web", est, now=NOW, meter=fresh).allowed)
+
+    def stale_then_fresh(self, week_after, est_week, hours_later=1):
+        """A 72 h old rollout (week 40%, 6.5 days to reset) opens the day; agents then use points
+        and a fresh rollout shows `week_after` for the same window."""
+        reset = format_iso_us(NOW + timedelta(days=6.5))
+        stale = self.meter(30.0, 40.0, read_at=format_iso_us(NOW - timedelta(hours=72)),
+                           five_reset=format_iso_us(NOW + timedelta(hours=2)), week_reset=reset)
+        first = budget.check("codex-plus", "gpt-6.2-sol", "worker-web", {"5h": 1.0, "week": 1.0}, now=NOW, meter=stale)
+        self.assertTrue(first.allowed, first.reason)
+        later = NOW + timedelta(hours=hours_later)
+        fresh = self.meter(35.0, week_after, read_at=format_iso_us(later - timedelta(seconds=1)),
+                           five_reset=format_iso_us(NOW + timedelta(hours=2)), week_reset=reset)
+        return budget.check("codex-plus", "gpt-6.2-sol", "worker-web", {"5h": 1.0, "week": est_week},
+                            now=later, meter=fresh)
+
+    def test_a_fresh_rollout_after_a_stale_one_does_not_reset_the_days_spending(self):
+        # Day limit: (95 - 40) / 6.5 days x 1.5 = 12.69 points. The first agent used 14 (40% -> 54%).
+        # Dropping the 15-point margin must not look like a reset: 14 + 9 = 23 points today.
+        decision = self.stale_then_fresh(54.0, 9.0)
+        self.assertFalse(decision.allowed)
+        self.assertIn("daily pace: 23.00 points today (since 40.0%", decision.reason)
+        self.assertIn("allowance 8.5", decision.reason)
+        with state.transaction() as db:
+            row = db.execute("SELECT used, stale_margin FROM pace_snapshots WHERE window='week'").fetchone()
+        self.assertEqual((row["used"], row["stale_margin"]), (40.0, 15.0))  # the baseline did not move
+
+    def test_the_margin_narrows_the_cap_but_not_the_days_allowance(self):
+        # Stale morning: raw 40%, effective 55%. 12 points fit the day (limit 12.69), as raw readings say.
+        ok = self.stale_then_fresh(40.0, 12.0, hours_later=0)
+        self.assertTrue(ok.allowed, ok.reason)
+        self.assertEqual(ok.reservation[1].points, 12.0)
+        self.assertLessEqual(ok.reservation[1].capacity, 95 - 40.0)
+
+    def test_the_first_stale_reading_cannot_spend_more_than_the_days_limit(self):
+        denied = self.stale_then_fresh(40.0, 13.0, hours_later=0)
+        self.assertFalse(denied.allowed)
+        self.assertIn("daily pace: 13.00 points today", denied.reason)
+        self.assertIn("+15.0 stale margin, cap only", denied.reason)
 
     def test_a_week_that_reset_is_assumed_reset(self):
         old = self.meter(60.0, 90.0, read_at="2026-12-05T20:00:00Z",

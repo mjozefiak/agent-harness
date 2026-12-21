@@ -289,8 +289,7 @@ def _verify_ownership(repo, owner, profile, role, name, overrides, *, qa_lock, b
 
 def _hc_argv(route, role, name, parent, attempt_id):
     command = route.command
-    argv = ["hc", "run", "--bg", "--json", "--name", name, "--cwd", str(command.cwd),
-            "--outlive-parent"]
+    argv = _hc("run", "--bg", "--json", "--name", name, "--cwd", str(command.cwd), "--outlive-parent")
     if parent:
         argv += ["--parent", parent]
     for key, value in (("ah.attempt", attempt_id), ("role", role), ("provider", route.provider),
@@ -302,6 +301,11 @@ def _hc_argv(route, role, name, parent, attempt_id):
     env = {**command.env, "AH_ATTEMPT_ID": attempt_id, "AH_STATE_DIR": str(paths.state_dir())}
     argv.extend(f"{key}={value}" for key, value in env.items())
     return argv + command.argv
+
+
+def _hc(*args):
+    """An `hc` command line that starts the configured binary, never one found on PATH."""
+    return [config.client_path("hc"), *args]
 
 
 def _run_hc(argv, timeout=30):
@@ -336,8 +340,8 @@ def _spawn(argv, attempt_id):
         if terminal:
             return terminal, False
     try:
-        lookup = _run_hc(["hc", "ls", "--all", "--json", "--label", f"ah.attempt={attempt_id}"])
-    except (OSError, subprocess.SubprocessError):
+        lookup = _run_hc(_hc("ls", "--all", "--json", "--label", f"ah.attempt={attempt_id}"))
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None, False
     data = _json(lookup.stdout)
     rows = data.get("terminals") if isinstance(data, dict) else data
@@ -362,19 +366,19 @@ def _status(payload):
 def _fallback_trust(terminal, client):
     """Answer only the known folder-trust prompt with its visibly selected acceptance."""
     try:
-        wait = _run_hc(["hc", "wait", terminal, "--json", "--timeout", "20"], 25)
+        wait = _run_hc(_hc("wait", terminal, "--json", "--timeout", "20"), 25)
         if _status(_json(wait.stdout)) != "blocked":
             return False
         if client == "agy":
             # agy may briefly report blocked (auth) during initialization.
             time.sleep(15)
-            current = _run_hc(["hc", "get", terminal, "--json"])
+            current = _run_hc(_hc("get", terminal, "--json"))
             payload = _json(current.stdout)
             if isinstance(payload, dict) and isinstance(payload.get("terminal"), dict):
                 payload = payload["terminal"]
             if current.returncode or _status(payload) != "blocked":
                 return False
-        screen = _run_hc(["hc", "read", terminal, "--lines", "0"])
+        screen = _run_hc(_hc("read", terminal, "--lines", "0"))
         if screen.returncode:
             return False
         lines = screen.stdout.splitlines()
@@ -386,8 +390,8 @@ def _fallback_trust(terminal, client):
             for line in lines[question + 1:question + 12]
         ):
             return False
-        return _run_hc(["hc", "keys", terminal, "enter"]).returncode == 0
-    except (OSError, subprocess.SubprocessError):
+        return _run_hc(_hc("keys", terminal, "enter")).returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
 
@@ -420,8 +424,11 @@ def _start(route, role, profile, name, brief, cwd, repo, owner, run_id, task_id,
     it has released the dispatch lock, since the attempt is already durably recorded.
     """
     _check_stop()
-    if not os.access(route.command.argv[0], os.X_OK):
-        raise LaunchError(f"{route.client} executable not found: {route.command.argv[0]}")
+    # Nothing is recorded for a launch that could not start or could not report back.
+    for tool, executable in (("hc", config.client_path("hc")), ("ah", config.client_path("ah")),
+                             (route.client, route.command.argv[0])):
+        if not os.access(executable, os.X_OK):
+            raise LaunchError(f"{tool} executable not found: {executable}")
     base_sha = None
     root = Path(owner["path"]) if owner else next(
         (directory for directory in (cwd, *cwd.parents) if (directory / ".git").exists()), None)

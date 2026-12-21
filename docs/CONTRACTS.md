@@ -33,6 +33,12 @@ Python callers receive exceptions or the explicit negative results below.
   Arrays replace whole arrays. Strings retain ~ until use.
   `config.validate(cfg: dict) -> None` raises ConfigError(ValueError) on an
   invalid schema or reference. Missing required files raise OSError.
+  `config.client_path(name: str, cfg: dict | None = None) -> str` is the one way `ah`
+  finds `hc`, `agy`, an agent client or `ah`: the absolute `[clients]` path (merged with
+  ah-local.toml, `~` expanded, same validation). Without `cfg` it reads only `[clients]`.
+  Launch, wait, reap, disk, the agy meter and the adapters use it; none names a program literally.
+  The optional `[commit.coauthors]` table maps a canonical model ID to a
+  `Name <address>` trailer value.
 - Top-level maps are accounts, models, aliases, policy, budget, profiles, roles,
   role_routes and repos. Account IDs select subscriptions, provider IDs
   select families (anthropic, go, codex, google). Client IDs select adapters.
@@ -90,8 +96,12 @@ days to reset)`, times `pace_burst = 1.5`. `used_at_day_start` is the first
 reading of the local day (`pace_timezone = "Europe/Warsaw"`), stored in
 `state.db` (`pace_snapshots`; a window that reset starts a new snapshot). Usage
 since that snapshot, held reservations and the estimate must fit the allowance
-and the cap. Both usage and budget checks store the same effective reading
-(including the Codex margin), even if billing, routing or quota denies the start.
+and the cap. The snapshot keeps the **raw** reading (`used`) and, apart from it,
+the points a stale Codex reading was widened by (`stale_margin`, set by
+`pace.effective_meter` in `meta["raw_used"]`/`meta["stale_margin"]`). Today's spending
+and the allowance use raw readings only; the margin narrows the cap check alone, so a
+fresh rollout that drops it is never mistaken for a reset of the day. Both usage and
+budget checks store the same snapshot, even if billing, routing or quota denies the start.
 The pace is not applied when fewer than `pace_relax_hours = 12`
 hours remain; the cap always applies; 5h windows have only the cap. A pace denial
 returns `resume_at` (the next local midnight). `pace_margin` no longer exists.
@@ -430,11 +440,12 @@ notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
   apply rechecks ownership, protected roots, containment, git cleanliness,
   pushed commits, merge and terminal liveness. Skip on uncertainty. Return
   each item with result applied/skipped/error and reason. Record removed
-  after success. A closed run has `runs.status = 'closed'`. Terminals are read
-  once per phase, with a separate final view before removal. A foreign
+  after success. A closed run has `runs.status = 'closed'`. Every item reads `hc` anew, twice, after its slow lookups, the last read right
+  before removal; no view is shared between items. A foreign
   terminal that vanished is not an error. Serialize final checks and removal
   with launch under dispatch.lock. Check nested and deinitialized repositories
   under the worktree's modules directory, including detached HEAD and all refs.
+  Every Git call that names `HEAD` ends with `--` (a repository root has a `HEAD` file).
   Submodules must be clean and pushed (remote, no unpushed commits, no stash)
   or the worktree stays with a reason; clearing removes the checkout and
   `<gitdir>/modules` (`submodule deinit` only when the submodule config is
@@ -443,6 +454,15 @@ notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
   same ownership and liveness checks, accepts merged worktrees or closed runs,
   and removes only untracked `.build/` directories while free space is below
   policy. Its plan includes free_bytes, threshold_bytes and items by size.
+- `ah commit [<attempt>] -m <msg> [--push]` (`commit.commit(attempt, message, *, push=False) -> dict`)
+  is the trusted commit step for agents that cannot write `.git` (Codex `workspace-write`).
+  The attempt must have reported or ended and share its worktree with no live attempt; the
+  worktree must belong to the attempt's run, be registered, unlocked and on its branch, and its
+  `.git` pointer must lie in the configured checkout's `worktrees/`. It runs under the cleanup
+  lock, with hooks off: `git add -A`, `git commit --no-verify` (author from the repository's git
+  config, `Co-Authored-By` from `commit.coauthors[model]` when present), and with `--push`
+  `git push --set-upstream origin HEAD:refs/heads/<branch>` using `gh_config_dir` and its
+  `gh auth token`. Nothing to commit is success (`committed: false`). Errors are ValueError.
 - send persists one notification per dedupe_key. True means delivered now,
   False means duplicate or held for retry or digest. Only blocking desktop
   notifications interrupt, at most three per local day by default. Retain

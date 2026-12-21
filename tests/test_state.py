@@ -69,7 +69,28 @@ class StateTests(IsolatedTest):
             columns = {r[1] for r in con.execute("PRAGMA table_info(notifications)")}
             self.assertTrue({"tries", "abandoned"} <= columns)
         state.day_start_snapshot("go", "month", "2026-12-20", 12.0, "2027-01-01T00:00:00Z")
-        self.assertEqual(state.day_start_snapshot("go", "month", "2026-12-20", 30.0, "2027-01-01T00:00:00Z"), 12.0)
+        self.assertEqual(state.day_start_snapshot("go", "month", "2026-12-20", 30.0, "2027-01-01T00:00:00Z"),
+                         (12.0, 0.0))
+
+    def test_a_v3_database_gets_the_stale_margin_column_with_zero_for_old_rows(self):
+        with closing(sqlite3.connect(paths.database())) as con, con:
+            for migration in state._MIGRATIONS[:3]:
+                for statement in migration:
+                    con.execute(statement)
+            con.execute("""INSERT INTO pace_snapshots VALUES ('codex-plus', 'week', '2026-12-20', 55.0,
+                           '2026-12-26T00:00:00Z', '2026-12-20T07:00:00Z')""")
+            con.execute("PRAGMA user_version = 3")
+        state.init()
+        self.assertEqual(state.day_start_snapshot("codex-plus", "week", "2026-12-20", 70.0,
+                                                  "2026-12-26T00:00:00Z", 15.0), (55.0, 0.0))
+
+    def test_the_snapshot_keeps_the_raw_reading_and_margin_apart(self):
+        args = ("codex-plus", "week", "2026-12-20")
+        self.assertEqual(state.day_start_snapshot(*args, 40.0, "2026-12-26T00:00:00Z", 15.0), (40.0, 15.0))
+        # A fresh reading above the raw baseline, margin gone: the baseline stays.
+        self.assertEqual(state.day_start_snapshot(*args, 54.0, "2026-12-26T00:00:00Z", 0.0), (40.0, 15.0))
+        # A lower raw reading is a real reset and starts over.
+        self.assertEqual(state.day_start_snapshot(*args, 3.0, "2026-12-26T00:00:00Z", 0.0), (3.0, 0.0))
 
     def test_intent_can_be_reported_by_the_agent_itself(self):
         attempt = intent()

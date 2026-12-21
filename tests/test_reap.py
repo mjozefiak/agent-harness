@@ -18,8 +18,7 @@ class ReapFixture(HcTest):
         self.checkout.mkdir()
         self.base = self.root / "worktrees"
         self.base.mkdir()
-        (self.root / "ah-local.toml").write_text(
-            f'[repos.lintel]\ncheckout="{self.checkout}"\nworktree_base="{self.base}"\n')
+        self.local_config(f'[repos.lintel]\ncheckout="{self.checkout}"\nworktree_base="{self.base}"\n')
         self.registrations = {}
         self.path, self.run_id = self.worktree("ticket")
         self.git_dir = self.checkout / ".git" / "worktrees" / "ticket"
@@ -55,7 +54,7 @@ class ReapFixture(HcTest):
         return path, run_id
 
     def git(self, command, **kwargs):
-        if command[0] == "hc":  # the fake hc on PATH is real code under test
+        if command[0] == str(self.hc.dir / "hc"):  # the fake hc is real code under test
             return self.real_run(command, **kwargs)
         if command[0] == "gh":
             self.assertIn("--state", command)
@@ -76,9 +75,10 @@ class ReapFixture(HcTest):
             stdout = self.upstream
             code = 0 if self.upstream else 128
         elif args[0] == "rev-list" and "--all" in args:
-            self.assertEqual(args[2:], ("HEAD", "--all", "--not", "--remotes"))
+            self.assertEqual(args[2:], ("HEAD", "--all", "--not", "--remotes", "--"))
             stdout = self.local_refs.get(command[3], self.unpushed_submodule)
         elif args[0] == "rev-list":
+            self.assertEqual(args, ("rev-list", "--max-count=1", "@{u}..HEAD", "--"))
             stdout = self.unpushed
         elif args == ("remote",):
             stdout = "origin\n"
@@ -230,14 +230,45 @@ class ReapTests(ReapFixture):
         (path / "HEAD").write_text("ref: refs/heads/main")
         return path
 
-    def test_apply_shares_hc_details_per_phase(self):
+    def test_apply_reads_hc_afresh_for_every_worktree_after_its_slow_lookups(self):
         self.worktree("other")
         for i in range(3):
             self.hc.add(f"t{i}", cwd=str(self.root))
         plan = reap.plan()
         before = len(self.hc.called("get"))
         self.assertEqual([r["result"] for r in reap.apply(plan)], ["applied", "applied"])
-        self.assertEqual(len(self.hc.called("get")) - before, 6)
+        # Two snapshots per worktree, three terminals each; nothing is carried over to the next worktree.
+        self.assertEqual(len(self.hc.called("get")) - before, 12)
+
+    def test_every_worktree_gets_a_final_hc_read_after_the_pr_lookup_and_before_its_removal(self):
+        self.worktree("other")
+        with state.transaction() as db:
+            db.execute("UPDATE runs SET status='active'")
+        self.merged = [{"headRefOid": self.tip}]  # makes every worktree do the network lookup
+        plan = reap.plan()
+        events = []
+        recorded = self.external.side_effect
+
+        def record(command, **kwargs):
+            if command[0] == str(self.hc.dir / "hc"):
+                events.append(f"hc {command[1]}")
+            elif command[0] == "gh":
+                events.append("gh")
+            elif command[4:6] == ["worktree", "remove"]:
+                events.append("remove")
+            return recorded(command, **kwargs)
+
+        self.external.side_effect = record
+        self.assertEqual([r["result"] for r in reap.apply(plan)], ["applied", "applied"])
+        removals = [i for i, event in enumerate(events) if event == "remove"]
+        self.assertEqual(len(removals), 2)
+        previous = -1
+        for index in removals:
+            before = events[previous + 1:index]
+            last_read = max(i for i, event in enumerate(before) if event == "hc ls")
+            self.assertNotIn("gh", before[last_read:])  # nothing slow between the last look and the removal
+            self.assertIn("gh", before[:last_read])     # and that look is itself after the lookup
+            previous = index
 
     def test_deinitialized_and_nested_local_refs_prevent_any_deletion(self):
         child, modules = self.make_submodule()

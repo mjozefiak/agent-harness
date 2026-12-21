@@ -52,3 +52,13 @@ clients = ["agy"]
 windows = ["5h", "week"]
 meter = "agy_usage"
 billing = { useG1Credits = false, forbidden_env = ["GEMINI_API_KEY"] }
+
+# `ah commit` adds the Co-Authored-By trailer for the attempt's model, keyed by canonical model ID.
+# A model without an entry gets no trailer; add one in ah-local.toml, for example
+#   [commit.coauthors]
+#   "gpt-6.2-sol" = "Codex <noreply@example.com>"
+[commit.coauthors]
+"claude-opus-5-5" = "Claude Opus 5.5 <noreply@anthropic.com>"
+"claude-sonnet-5-5" = "Claude Sonnet 5.5 <noreply@anthropic.com>"
+"claude-haiku-5-5" = "Claude Haiku 5.5 <noreply@anthropic.com>"
+"claude-fable-5-2" = "Claude Fable 5.2 <noreply@anthropic.com>"

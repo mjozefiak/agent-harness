@@ -66,12 +66,18 @@ def _external(command, operation, *, allowed=(0,), env=None, mutating=False):
     return proc
 
 
-def _git(path, *args, allowed=(0,), mutating=False):
+def _git_env():
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env["GIT_NO_LAZY_FETCH"] = "1"
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
-    return _external(["git", "--no-optional-locks", "-C", str(path), *args],
-                     f"git {args[0]}", allowed=allowed, env=env, mutating=mutating)
+    return env
+
+
+def _git(path, *args, allowed=(0,), mutating=False, options=()):
+    """Run git in `path` without the caller's GIT_* redirects. `options` are `-c key=value` pairs."""
+    prefix = [part for option in options for part in ("-c", option)]
+    return _external(["git", "--no-optional-locks", *prefix, "-C", str(path), *args],
+                     f"git {args[0]}", allowed=allowed, env=_git_env(), mutating=mutating)
 
 
 def _registered(checkout, path):
@@ -172,18 +178,20 @@ def _eligible(row, path, checkout, branch, settings):
 
 
 def _tree_checks(row, repos, view):
+    """All removal checks. The hc terminal check comes last, after the slow merged-PR lookup,
+    so the answer is as close to the removal as the caller's own `view` is to now."""
     path, checkout, branch, settings = worktree_location(row, repos)
     _no_pending_attempt(path)
-    _inactive(path, view)
     if _git(path, *_STATUS).stdout:
         raise Unsafe("worktree has uncommitted changes")
     upstream = _git(path, "rev-parse", "--symbolic-full-name", "@{u}", allowed=(0, 128))
     if not upstream.stdout.strip().startswith("refs/remotes/") or upstream.returncode:
         raise Unsafe("no remote upstream")
-    if _git(path, "rev-list", "--max-count=1", "@{u}..HEAD").stdout:
+    if _git(path, "rev-list", "--max-count=1", "@{u}..HEAD", "--").stdout:
         raise Unsafe("worktree has unpushed commits")
     reason = _eligible(row, path, checkout, branch, settings)
     children = _submodules(path, checkout)
+    _inactive(path, view)
     return path, checkout, reason, children
 
 
@@ -280,8 +288,10 @@ def _check_refs(path, *prefix):
             raise Unsafe("cannot verify submodule references")
         return result
 
+    # The trailing `--` is required: a repository root always has a `HEAD` file, and with
+    # `--work-tree=.` Git refuses an argument that is both a revision and a path (exit 128).
     if (not git("remote").stdout.strip()
-            or git("rev-list", "--max-count=1", "HEAD", "--all", "--not", "--remotes").stdout
+            or git("rev-list", "--max-count=1", "HEAD", "--all", "--not", "--remotes", "--").stdout
             or git("rev-parse", "--verify", "--quiet", "refs/stash", allowed=(0, 1)).returncode == 0):
         raise Unsafe("submodule has unpushed commits or a stash")
 
@@ -338,13 +348,19 @@ def _check_checkouts(path):
     return markers
 
 
-def _submodules(path, checkout):
+def worktree_git_dir(path, checkout):
+    """The worktree's own Git directory, proven to be one of the protected checkout's linked worktrees."""
     git_dir = Path(_git(path, "rev-parse", "--absolute-git-dir").stdout.strip())
     common_dir = Path(_git(checkout, "rev-parse", "--path-format=absolute",
                            "--git-common-dir").stdout.strip())
     if (not git_dir.is_absolute() or git_dir.resolve() != git_dir
             or git_dir.parent != common_dir.resolve() / "worktrees"):
         raise Unsafe("cannot verify worktree Git metadata")
+    return git_dir
+
+
+def _submodules(path, checkout):
+    git_dir = worktree_git_dir(path, checkout)
     _check_module_store(git_dir / "modules")
     return git_dir, _check_checkouts(path)
 
@@ -377,16 +393,19 @@ def _clear_submodules(path, git_dir, children):
         shutil.rmtree(modules)
 
 
-def _remove(item, repos, view, final):
+def _remove(item, repos):
+    """Each worktree gets its own hc snapshots, both taken after the slow lookups: a snapshot
+    kept from an earlier worktree or from before a network call would not show a terminal
+    that entered this one since."""
     rows = owned_worktrees(item["path"], item["run_id"])
     if len(rows) != 1:
         raise Unsafe("worktree ownership changed")
     row = rows[0]
-    path, checkout, reason, (git_dir, children) = _tree_checks(row, repos, view)
+    path, checkout, reason, (git_dir, children) = _tree_checks(row, repos, Terminals())
     _no_pending_attempt(path)
-    _inactive(path, final)
     _clear_submodules(path, git_dir, children)
-    _, _, reason, _ = _tree_checks(row, repos, final)
+    # The last look at hc is the end of these checks: only a state read separates it from the removal.
+    _, _, reason, _ = _tree_checks(row, repos, Terminals())
     _no_pending_attempt(path)
     _git(checkout, "worktree", "remove", "--", str(path), mutating=True)
     with state.transaction() as db:
@@ -400,7 +419,6 @@ def apply(plan: list[dict]) -> list[dict]:
     cfg = config.load()
     results = []
     with locks.state_lock("cleanup"):
-        view, final = Terminals(), Terminals()
         for item in plan:
             result = dict(item, result="skipped")
             try:
@@ -409,7 +427,7 @@ def apply(plan: list[dict]) -> list[dict]:
                         reason = _close(item, cfg["policy"]["reported_terminal_grace_seconds"])
                     elif item["action"] == _WORKTREE:
                         with worktree.dispatch_lock():
-                            reason = _remove(item, cfg["repos"], view, final)
+                            reason = _remove(item, cfg["repos"])
                     else:
                         raise Unsafe("unknown cleanup action")
                     result.update(result="applied", reason=reason)

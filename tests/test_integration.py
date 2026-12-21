@@ -54,6 +54,9 @@ class Integration(HcTest):
             program.parent.mkdir(parents=True, exist_ok=True)
             program.write_text("#!/bin/sh\n")
             program.chmod(0o755)
+        # The default `clients.hc` (~/.local/bin/hc) is the fake: nothing is wired in through PATH.
+        (self.root / "ah-local.toml").unlink()
+        (self.home / ".local/bin/hc").symlink_to(self.hc.dir / "hc")
         self.enterContext(patch.dict(os.environ, HOME=str(self.home), HC_TERMINAL_ID="t31p"))
         self.enterContext(patch.object(budget, "utc_now", side_effect=now))
         self.enterContext(patch.object(account, "utc_now", side_effect=now))
@@ -123,7 +126,6 @@ class FullFlowTests(Integration):
         # 5. The agent runs `ah done` with its attempt id in the environment.
         # Run the real wrapper through the launcher's env prefix without shell initialization.
         agent_bin = self.home / ".local/bin"
-        (agent_bin / "hc").symlink_to(self.hc.dir / "hc")
         security = agent_bin / "security"
         security.write_text("#!/bin/sh\nexit 1\n")
         security.chmod(0o755)
