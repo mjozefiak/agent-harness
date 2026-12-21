@@ -403,6 +403,8 @@ def validate(cfg: dict) -> None:
     for name, a in cfg["accounts"].items():
         _account(name, a)
     _clients(cfg["clients"])
+    for name, m in cfg["models"].items():
+        _check(isinstance(m, dict), f"models.{name}")
     _budget(cfg)
     for name, m in cfg["models"].items():
         _model(cfg, name, m)

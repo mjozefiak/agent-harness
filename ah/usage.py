@@ -262,8 +262,8 @@ def _meter_notes(acct_name: str, meter: Meter, win_name: str | None) -> str:
         if win_name == "fable" and meter.meta.get("fable_allowance_percent") is not None:
             parts.append(f"sublimit={meter.meta['fable_allowance_percent']:.0f}%wk")
     elif meter.source == "codex_rollout":
-        if win_name in meter.meta.get("assumed_reset", ()):
-            parts.append("assumed_reset")
+        if win_name in meter.meta.get("stale_reset", ()):
+            parts.append("stale: refresh")
         age = meter.meta.get("age_seconds")
         if isinstance(age, (int, float)):
             parts.append(f"age={_format_age(int(age))}")

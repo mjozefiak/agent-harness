@@ -94,12 +94,14 @@ used plus held reservations. In the last `pace_relax_hours` before reset only th
 cap applies; 5h windows are cap-only. A denial carries `resume_at` (next local
 midnight, peak end, ...).
 
-**Codex.** A window that reset after the latest rollout counts as 0 % until the next sample.
-`ah usage` marks it `assumed_reset`. A still-open week gains `codex_stale_margin` points per
-24 h of age. Each limit flag clears only with its own window. A reset covers reservation releases
-before it. A release in the new window needs a newer reading even after the two-minute retry hint.
-To refresh a stalled rollout, send a short prompt in an existing Codex session and retry
-`ah budget check --fresh --profile worker-web`.
+**Codex.** A still-open week gains `codex_stale_margin` points per 24 h of age. When a window
+reset after the latest rollout (`read_at < resets_at <= now`), `ah budget check` refuses
+(fail closed): the counter is not estimated and no day baseline is written for that window.
+`ah usage` shows the window as sampled, marked `stale: refresh`. Refresh the counter with
+`codex exec --skip-git-repo-check -s read-only -m gpt-6.2-sol "Reply with the single word: ok"`
+and retry `ah budget check --fresh --profile worker-web`. The first fresh reading sets the
+day's baseline. A reading with no reset still needs a release older than itself, even after
+the two-minute retry hint.
 
 **Go peak.** A model route marked `skip_peak` hands over to the next route during
 the peak; batch/routine work is deferred until the peak ends; other work is

@@ -90,3 +90,16 @@ Przed włączeniem `--apply` trzeba zamknąć wszystkie punkty 1–6 poniżej.
     Testy z atrapą potwierdzają wysłanie wiadomości.
 19. **Identyfikatory odroczeń.** `supervisor.defer()` odrzuca `:` i `#` w `task_id`.
     Ustalić zasady ręcznego odraczania paczek bez kolizji z automatycznymi wpisami `block:…` i `pr:…#…`.
+
+## PR #7, runda 2 (zasada „fail closed” po resecie Codexa)
+
+20. **Automatyczne odświeżanie licznika Codexa.** Po resecie okna `budget.check` odmawia i wskazuje ręczne
+    `codex exec --skip-git-repo-check -s read-only -m gpt-6.2-sol "Reply with the single word: ok"`.
+    `ah` powinien wykonywać to minimalne wywołanie sam (z limitem częstotliwości) zamiast czekać na człowieka.
+21. **Próba trwająca przez reset tygodnia.** Koszt próby, która zaczęła się przed resetem week i trwała po nim,
+    nie liczy się do tempa nowego dnia (blocker 2 z `r-c-harness-2`): baseline nowego tygodnia ustawia dopiero
+    pierwszy świeży odczyt. Ograniczone do jednej próby na okno; limit 95% nadal działa.
+22. **Niedoszacowanie rezerwacji w otwartym oknie przy granicy.** Start po zwolnieniu rezerwacji, której
+    faktyczne zużycie przekroczyło szacunek, może przejść z sumą powyżej 95% (przykład z `r-c-harness-2`:
+    week 89,5%, zwolnione 2 pkt przy faktycznych 4 → 95,5%). Ograniczenie przyjętego szacowania, obecne
+    także przed rundą 2. Ustalić wymagany zapas albo świeży pomiar przy granicy.

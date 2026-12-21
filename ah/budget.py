@@ -29,6 +29,8 @@ STRICT_EPS = Decimal("0.0001")
 DEFAULT_METER_MAX_AGE_SECONDS = 300.0
 # Suggested retry time only. Waiting never makes a pre-release reading valid.
 CODEX_ROLLOUT_FLUSH_SECONDS = 120.0
+# The smallest call that makes Codex write a rollout with current rate limits.
+CODEX_REFRESH_COMMAND = 'codex exec --skip-git-repo-check -s read-only -m gpt-6.2-sol "Reply with the single word: ok"'
 
 # 2026-12-20 calibration defaults when [budget.default_reservation.<provider>] is not yet in policy.toml.
 DEFAULT_RESERVATIONS: dict[str, dict[str, float]] = {
@@ -73,16 +75,11 @@ def _is_zero_balance(value: Any) -> bool:
     return False
 
 
-def _reservation_snapshot(provider, account_name, since=None):
-    """A release cannot fall between the freshness check and the sum of holds.
-
-    Returns the latest release, the points held per window and, when `since` is given, the
-    releases at or after it as (window, points, released): usage a reading taken at `since`
-    cannot contain."""
+def _reservation_snapshot(provider, account_name):
+    """A release cannot fall between the freshness check and the sum of holds."""
     if not paths.database().is_file():
-        return None, {}, []
+        return None, {}
     held = {}
-    after = []
     with state.transaction() as db:
         params = provider, account_name
         released = db.execute("""SELECT MAX(rtrim(released, 'Z')) FROM reservations
@@ -90,21 +87,10 @@ def _reservation_snapshot(provider, account_name, since=None):
         for window, points in db.execute("""SELECT window, points FROM reservations
                                            WHERE provider=? AND account=? AND released IS NULL""", params):
             held[window] = held.get(window, Decimal(0)) + Decimal(str(points))
-        if since is not None:
-            # Coarse cut in SQL (whole seconds, mixed timestamp precision); exact comparison below.
-            for window, points, when in db.execute(
-                    """SELECT window, points, released FROM reservations
-                       WHERE provider=? AND account=? AND released IS NOT NULL AND substr(released, 1, 19) >= ?""",
-                    (*params, since.strftime("%Y-%m-%dT%H:%M:%S"))):
-                stamp = parse_iso(when)
-                if stamp is None:
-                    raise ValueError("invalid reservation release timestamp")
-                if stamp >= since:
-                    after.append((window, Decimal(str(points)), stamp))
     stamp = parse_iso(released)
     if released is not None and stamp is None:
         raise ValueError("invalid reservation release timestamp")
-    return stamp, held, after
+    return stamp, held
 
 
 def _fable_proved_included(meter: usage.Meter) -> bool:
@@ -349,7 +335,8 @@ def estimate_points(
 
 def _max_meter_age(source: str, policy: dict[str, Any]) -> float | None:
     """Codex readings come from rollouts only Codex writes, so their age is handled by
-    `pace.effective_meter` (assumed resets and a margin), not by a refusal."""
+    `pace.effective_meter` (a margin on the week; a window that reset since the reading is
+    refused by `check`), not by a maximum age."""
     if source == "codex_rollout":
         return None
     return float(policy.get("meter_max_age_seconds", DEFAULT_METER_MAX_AGE_SECONDS))
@@ -436,7 +423,7 @@ def check(
         return Decision(False, f"profile {profile} is restricted to Anthropic", ())
 
     needs_proof = model_cfg.get("requires_included_plan") or model_cfg.get("required_window") == "fable"
-    last_released, _, _ = _reservation_snapshot(provider, canonical_acct)
+    last_released, _ = _reservation_snapshot(provider, canonical_acct)
     supplied = meter is not None
     for retry in (False, True):
         if not supplied:
@@ -445,8 +432,7 @@ def check(
                 cfg=loaded, now=now_dt, min_fresh_after=last_released,
             )
         base_estimates = estimate_points(loaded, canonical_acct, model, profile)
-        latest, held_by_win, released_after = _reservation_snapshot(
-            provider, canonical_acct, parse_iso(meter.read_at) if meter.ok else None)
+        latest, held_by_win = _reservation_snapshot(provider, canonical_acct)
         if latest == last_released:
             break
         if supplied or retry:
@@ -480,23 +466,18 @@ def check(
             (),
             meter_before=meter_dict,
         )
-    # Work released after the reading is not in it. A window that reset since the reading
-    # (`assumed_reset`) is covered for releases before that reset, because its usage is gone.
-    # Anything released inside the window now running, or unmeasured work in a window that did
-    # not reset, cannot be told from a reading: the first is refused, the second counts at the
-    # points it reserved (`unmeasured`), and only while some window did reset (otherwise a new
-    # rollout is awaited as before).
-    assumed = (meter.meta.get("assumed_reset") or []) if meter.source == "codex_rollout" else []
-    reset_from = meter.meta.get("assumed_reset_from") or {}
-    unmeasured: dict[str, Decimal] = {}
-    blocked = not assumed and last_released is not None and read_dt <= last_released
-    for window, points, when in released_after:
-        if window not in assumed:
-            unmeasured[window] = unmeasured.get(window, Decimal(0)) + points
-        else:
-            old_reset = parse_iso(reset_from.get(window))
-            blocked = blocked or old_reset is None or when >= old_reset
-    if blocked:
+    # A reading taken before a window reset says nothing about the window now running: refuse
+    # (fail closed) instead of estimating it, and leave `pace_snapshots` untouched.
+    stale_reset = (meter.meta.get("stale_reset") or []) if meter.source == "codex_rollout" else []
+    if stale_reset:
+        return Decision(
+            False,
+            f"{canonical_acct}: meter reading ({meter.read_at}) predates the reset of window "
+            f"{', '.join(stale_reset)}; refresh the counter with the smallest call: "
+            f"{CODEX_REFRESH_COMMAND}",
+            (), meter_before=meter_dict,
+        )
+    if last_released is not None and read_dt <= last_released:
         resume = None
         if meter.source == "codex_rollout":
             retry_at = last_released + timedelta(seconds=CODEX_ROLLOUT_FLUSH_SECONDS)
@@ -508,8 +489,6 @@ def check(
             f"({format_iso_us(last_released)})",
             (), meter_before=meter_dict, resume_at=resume,
         )
-    if unmeasured:
-        meter_dict["meta"]["unmeasured_released"] = {w: float(p) for w, p in unmeasured.items()}
 
     # Even a refused route (including skip_peak) sets the day's baseline.
     day_start = pace.snapshot(canonical_acct, meter, policy, now_dt)
@@ -608,8 +587,7 @@ def check(
 
     for w in required_windows:
         win = meter.windows[w]
-        extra = unmeasured.get(w, Decimal(0))
-        used = Decimal(str(win.used_percent)) + extra
+        used = Decimal(str(win.used_percent))
         held = held_by_win.get(w, Decimal(0))
         est = resolved_est[w]
         projected = used + held + est
@@ -641,7 +619,7 @@ def check(
             # Spending since the day began is counted from raw readings; the stale margin
             # (already in `used` above) only ever narrows the cap check.
             pace_capacity, pace_reason, pace_resume = pace.evaluate(
-                cap=float(cap), used_now=pace.raw_used(meter, w) + float(extra), used_start=start.used, held=float(held),
+                cap=float(cap), used_now=pace.raw_used(meter, w), used_start=start.used, held=float(held),
                 est=float(est), resets_at=win.resets_at, now=now_dt, policy=policy,
                 stale_margin=start.stale_margin,
             )

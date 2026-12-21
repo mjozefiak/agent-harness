@@ -42,7 +42,7 @@ class SkillTest(IsolatedTest):
         positions = [flow.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
         for term in ("hc label <adres> role=l0", "migracji `state.db`", "ponownie działające `ah wait`",
-                     "assumed_reset", "budget check --fresh"):
+                     "stale: refresh", "budget check --fresh"):
             self.assertIn(term, self.text)
 
     def test_the_owner_rules_are_in_it(self):

@@ -57,8 +57,9 @@ PR-y spoza repo czekają na właściciela. Etykiet `automerge` nie dokładasz po
 1. W rozmowie z właścicielem użyj `om-brainstorm`, żeby ustalić, czy i co budować.
 2. Przy UI przejdź przez `om-ux-shape` i `om-mockup-prototype`. Pokaż makietę HTML z
    `.ai/prototypes/<funkcja>/` w przeglądarce, zbierz uwagi i pokaż poprawki.
-3. Przygotuj jedną story przez `om-prepare-issue` albo blok (epic i story) przez `om-backlog`,
-   najpierw z `--dry-run`. `om-prepare-issue` nie ma `--dry-run` ani własnej bramki zgody, a w kroku 3
+3. Przygotuj jedną story przez `om-prepare-issue` albo blok (epic i story) przez `om-backlog`;
+   tylko `om-backlog` przyjmuje `--dry-run` i uruchamiasz go najpierw z tą flagą.
+   `om-prepare-issue` nie ma `--dry-run` ani własnej bramki zgody, a w kroku 3
    potrafi uruchomić `om-auto-write-spec` i otworzyć PR specyfikacji. Dla pojedynczej story pokaż więc
    właścicielowi szkic (tytuł, treść, kryteria, etykiety) i **poczekaj na „ok” przed wywołaniem
    `om-prepare-issue`**. Pokaż treść każdego ticketu wraz z etykietami. **Zapis do Lineara
@@ -117,8 +118,9 @@ na słowa i `ah wait` dostaje jeden argument („unknown attempt”).
 
 ## Budżety i routing
 
-- Po resecie okna Codexa `assumed_reset` oznacza 0% do nowego odczytu. Jeśli licznik nadal jest nieaktualny,
-  odśwież go krótkim zapytaniem „ok” w otwartej sesji Codexa i ponów `ah budget check --fresh --profile worker-web`.
+- Gdy okno Codexa zresetowało się po ostatnim odczycie, `ah budget check` odmawia (`stale: refresh` w `ah usage`).
+  Odśwież licznik: `codex exec --skip-git-repo-check -s read-only -m gpt-6.2-sol "Reply with the single word: ok"`
+  i ponów `ah budget check --fresh --profile worker-web`.
 
 - Zasady regulatora tempa są w `ah` (`ah usage`, `ah budget check`). Nie omijaj odmowy: odmowa niesie `resume_at`.
   Gdy jeden provider jest pod ścianą, przerzuć pracę na innego i odnotuj to. Błąd limitu nie jest powodem do ponowienia.

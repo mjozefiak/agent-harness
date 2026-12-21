@@ -131,6 +131,14 @@ points for each window (calibration of 2026-12-20).
 | google | 15 | 4 | — |
 | go | 5 | 2 | 1 |
 
+Optional `[budget.model_reservation."<model>"]` tables hold points measured for one
+canonical model. A table needs a known model, may cover only some of the provider's
+windows, and takes finite numbers in (0, 100]; a non-table model entry is a
+configuration error. Order of estimation per window: the built-in provider default,
+then `[budget.default_reservation.<provider>]`, then `[budget.model_reservation."<model>"]`,
+multiplied by the profile factor; ledger history replaces the result when it has
+samples; an explicit `est_points` for that window wins over all of them.
+
 `[budget.profile_factor]` maps profile names to positive factors. Omitted
 profiles use 1.
 
@@ -259,13 +267,18 @@ account.set_enabled(name: str, enabled: bool) -> None
   reading and deny if it still fails that test. After every reading the release
   is checked again; a release that landed during the read forces one more fresh
   reading, and a second change denies. Codex rollout readings have no maximum
-  age. When `read_at < resets_at <= now`, that Codex window counts as 0 %
-  (`assumed_reset`) until a new reading. For Codex alone, the latest such reset
-  also satisfies the freshness test for releases strictly before the reset.
-  Keep the original `read_at`, active holds, billing guards and stale margin
-  on a still-open week. A limit flag expires only with its own window.
-  The 120 s retry hint alone never waives freshness after release. Read the
-  latest release and active holds together in one SQLite snapshot after estimation.
+  age, and the week window of a still-open reading gains the stale margin.
+  **Fail closed on a reset.** When a Codex window has `read_at < resets_at <= now`
+  (listed in `meta["stale_reset"]`), `budget.check` denies with a reason naming the
+  window and the refresh command (`codex exec --skip-git-repo-check -s read-only
+  -m gpt-6.2-sol "Reply with the single word: ok"`). It does not guess 0 %, move
+  `resets_at` or count released work. Such a reading writes no `pace_snapshots` row
+  for the reset window, in `budget.check` or in `pace.record_day_start` (`ah usage`);
+  the first fresh reading sets the day's baseline. `ah usage` still shows the window,
+  marked `stale: refresh`. A reading without a reset keeps the rule above: `read_at`
+  must be later than the last release. The 120 s retry hint alone never waives
+  freshness after release. Read the latest release and active holds together in one
+  SQLite snapshot after estimation.
 - Go peak handling lives in `budget.check`: a `skip_peak` route is skipped
   during the peak (the launcher goes to the next route), batch and routine work
   is deferred to the peak end, other work is charged at the multiplier once.

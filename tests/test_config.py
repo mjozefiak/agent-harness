@@ -146,6 +146,7 @@ class ConfigTests(IsolatedTest):
             '[budget.profile_factor]\nreview=nan', '[budget.profile_factor]\ntypo=1',
             '[budget.model_reservation.typo]\nweek=1', '[budget.model_reservation."gemini-4-carbon"]\nmonth=1',
             '[budget.model_reservation."gemini-4-carbon"]\nweek=0', '[budget.model_reservation."gemini-4-carbon"]\nweek=true',
+            '[models]\n"gemini-4-carbon" = false', '[models]\n"gemini-4-carbon" = "x"',
             '[profiles]\nroutine=[{model="hy4-flash",effort="low"}]',
             '[profiles]\nresearch=[{model="gemini-4-neon-high",effort="low"}]',
             '[profiles]\nworker-web=[{model="gpt-6-astra"}]',
