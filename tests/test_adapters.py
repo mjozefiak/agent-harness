@@ -80,7 +80,7 @@ class AdapterTests(IsolatedTest):
             self.build("opencode", "go", "deepseek-v4.1-flash")
 
     def test_opencode_explicit_registered_go_model(self):
-        (self.root / "ah-local.toml").write_text('[accounts.go]\nclients=["claude-go","opencode"]\n')
+        self.local_toml.write_text('[accounts.go]\nclients=["claude-go","opencode"]\n')
         cmd = self.build("opencode", "go", "deepseek-v4.1-flash")
         self.assertEqual(cmd.argv, ["/opt/homebrew/bin/opencode", "mini", "-m", "opencode-go/deepseek-v4.1-flash",
                                     "--prompt", "Start me"])
@@ -114,7 +114,7 @@ class AdapterTests(IsolatedTest):
     def test_accounts_that_must_be_isolated_refuse_an_empty_config_dir(self):
         for account, client, model in (("anthropic-company", "claude", "claude-sonnet-5-5"),
                                        ("go", "claude-go", "deepseek-v4.1-flash")):
-            (self.root / "ah-local.toml").write_text(f'[accounts.{account}]\nclaude_config_dir=""\n')
+            self.local_toml.write_text(f'[accounts.{account}]\nclaude_config_dir=""\n')
             with self.subTest(account=account), self.assertRaisesRegex(ValueError, "claude_config_dir"):
                 self.build(client, account, model)
 

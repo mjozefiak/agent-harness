@@ -18,12 +18,15 @@ python3 -m unittest discover -s tests   # optional; uses temporary state directo
 ```
 
 `AH_STATE_DIR` (default `~/.lintel-agents`) holds `state.db`, `ledger.jsonl`,
-`accounts.json`, the lock files and an optional `ah-local.toml`. A `STOP` file
-there blocks every start. Keep credentials out of all configuration.
+`accounts.json`, the lock files, `inbox/` (one directory per Codex attempt), `private/`
+(launch manifests) and `trash/` (cleaned-up worktrees). A `STOP` file there blocks every
+start. Local overrides live outside it, in `~/.config/agent-harness/local.toml`
+(`AH_CONFIG_DIR` changes the directory); an old `ah-local.toml` in the state directory is moved
+there on first use, with a warning. Keep credentials out of all configuration.
 
 ## 2. Configuration
 
-Defaults live in `config/*.toml`; `ah-local.toml` is merged on top (tables merge,
+Defaults live in `config/*.toml`; `local.toml` is merged on top (tables merge,
 arrays replace). Account switches and owner confirmations in `accounts.json` win
 over both, and billing rules cannot be overridden.
 
@@ -39,15 +42,16 @@ ah config validate
   to `ah` in `AH_BIN` and the prompt. `ah` itself runs `hc` and `agy` by the same
   paths (one helper, `config.client_path`), so it works under launchd's bare `PATH`;
   a launch refuses to record anything when the configured `hc`, `ah` or agent client
-  is not executable. Override any of them in `ah-local.toml` for nonstandard installations.
+  is not an executable file. Override any of them in `local.toml` for nonstandard installations.
 - `[commit.coauthors]` in `providers.toml`: the `Co-Authored-By` trailer `ah commit` adds, by
   the attempt's canonical model ID. Only the Claude models ship with one; add the others in
-  `ah-local.toml` (`"gpt-6.2-sol" = "Codex <address>"`). A model without an entry gets no trailer.
+  `local.toml` (`"gpt-6.2-sol" = "Codex <address>"`). A model without an entry gets no trailer
+  (and, for Codex and Gemini, no warning).
 - `[policy]` keys worth knowing: `pace_burst` (1.5), `pace_relax_hours` (12),
   `pace_timezone` (Europe/Warsaw), `codex_stale_margin` (5 points per 24 h),
   `confirmation_valid_days` (30), `peak_lookahead_minutes` (30),
   `disk_min_free_gb` (25), `notify_blocking_per_day` (3),
-  `reported_terminal_grace_seconds` (86400).
+  `reported_terminal_grace_seconds` (86400), `trash_retention_days` (7).
 - A corrupt `accounts.json` stops every start with a readable message
   (`accounts.json is unreadable (...)`) until it is fixed or restored.
 
@@ -145,9 +149,12 @@ second launch of the same ticket is refused while the intent is live. Both
 commands can restore a missing start in the ledger without duplicating it. The
 guarded "trust this folder" answer happens after the dispatch lock is released.
 
-Every mode can report: Codex gets `--add-dir` for `$AH_STATE_DIR` and the report
-directory (by default the `reports/` sibling of the briefs directory), Claude
-research gets Bash and Write, agy research skips prompts. "Read-only" for
+Every mode can report. Codex gets `--add-dir` for the report directory (by default the
+`reports/` sibling of the briefs directory) and for its own `$AH_STATE_DIR/inbox/<attempt>/`,
+and nothing else of the state directory; `ah launch` refuses a writable directory that would
+contain the database, locks, manifests or configuration. Claude
+research gets Bash and Write, agy research skips prompts. `--model` accepts an alias
+(`sonnet`) or a full ID (`claude-sonnet-5-5`). "Read-only" for
 research is a brief rule, not a sandbox. `claude-go` and `anthropic-company`
 refuse to start without their own `claude_config_dir`.
 
@@ -166,7 +173,11 @@ ah lock qa --repo lintel --timeout 0 -- ./run-qa
 ah lock build --repo lintel -- swift build
 ```
 
-Inside an agent omit the attempt: `AH_ATTEMPT_ID` is used. `ah done` writes the
+Inside an agent omit the attempt: `AH_ATTEMPT_ID` is used. A sandboxed Codex agent
+(`AH_SANDBOXED=1`) cannot write `state.db`, so its `ah done` only leaves
+`inbox/<id>/done.json`; `ah wait` (on every poll), `ah reap` and `ah commit` record it first,
+check it against the launch manifest and the report directory, and tell the parent terminal.
+For everyone else `ah done` writes the
 report, releases the reservation, reads a fresh meter for **that attempt's account
 only**, closes its own finished terminal and tells the parent terminal. It is
 also accepted for an attempt still in `intent`. An unreachable parent leaves a
@@ -187,13 +198,18 @@ touches worktrees registered in `state.db` and terminals carrying its own label
 and attempt: pushed, clean, inactive, merged (ancestry or exact merged-PR tip).
 Foreign terminals that vanish during planning are not errors. Submodules: the
 checkout must be clean, pushed and without stash, otherwise the worktree is left
-with a reason. The check covers all references, including local tags in
-nested and deinitialized repositories. No archives are kept in `.git`. Disk only watches the volume of
+with a reason. The check covers all references and reflogs, including local tags in
+nested and deinitialized repositories.
+
+**Reap never deletes a worktree.** `--apply` moves it, with its Git directory and submodule
+repositories, to `$AH_STATE_DIR/trash/<date>/<name>/` (`tree/`, `gitdir/`, `trash.json`) and
+purges a trash folder only after `trash_retention_days` (7). To restore one, move `tree` and
+`gitdir` back to the paths in `trash.json` and run `git worktree repair <path>`. Disk only watches the volume of
 the state directory and removes untracked `.build/` caches below the threshold.
 
 `ah reap --apply` and `ah disk --apply` read `hc` anew for every worktree or cache they
-remove, after the slow lookups (merged-PR query, submodule clearing) and right before the
-deletion; nothing is carried over from an earlier item.
+move, after the slow lookups (merged-PR query) and right before the move; nothing is
+carried over from an earlier item.
 
 ### Committing for a sandboxed agent
 
@@ -208,13 +224,18 @@ ah commit [ATTEMPT_ID_OR_NAME] -m "feat: the thing" [--push]
 
 It needs an attempt that has reported or ended (not `intent`/`launched`/`running`) and no other
 live attempt in that worktree. It proves the worktree belongs to the attempt's run, is a
-registered unlocked worktree of a configured checkout on its own branch, and that its `.git`
-file still points into that checkout. Then, with hooks disabled (`core.hooksPath=/dev/null`,
-`--no-verify`): `git add -A`, `git commit` with the repository's own `user.name`/`user.email` and the
-model's `Co-Authored-By` trailer. With nothing to commit it says so and succeeds. `--push` runs
-`git push --set-upstream origin HEAD:refs/heads/<branch>` (never forced) with the repository's
-`gh_config_dir` account: the token comes from `gh auth token` in that directory and goes only into
-the push environment; ambient `GH_TOKEN`/`GITHUB_TOKEN` are dropped. The result is one JSON line
+registered unlocked worktree of a configured checkout on its own branch, and that the database,
+the launch manifest (`private/attempts/<id>.json`, written by `ah launch`) and Git agree on it:
+`.git` points to the worktree's own Git directory, which points back, HEAD is on the manifest's
+branch and descends from the launch commit. The whole commit runs under the dispatch lock, so a
+launch cannot start in the worktree meanwhile. Hooks are disabled for every git command, push
+included (`core.hooksPath=/dev/null`, `--no-verify`): `git add -A`, `git commit` with the
+repository's own `user.name`/`user.email` and the model's `Co-Authored-By` trailer (a missing
+entry warns only for Claude models). With nothing to commit it says so and succeeds. `--push`
+needs the repository's `gh_config_dir` account (no token: refused before anything is
+committed) and pushes the pinned commit SHA as `<sha>:refs/heads/<branch>` (never forced, no
+tags, other credential helpers cleared); the token comes from `gh auth token` in that directory
+and goes only into the push environment. The result is one JSON line
 (`commit`, `committed`, `pushed`, `trailer`); a git failure is reported without git's output.
 
 `ah notify digest` prints queued notices as JSON; `--ack` marks what it printed

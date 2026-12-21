@@ -1,7 +1,7 @@
 # Agent executables are started by absolute path, never resolved through the caller's PATH.
 # claude-go uses the claude executable with the Go config directory.
 [clients]
-# ah defaults to bin/ah in the running harness. Override with an absolute path in ah-local.toml.
+# ah defaults to bin/ah in the running harness. Override with an absolute path in ~/.config/agent-harness/local.toml.
 hc = "~/.local/bin/hc"
 claude = "~/.local/bin/claude"
 codex = "~/.local/bin/codex"
@@ -54,7 +54,7 @@ meter = "agy_usage"
 billing = { useG1Credits = false, forbidden_env = ["GEMINI_API_KEY"] }
 
 # `ah commit` adds the Co-Authored-By trailer for the attempt's model, keyed by canonical model ID.
-# A model without an entry gets no trailer; add one in ah-local.toml, for example
+# A model without an entry gets no trailer; add one in ~/.config/agent-harness/local.toml, for example
 #   [commit.coauthors]
 #   "gpt-6.2-sol" = "Codex <noreply@example.com>"
 [commit.coauthors]

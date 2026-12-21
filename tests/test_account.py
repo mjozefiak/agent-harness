@@ -39,7 +39,7 @@ class AccountTests(IsolatedTest):
         marker = self.root / "DISABLE-anthropic-company.off-2026-12-09"
         marker.write_text("legacy marker\n")
         # Even if ah-local.toml tried to enable it, legacy marker keeps it off until explicit accounts.json toggle.
-        (self.root / "ah-local.toml").write_text("[accounts.anthropic-company]\nenabled = true\n")
+        self.local_toml.write_text("[accounts.anthropic-company]\nenabled = true\n")
         self.assertFalse(account.is_enabled("anthropic-company"))
         st = account.status("stage24", guard=False)
         self.assertEqual(st["source"], "legacy_marker")

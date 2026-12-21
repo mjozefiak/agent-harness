@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 
 from ah import config, models
@@ -28,13 +30,13 @@ class ConfigTests(IsolatedTest):
             self.assertFalse([r for r in routes if "fable" in r["model"]], profile)
 
     def test_fable_guard_cannot_be_removed_by_an_override(self):
-        (self.root / "ah-local.toml").write_text(
+        self.local_toml.write_text(
             '[models."claude-fable-5-2"]\nrequired_window="week"\nrequires_included_plan=false\n')
         with self.assertRaisesRegex(config.ConfigError, "fable sublimit"):
             config.load()
 
     def test_override(self):
-        (self.root / "ah-local.toml").write_text(
+        self.local_toml.write_text(
             '[accounts.go]\nenabled=false\n[policy]\nretries_per_ticket=1\n'
             '[profiles]\nworker-web=[{model="gpt-6.3-astra"}]\n')
         cfg = config.load()
@@ -46,7 +48,7 @@ class ConfigTests(IsolatedTest):
 
     def test_account_overlay_is_read_only_and_takes_precedence(self):
         path = self.root / "accounts.json"
-        local = self.root / "ah-local.toml"
+        local = self.local_toml
         local.write_text("[accounts.go]\nenabled=false\n")
         self.assertFalse(config.load()["accounts"]["go"]["enabled"])
         self.assertFalse(path.exists())
@@ -115,7 +117,7 @@ class ConfigTests(IsolatedTest):
             "anthropic": {"5h": 5, "week": 1}, "codex": {"5h": 10, "week": 2},
             "google": {"5h": 15, "week": 4}, "go": {"5h": 5, "week": 2, "month": 1}})
         self.assertEqual(cfg["budget"]["profile_factor"].get("review", 1), 1)
-        (self.root / "ah-local.toml").write_text(
+        self.local_toml.write_text(
             "[policy]\npace_burst=2.5\npace_relax_hours=0\nretry_budget_per_ticket=0\n"
             "[budget.profile_factor]\nreview=1.5\n[budget.default_reservation.go]\nweek=0.5")
         cfg = config.load()
@@ -150,5 +152,45 @@ class ConfigTests(IsolatedTest):
             '[accounts.codex-plus.billing]\nhas_credits=0', '[invalid',
         ):
             with self.subTest(patch=patch), self.assertRaises(config.ConfigError):
-                (self.root / "ah-local.toml").write_text(patch)
+                self.local_toml.write_text(patch)
                 config.load()
+
+
+class LocalConfigLocationTests(IsolatedTest):
+    """Overrides are read only from the owner's config directory, never from the state directory."""
+
+    def legacy(self, text='[policy]\nreview_rounds_max = 2\n'):
+        path = self.root / "ah-local.toml"
+        path.write_text(text)
+        return path
+
+    def test_a_legacy_file_in_the_state_directory_is_migrated_once_with_a_warning(self):
+        self.local_toml.unlink(missing_ok=True)
+        legacy = self.legacy()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(config.load()["policy"]["review_rounds_max"], 2)
+        self.assertIn("moved", err.getvalue())
+        self.assertEqual(self.local_toml.read_text(), '[policy]\nreview_rounds_max = 2\n')
+        self.assertEqual(oct(self.local_toml.stat().st_mode & 0o777), "0o600")
+        self.assertFalse(legacy.exists())
+        self.assertTrue(legacy.with_name("ah-local.toml.migrated").is_file())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(config.load()["policy"]["review_rounds_max"], 2)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_a_legacy_file_never_overrides_the_owners_file(self):
+        self.local_toml.write_text("[policy]\nreview_rounds_max = 1\n")
+        self.legacy('[policy]\nreview_rounds_max = 3\n')
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(config.load()["policy"]["review_rounds_max"], 1)
+        self.assertIn("ignoring", err.getvalue())
+        self.assertEqual(self.local_toml.read_text(), "[policy]\nreview_rounds_max = 1\n")
+
+    def test_the_trash_retention_must_be_a_positive_number_of_days(self):
+        self.assertEqual(config.load()["policy"]["trash_retention_days"], 7)
+        self.local_toml.write_text("[policy]\ntrash_retention_days = 0\n")
+        with self.assertRaisesRegex(config.ConfigError, "trash_retention_days"):
+            config.load()

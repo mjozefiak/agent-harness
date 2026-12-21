@@ -6,7 +6,7 @@ import shutil
 import sqlite3
 import subprocess
 from contextlib import closing, contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config, locks, paths, state, worktree
@@ -14,6 +14,7 @@ from .wait import HcError, Terminals, hc, is_address
 
 _WORKTREE = "remove-worktree"
 _TERMINAL = "close-terminal"
+_PURGE = "purge-trash"
 _STATUS = ("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
 
 
@@ -48,7 +49,7 @@ def _attempts(attempt_id=None):
     with _read_state() as db:
         if db is None:
             return []
-        rows = db.execute("""SELECT attempt_id, run_id, name, cwd, status, t_end, terminal FROM attempts
+        rows = db.execute("""SELECT attempt_id, run_id, name, cwd, worktree, status, t_end, terminal FROM attempts
                              WHERE (? IS NULL OR attempt_id=?) ORDER BY t_intent""",
                           (attempt_id, attempt_id))
         return [dict(row) for row in rows]
@@ -149,7 +150,8 @@ def _inactive(path, view):
 
 def _no_pending_attempt(path):
     if any(row["status"] in ("intent", "launched", "running")
-           and Path(row["cwd"]).resolve().is_relative_to(path) for row in _attempts()):
+           and any(place and Path(place).resolve().is_relative_to(path) for place in (row["cwd"], row["worktree"]))
+           for row in _attempts()):
         raise Unsafe("worktree has an active attempt")
 
 
@@ -226,8 +228,11 @@ def plan() -> list[dict]:
     trees = owned_worktrees()
     grace = cfg["policy"]["reported_terminal_grace_seconds"]
     attempts = [(row, reason) for row in _attempts() if (reason := _terminal_reason(row, grace))]
+    days = cfg["policy"]["trash_retention_days"]
+    purges = [dict(action=_PURGE, path=str(entry), run_id=None, safe=True,
+                   reason=f"trashed more than {days} days ago") for entry in _expired_trash(days)]
     if not trees and not attempts:
-        return []
+        return purges
     view = Terminals()
     try:
         view.inventory()
@@ -251,7 +256,7 @@ def plan() -> list[dict]:
         except (OSError, ValueError, RuntimeError) as exc:
             item.update(safe=False, reason=str(exc))
         items.append(item)
-    return items
+    return items + purges
 
 
 def _close(item, grace):
@@ -290,8 +295,10 @@ def _check_refs(path, *prefix):
 
     # The trailing `--` is required: a repository root always has a `HEAD` file, and with
     # `--work-tree=.` Git refuses an argument that is both a revision and a path (exit 128).
+    # `--reflog` counts a commit that only a reflog still reaches, such as one made on a detached
+    # HEAD before `submodule update` checked out the pinned commit again.
     if (not git("remote").stdout.strip()
-            or git("rev-list", "--max-count=1", "HEAD", "--all", "--not", "--remotes", "--").stdout
+            or git("rev-list", "--max-count=1", "HEAD", "--all", "--reflog", "--not", "--remotes", "--").stdout
             or git("rev-parse", "--verify", "--quiet", "refs/stash", allowed=(0, 1)).returncode == 0):
         raise Unsafe("submodule has unpushed commits or a stash")
 
@@ -365,54 +372,102 @@ def _submodules(path, checkout):
     return git_dir, _check_checkouts(path)
 
 
-def _worktree_local_submodule_config(path, git_dir):
-    """True when every submodule setting lives in this worktree's own config file."""
-    output = _git(path, "config", "--show-origin", "--name-only", "--get-regexp",
-                  r"^submodule\..*\.", allowed=(0, 1)).stdout
-    origins = {line.split("\t", 1)[0] for line in output.splitlines() if line}
-    return bool(origins) and origins <= {f"file:{git_dir / 'config.worktree'}"}
+def _trash_name(path, settings):
+    base = Path(settings["worktree_base"]).expanduser().resolve()
+    return "__".join(path.relative_to(base).parts)
 
 
-def _clear_submodules(path, git_dir, children):
-    """Remove the submodule checkouts and repositories that block `git worktree remove`.
+def _to_trash(path, git_dir, checkout, row, settings):
+    """Move the worktree, its Git directory (with every submodule repository in it) out of the way.
 
-    A submodule that is clean and fully pushed loses nothing: the remote keeps it.
-    Nothing is archived. `deinit` is used only when it cannot edit the config shared
-    with the protected checkout; otherwise the checkouts are deleted in place.
-    """
-    modules = git_dir / "modules"
-    if children and _worktree_local_submodule_config(path, git_dir) and all((c / ".git").is_file() for c in children):
-        _git(path, "submodule", "deinit", "--all", mutating=True)
-    else:
-        for child in children:
-            if child.is_symlink() or not child.is_dir():
-                raise Unsafe("submodule checkout changed")
-            shutil.rmtree(child)
-            child.mkdir()
-    if os.path.lexists(modules):
-        shutil.rmtree(modules)
+    Nothing is deleted: `<state dir>/trash/<date>/<name>/{tree,gitdir,trash.json}` keeps it all
+    until `trash_retention_days` have passed. Without its administrative directory the
+    checkout no longer lists the worktree, so no `git worktree prune` is needed (and none is
+    run: it would also drop the registrations of unrelated worktrees that are merely unmounted).
+    Putting `gitdir` back where `trash.json` says and running `git worktree repair` restores it."""
+    day = state.now()[:10]
+    target = paths.trash() / day / _trash_name(path, settings)
+    suffix = 1
+    while os.path.lexists(target):
+        suffix += 1
+        target = target.with_name(f"{target.name}-{suffix}")
+    target.mkdir(mode=0o700, parents=True)
+    moved = []
+    try:
+        for source, destination in ((path, target / "tree"), (git_dir, target / "gitdir")):
+            os.rename(source, destination)
+            moved.append((source, destination))
+        (target / "trash.json").write_text(json.dumps(dict(
+            trashed=state.now(), repo=row["repo"], run_id=row["run_id"], branch=row["branch"],
+            worktree=str(path), gitdir=str(git_dir), checkout=str(checkout),
+            restore="move tree and gitdir back, then `git worktree repair`")), encoding="utf-8")
+    except OSError as exc:
+        for source, destination in reversed(moved):
+            try:
+                os.rename(destination, source)
+            except OSError:
+                pass
+        try:
+            target.rmdir()
+        except OSError:
+            pass
+        raise Unsafe(f"cannot move the worktree to the trash ({exc.strerror}); it stays where it is") from None
+    return target
 
 
 def _remove(item, repos):
     """Each worktree gets its own hc snapshots, both taken after the slow lookups: a snapshot
     kept from an earlier worktree or from before a network call would not show a terminal
-    that entered this one since."""
+    that entered this one since. Whatever appears in the worktree meanwhile is moved with it."""
     rows = owned_worktrees(item["path"], item["run_id"])
     if len(rows) != 1:
         raise Unsafe("worktree ownership changed")
     row = rows[0]
-    path, checkout, reason, (git_dir, children) = _tree_checks(row, repos, Terminals())
+    _tree_checks(row, repos, Terminals())
+    _no_pending_attempt(Path(row["path"]))
+    # The last look at hc is the end of these checks: only a state read separates it from the move.
+    path, checkout, reason, (git_dir, _) = _tree_checks(row, repos, Terminals())
     _no_pending_attempt(path)
-    _clear_submodules(path, git_dir, children)
-    # The last look at hc is the end of these checks: only a state read separates it from the removal.
-    _, _, reason, _ = _tree_checks(row, repos, Terminals())
-    _no_pending_attempt(path)
-    _git(checkout, "worktree", "remove", "--", str(path), mutating=True)
+    _to_trash(path, git_dir, checkout, row, repos[row["repo"]])
     with state.transaction() as db:
         db.execute("""UPDATE worktrees SET removed=?
                       WHERE path=? AND run_id=? AND removed IS NULL""",
                    (state.now(), str(path), row["run_id"]))
     return reason
+
+
+def _expired_trash(days):
+    root = paths.trash()
+    if root.is_symlink() or not root.is_dir():
+        return []
+    cutoff = datetime.now(timezone.utc).date() - timedelta(days=days)
+    expired = []
+    for folder in sorted(root.iterdir()):
+        try:
+            trashed = date.fromisoformat(folder.name)
+        except ValueError:
+            continue  # not ours
+        if folder.is_symlink() or not folder.is_dir() or trashed > cutoff:
+            continue
+        expired.extend(sorted(folder.iterdir()))
+    return expired
+
+
+def _purge(item, days):
+    """The only place anything is deleted: trash older than the retention, nothing else."""
+    entry = Path(item["path"])
+    root = paths.trash().resolve()
+    if entry.parent.parent != root or entry not in _expired_trash(days):
+        raise Unsafe("not expired trash")
+    if entry.is_symlink() or not entry.is_dir():
+        entry.unlink()
+    else:
+        shutil.rmtree(entry)
+    try:
+        entry.parent.rmdir()
+    except OSError:
+        pass
+    return f"trashed more than {days} days ago"
 
 
 def apply(plan: list[dict]) -> list[dict]:
@@ -428,6 +483,8 @@ def apply(plan: list[dict]) -> list[dict]:
                     elif item["action"] == _WORKTREE:
                         with worktree.dispatch_lock():
                             reason = _remove(item, cfg["repos"])
+                    elif item["action"] == _PURGE:
+                        reason = _purge(item, cfg["policy"]["trash_retention_days"])
                     else:
                         raise Unsafe("unknown cleanup action")
                     result.update(result="applied", reason=reason)
@@ -440,6 +497,8 @@ def apply(plan: list[dict]) -> list[dict]:
 
 
 def _handle(args):
+    from . import inbox  # inbox -> manifest -> reap: imported late
+    inbox.ingest_quietly()  # a sandboxed agent's report only exists in its inbox until now
     items = plan()
     if args.apply:
         items = apply(items)

@@ -7,7 +7,7 @@ import subprocess
 from dataclasses import dataclass
 from unittest.mock import patch
 
-from ah import cli, config, launch, ledger, paths, state
+from ah import cli, config, launch, ledger, manifest, paths, state
 from support import IsolatedTest
 
 
@@ -113,12 +113,69 @@ class LaunchTests(IsolatedTest):
             self.start()
         (self.home / ".local/bin/hc").write_text("#!/bin/sh\n")
         (self.home / ".local/bin/hc").chmod(0o755)
-        (self.root / "ah-local.toml").write_text(f'[clients]\nah = "{self.root}/missing/ah"\n')
+        self.local_toml.write_text(f'[clients]\nah = "{self.root}/missing/ah"\n')
         with self.assertRaisesRegex(launch.LaunchError, "ah executable not found"):
             self.start()
         self.assertEqual(state.attempts(), [])
         self.assertEqual(state.active_reservations("anthropic", "anthropic-private"), [])
         self.hc.assert_not_called()
+
+    def test_a_directory_is_not_an_executable_client(self):
+        (self.home / ".local/bin/hc").unlink()
+        (self.home / ".local/bin/hc").mkdir()
+        with self.assertRaisesRegex(launch.LaunchError, "hc executable not found"):
+            self.start()
+        self.assertEqual(state.attempts(), [])
+        self.hc.assert_not_called()
+
+    def test_every_attempt_gets_a_private_manifest_before_the_agent_exists(self):
+        attempt_id = self.start()
+        record = manifest.load(attempt_id)
+        self.assertEqual((record["model"], record["client"], record["cwd"], record["worktree"]),
+                         ("claude-haiku-5-5", "claude", str(self.cwd), None))
+        self.assertEqual(oct(manifest.path(attempt_id).stat().st_mode & 0o777), "0o600")
+        self.assertFalse((paths.inbox() / attempt_id).exists())  # only a sandboxed client gets an inbox
+        manifest.path(attempt_id).chmod(0o666)
+        with self.assertRaisesRegex(ValueError, "not trustworthy"):
+            manifest.load(attempt_id)
+
+    def test_codex_runs_sandboxed_with_only_its_report_and_inbox_directories_writable(self):
+        reports = self.root / "briefs-root" / "reports"
+        reports.mkdir(parents=True)
+        brief = self.root / "briefs-root" / "briefs" / "b.md"
+        brief.parent.mkdir()
+        brief.write_text("x")
+        self.hc.side_effect = lambda argv, timeout=30: self.response(argv, {"terminal": {"address": "t1b"}})
+        attempt_id = launch.launch("review-extra", "cdx", brief, self.cwd,
+                                   {"model": "gpt-6.3-astra", "client": "codex", "est_points": {"5h": 1}})
+        command = self.hc.call_args_list[0].args[0]
+        dirs = [command[i + 1] for i, a in enumerate(command) if a == "--add-dir"]
+        inbox = paths.inbox() / attempt_id
+        self.assertEqual(sorted(dirs), sorted([str(reports), str(inbox)]))
+        self.assertIn("AH_SANDBOXED=1", command)
+        self.assertTrue(inbox.is_dir())
+        self.assertEqual(manifest.load(attempt_id)["report_dir"], str(reports))
+
+    def test_a_writable_directory_may_not_contain_harness_state_or_configuration(self):
+        for bad in (paths.state_dir(), paths.config_dir().parent, self.root):
+            with self.subTest(bad=str(bad)):
+                with self.assertRaisesRegex(launch.LaunchError, "would contain harness state"):
+                    launch._check_writable((bad,))
+        launch._check_writable((self.cwd, paths.inbox() / "a_0000000000000001"))
+
+    def test_the_full_model_id_and_its_alias_are_the_same_route(self):
+        cfg = config.load()
+        repo = cfg["repos"]["lintel"]
+        for role in ("impl", "qa", "research-code", "routine"):
+            seen = []
+            for model in ("sonnet", "claude-sonnet-5-5"):
+                route = next(launch._routes(cfg, repo, role, cfg["roles"][role], "n", self.brief, self.cwd,
+                                            {"model": model}, (), None, "a_0000000000000001"))
+                seen.append((route.model, route.account, route.client))
+            self.assertEqual(seen[0], seen[1], role)
+        with self.assertRaisesRegex(launch.LaunchError, "claude-sonnet-5-5.*for review.*claude-opus-5-5"):
+            next(launch._routes(cfg, repo, "review", "review", "n", self.brief, self.cwd,
+                                {"model": "claude-sonnet-5-5"}, (), None, "a_0000000000000001"))
 
     def test_definite_hc_failure_releases_reservation_and_sanitizes_error(self):
         self.hc.side_effect = [
@@ -239,7 +296,7 @@ class LaunchTests(IsolatedTest):
         self.check_budget.assert_not_called()
         self.hc.assert_not_called()
 
-    def test_codex_always_gets_the_state_and_report_directories(self):
+    def test_codex_gets_the_report_and_inbox_directories_but_never_the_state_directory(self):
         state_dir = self.root / "elsewhere" / "state"  # outside HOME, hence outside every checkout
         state_dir.mkdir(parents=True)
         self.enterContext(patch.dict(os.environ, AH_STATE_DIR=str(state_dir)))
@@ -256,8 +313,8 @@ class LaunchTests(IsolatedTest):
         self.assertEqual(rc, 0, err.getvalue())
         argv = shlex.split(out.getvalue())
         dirs = [argv[i + 1] for i, a in enumerate(argv) if a == "--add-dir"]
-        self.assertIn(str(paths.state_dir()), dirs)
-        self.assertIn(str(reports), dirs)
+        self.assertEqual(sorted(dirs), sorted([str(reports), str(paths.state_dir() / "inbox" / "DRY-RUN")]))
+        self.assertNotIn(str(paths.state_dir()), dirs)
 
     def test_fallback_does_not_confirm_other_blocked_prompts(self):
         self.hc.side_effect = [
@@ -309,7 +366,9 @@ class LaunchTests(IsolatedTest):
         with state.transaction() as db:
             db.execute("INSERT INTO worktrees(path,repo,branch,run_id,created) VALUES(?,?,?,?,?)",
                        (str(tree), "lintel", "task", owner, state.now()))
-        with patch.object(config, "load", return_value=cfg), patch.object(launch.worktree, "_git", return_value="ab123"):
+        identity = {"branch": "task", "gitdir": str(self.root / "gitdir"), "head": "ab123"}
+        with patch.object(config, "load", return_value=cfg), patch.object(launch.worktree, "_git", return_value="ab123"), \
+                patch.object(launch.manifest, "capture", return_value=identity):
             with self.assertRaisesRegex(launch.LaunchError, "run does not own"):
                 launch.launch("impl", "work", self.brief, tree, {"run_id": "different", "model": "sonnet"})
             attempt_id = launch.launch("impl", "work", self.brief, tree, {"model": "sonnet", "est_points": {"5h": 1}})
@@ -317,6 +376,9 @@ class LaunchTests(IsolatedTest):
                 launch.launch("fix", "another", self.brief, tree, {"model": "sonnet"})
         row = state.find_attempt(attempt_id)
         self.assertEqual((row["base_sha"], row["run_id"], row["worktree"]), ("ab123", owner, str(tree)))
+        record = manifest.load(attempt_id)
+        self.assertEqual((record["worktree"], record["branch"], record["gitdir"], record["head"], record["run_id"]),
+                         (str(tree), "task", identity["gitdir"], "ab123", owner))
 
     def test_dry_run_never_touches_state_trust_budget_ledger_or_hc(self):
         stdout = io.StringIO()
@@ -349,7 +411,7 @@ class LaunchTests(IsolatedTest):
             self.start(role="research", model="sonnet", client="claude", permission="bypassPermissions")
 
     def test_dry_run_uses_the_configured_account_switch(self):
-        (self.root / "ah-local.toml").write_text("[accounts.anthropic-private]\nenabled=false\n")
+        self.local_toml.write_text("[accounts.anthropic-private]\nenabled=false\n")
         with contextlib.redirect_stderr(io.StringIO()) as err:
             rc = cli.main(["launch", "--role", "routine", "--name", "agent", "--brief", str(self.brief),
                            "--cwd", str(self.cwd), "--model", "haiku", "--account", "anthropic-private",
@@ -362,11 +424,11 @@ class LaunchTests(IsolatedTest):
         repo = cfg["repos"]["lintel"]
         options = {"model": "deepseek-v4.1-flash", "client": "claude-go"}
         route = next(launch._routes(cfg, repo, "routine", "routine", "name", self.brief, self.cwd,
-                                   options, (), {"5h": 1}))
+                                   options, (), {"5h": 1}, "a_0000000000000001"))
         self.assertEqual(route.estimates, {"5h": 1})
         self.assertTrue(route.batch)
         route = next(launch._routes(cfg, repo, "impl", "worker-app", "name", self.brief, self.cwd,
-                                   {**options, "model": "glm-5.3"}, (), None))
+                                   {**options, "model": "glm-5.3"}, (), None, "a_0000000000000001"))
         self.assertIsNone(route.estimates)
         self.assertFalse(route.batch)
 

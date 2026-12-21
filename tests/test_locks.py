@@ -10,7 +10,7 @@ from support import IsolatedTest
 class LockTests(IsolatedTest):
     @patch("ah.locks.subprocess.run", return_value=subprocess.CompletedProcess([], 7))
     def test_repo_build_slots_and_child_return_code(self, run):
-        (self.root / "ah-local.toml").write_text("[repos.lintel]\nbuild_slots=2\n")
+        self.local_toml.write_text("[repos.lintel]\nbuild_slots=2\n")
         with locks.state_lock("build-1"):
             self.assertEqual(locks.run("build", "lintel", ["build-command"], 0), 7)
         self.assertTrue((self.root / "locks" / "build-2.lock").is_file())
@@ -46,7 +46,7 @@ class LockTests(IsolatedTest):
             locks.run("qa", "lintel", ["qa-command"], 0)
         run.assert_not_called()
         screen.reset_mock()
-        (self.root / "ah-local.toml").write_text("[repos.lintel.qa]\nrequire_unlocked_screen=false\n")
+        self.local_toml.write_text("[repos.lintel.qa]\nrequire_unlocked_screen=false\n")
         self.assertEqual(locks.run("qa", "lintel", ["qa-command"], 0), 0)
         screen.assert_not_called()
 

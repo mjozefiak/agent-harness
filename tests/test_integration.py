@@ -55,7 +55,7 @@ class Integration(HcTest):
             program.write_text("#!/bin/sh\n")
             program.chmod(0o755)
         # The default `clients.hc` (~/.local/bin/hc) is the fake: nothing is wired in through PATH.
-        (self.root / "ah-local.toml").unlink()
+        self.local_toml.unlink()
         (self.home / ".local/bin/hc").symlink_to(self.hc.dir / "hc")
         self.enterContext(patch.dict(os.environ, HOME=str(self.home), HC_TERMINAL_ID="t31p"))
         self.enterContext(patch.object(budget, "utc_now", side_effect=now))

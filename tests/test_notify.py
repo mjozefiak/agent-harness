@@ -8,7 +8,7 @@ from support import IsolatedTest
 class NotifyTests(IsolatedTest):
     @patch("ah.notify._desktop", return_value=True)
     def test_policy_cap_dedupe_and_digest(self, desktop):
-        (self.root / "ah-local.toml").write_text("[policy]\nnotify_blocking_per_day=1\n")
+        self.local_toml.write_text("[policy]\nnotify_blocking_per_day=1\n")
         self.assertTrue(notify.send("QA", "Review needed", "qa-1", True))
         self.assertFalse(notify.send("QA", "Duplicate", "qa-1", True))
         self.assertFalse(notify.send("QA", "Second blocker", "qa-2", True))

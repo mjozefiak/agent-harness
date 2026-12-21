@@ -1,10 +1,45 @@
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from multiprocessing import get_context
 from pathlib import Path
 from unittest.mock import patch
+
+# The developer's real `hc`, found before any test changes HOME or PATH. A test that reaches it
+# would message a live terminal (an orchestrator's, for instance).
+_TEMP = Path(tempfile.gettempdir()).resolve()
+_REAL_HC = {Path(os.path.realpath(os.path.expanduser("~/.local/bin/hc")))}
+if shutil.which("hc"):
+    _REAL_HC.add(Path(os.path.realpath(shutil.which("hc"))))
+_run, _popen = subprocess.run, subprocess.Popen
+
+
+def forbid_real_hc(argv):
+    """Raise when `argv` would start an `hc` that is not a stand-in living in a temporary directory."""
+    program = argv[0] if isinstance(argv, (list, tuple)) and argv else argv
+    if not isinstance(program, (str, os.PathLike)):
+        return
+    program = str(program)
+    resolved = shutil.which(program) if os.sep not in program else program
+    if resolved is None:
+        return
+    real = Path(os.path.realpath(resolved))
+    if real in _REAL_HC or (real.name == "hc" and real.exists() and not real.is_relative_to(_TEMP)):
+        raise AssertionError(f"a test tried to run the real hc: {real}")
+
+
+def _guarded_run(argv, *args, **kwargs):
+    forbid_real_hc(argv)
+    return _run(argv, *args, **kwargs)
+
+
+class _GuardedPopen(_popen):
+    def __init__(self, argv, *args, **kwargs):
+        forbid_real_hc(argv)
+        super().__init__(argv, *args, **kwargs)
 
 
 class IsolatedTest(unittest.TestCase):
@@ -12,9 +47,15 @@ class IsolatedTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        env = patch.dict(os.environ, AH_STATE_DIR=str(self.root))
-        env.start()
-        self.addCleanup(env.stop)
+        # Nothing of the caller's session (HC_TERMINAL_ID, HC_SOCKET, AH_ATTEMPT_ID, ...) may leak
+        # into a test: it would address live terminals. A test sets what it needs itself.
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("HC_", "AH_"))}
+        env.update(AH_STATE_DIR=str(self.root), AH_CONFIG_DIR=str(self.root / "agent-harness-config"))
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        self.enterContext(patch.object(subprocess, "run", _guarded_run))
+        self.enterContext(patch.object(subprocess, "Popen", _GuardedPopen))
+        self.local_toml = self.root / "agent-harness-config" / "local.toml"
+        self.local_toml.parent.mkdir(mode=0o700)
 
     def race(self, worker):
         ctx = get_context("spawn")
@@ -255,4 +296,4 @@ class HcTest(IsolatedTest):
         self.local_config()
 
     def local_config(self, text=""):
-        (self.root / "ah-local.toml").write_text(f'{text}\n[clients]\nhc = "{self.hc.dir / "hc"}"\n')
+        self.local_toml.write_text(f'{text}\n[clients]\nhc = "{self.hc.dir / "hc"}"\n')

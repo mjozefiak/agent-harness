@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from io import StringIO
 from pathlib import Path
 
-from . import adapters, budget, config, ledger, models, paths, state, worktree
+from . import adapters, budget, config, ledger, manifest, models, paths, state, worktree
 from .adapters import trust
 
 _OVERRIDES = {
@@ -101,6 +101,16 @@ def _validate(cfg, role, name, brief, cwd, overrides):
     return profile, parent or None, add_dirs, estimates
 
 
+def _check_writable(directories):
+    """No directory a sandboxed agent may write can contain what `ah` trusts: the database, the
+    ledger, the locks, launch manifests, the trash or any configuration file."""
+    for directory in directories:
+        for item in paths.protected_files():
+            if worktree.contains(directory, item):
+                raise LaunchError(f"writable directory {directory} would contain harness state or "
+                                  "configuration; choose a narrower --report-dir, --add-dir or --cwd")
+
+
 def _check_stop():
     if any(os.path.lexists(root / "STOP") for root in {paths.state_dir(), Path.home() / ".lintel-agents"}):
         raise LaunchError("STOP is present")
@@ -115,7 +125,7 @@ def _agent_path(cfg, repo):
     return os.pathsep.join(dict.fromkeys(map(str, directories)))
 
 
-def _routes(cfg, repo, role, profile, name, brief, cwd, overrides, add_dirs, estimates):
+def _routes(cfg, repo, role, profile, name, brief, cwd, overrides, add_dirs, estimates, attempt_id):
     explicit_model = overrides.get("model")
     override_effort = overrides.get("effort")
     choices = models.routes(cfg, role)
@@ -126,7 +136,11 @@ def _routes(cfg, repo, role, profile, name, brief, cwd, overrides, add_dirs, est
             raise LaunchError("model suffix and --effort cannot be combined")
         entry = cfg["models"].get(model)
         if not entry or profile not in entry["roles"] or entry.get("dominated"):
-            raise LaunchError("model is not allowed for this role")
+            allowed = sorted(name for name, item in cfg["models"].items()
+                             if profile in item["roles"] and not item.get("dominated")
+                             and not item.get("escalation_only"))
+            raise LaunchError(f"model is not allowed for this role: {explicit_model} (as {model}) "
+                              f"for {role}; allowed aliases or IDs: " + ", ".join(allowed))
         if entry.get("escalation_only") and not overrides.get("escalation"):
             raise LaunchError("model requires explicit escalation")
         normal = next((choice for choice in choices if choice["model"] == model), {})
@@ -160,7 +174,7 @@ def _routes(cfg, repo, role, profile, name, brief, cwd, overrides, add_dirs, est
                     continue
                 try:
                     spec = _spec(cfg, client, model, effort, embedded_effort, profile, account,
-                                 name, brief, cwd, overrides, add_dirs)
+                                 name, brief, cwd, overrides, add_dirs, attempt_id)
                     command = adapters.get(client, cfg=cfg).build(spec)
                 except ValueError as exc:
                     last_error = str(exc)
@@ -184,7 +198,8 @@ def _report_dir(brief, overrides):
     return sibling.resolve() if sibling.is_dir() else brief.parent
 
 
-def _spec(cfg, client, model, effort, embedded_effort, profile, account, name, brief, cwd, overrides, add_dirs):
+def _spec(cfg, client, model, effort, embedded_effort, profile, account, name, brief, cwd, overrides, add_dirs,
+          attempt_id):
     sandbox = overrides.get("sandbox")
     permission = overrides.get("permission")
     if profile == "research":
@@ -204,11 +219,13 @@ def _spec(cfg, client, model, effort, embedded_effort, profile, account, name, b
         else:
             raise LaunchError("client has no research route")
     if client == "codex":
-        # The sandbox must let the agent write its report and the state `ah done` updates.
-        needed = (paths.state_dir(), _report_dir(brief, overrides))
+        # The sandbox lets the agent write its report and its own inbox (where `ah done` leaves
+        # the report), never the state directory: `ah` itself records what the inbox holds.
+        needed = (_report_dir(brief, overrides), paths.inbox() / attempt_id)
         if any(worktree.protected(cfg, path, include_parents=True) for path in needed):
-            raise LaunchError("state or report directory overlaps a protected checkout")
+            raise LaunchError("inbox or report directory overlaps a protected checkout")
         add_dirs = tuple(dict.fromkeys((*add_dirs, *needed)))
+        _check_writable((cwd, *add_dirs) if sandbox != "read-only" else add_dirs)
     if client == "agy" and embedded_effort:
         model, effort = f"{model}-{embedded_effort}", None
 
@@ -417,7 +434,8 @@ def _client_version(command):
     return version[0] if version else None
 
 
-def _start(route, role, profile, name, brief, cwd, repo, owner, run_id, task_id, parent, decision):
+def _start(route, role, profile, name, brief, cwd, repo, owner, run_id, task_id, parent, decision,
+           *, settings, report_dir, attempt_id):
     """Record the intent, start the terminal and note the launch. Returns (attempt, terminal, trusted).
 
     The guarded trust prompt (a screen wait of up to ~35 s) is answered by the caller after
@@ -425,15 +443,25 @@ def _start(route, role, profile, name, brief, cwd, repo, owner, run_id, task_id,
     """
     _check_stop()
     # Nothing is recorded for a launch that could not start or could not report back.
+    # A directory passes X_OK too (it can be entered), so the path must also be a file.
     for tool, executable in (("hc", config.client_path("hc")), ("ah", config.client_path("ah")),
                              (route.client, route.command.argv[0])):
-        if not os.access(executable, os.X_OK):
+        if not (os.path.isfile(executable) and os.access(executable, os.X_OK)):
             raise LaunchError(f"{tool} executable not found: {executable}")
     base_sha = None
     root = Path(owner["path"]) if owner else next(
         (directory for directory in (cwd, *cwd.parents) if (directory / ".git").exists()), None)
     if root is not None:
         base_sha = worktree._git(root, ["rev-parse", "--verify", "HEAD"], "read worktree HEAD")
+    identity = {}
+    if owner:
+        checkout = Path(settings["checkout"]).expanduser().resolve()
+        try:
+            identity = manifest.capture(Path(owner["path"]), checkout)
+        except (ValueError, OSError) as exc:
+            raise LaunchError(f"cannot record the worktree's Git identity: {exc}") from None
+        if identity["branch"] != owner["branch"].removeprefix("refs/heads/"):
+            raise LaunchError("worktree is not on the branch it was registered with")
     try:
         trusted = trust.prepare(route.client, cwd, route.command.env)
     except OSError:
@@ -444,8 +472,20 @@ def _start(route, role, profile, name, brief, cwd, repo, owner, run_id, task_id,
         account=route.account, client=route.client, model=route.model, effort=route.effort,
         cwd=str(cwd), run_id=run_id, worktree=owner["path"] if owner else None, base_sha=base_sha,
         brief=str(brief), parent_terminal=parent, meter_before=decision.meter_before,
-        reservation=decision.reservation,
+        reservation=decision.reservation, attempt_id=attempt_id,
     )
+    try:
+        # Written by `ah` alone, before the agent exists, where the agent cannot write.
+        manifest.write(attempt_id, run_id=state.find_attempt(attempt_id)["run_id"], repo=repo,
+                       name=name, model=route.model, client=route.client, cwd=cwd,
+                       worktree=owner["path"] if owner else None, branch=identity.get("branch"),
+                       gitdir=identity.get("gitdir"), head=identity.get("head"),
+                       checkout=Path(settings["checkout"]).expanduser().resolve(), report_dir=report_dir)
+        if route.client == "codex":
+            (paths.inbox() / attempt_id).mkdir(mode=0o700, parents=True)
+    except (ValueError, OSError, sqlite3.Error):
+        state.mark_status(attempt_id, "failed", outcome="failed")
+        raise LaunchError(f"could not prepare the launch manifest or inbox for {attempt_id}") from None
     terminal, failed = _spawn(_hc_argv(route, role, name, parent, attempt_id), attempt_id)
     try:
         if terminal is None and not failed:
@@ -481,7 +521,10 @@ def launch(role: str, name: str, brief: Path, cwd: Path, overrides: dict) -> str
                                       qa_lock=qa_lock, build_slots=settings["build_slots"])
         if profile == "qa":
             _probe_screen(settings)
-        routes = _routes(cfg, settings, role, profile, name, brief, cwd, overrides, add_dirs, estimates)
+        attempt_id = state.new_attempt_id()
+        report_dir = _report_dir(brief, overrides)
+        routes = _routes(cfg, settings, role, profile, name, brief, cwd, overrides, add_dirs, estimates,
+                         attempt_id)
         denial = None
         for route in routes:
             try:
@@ -495,7 +538,8 @@ def launch(role: str, name: str, brief: Path, cwd: Path, overrides: dict) -> str
                 continue
             try:
                 started = _start(route, role, profile, name, brief, cwd, repo, owner, run, task,
-                                 parent, decision)
+                                 parent, decision, settings=settings, report_dir=report_dir,
+                                 attempt_id=attempt_id)
                 break
             except state.CapacityError:
                 # The next invocation must get a fresh budget decision before retrying.
@@ -564,7 +608,7 @@ def handler(args) -> int:
     profile, parent, add_dirs, estimates = _validate(cfg, role, args.name, brief, cwd, overrides)
     repo, _ = _scope(cfg, cwd, overrides.get("repo"), preview=True)
     routes = _routes(cfg, cfg["repos"][repo], role, profile, args.name, brief, cwd,
-                     overrides, add_dirs, estimates)
+                     overrides, add_dirs, estimates, "DRY-RUN")
     route = next(routes, None)
     if route is None:
         raise LaunchError("no compatible route for the requested role, account, model, client and effort")

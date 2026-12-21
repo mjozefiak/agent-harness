@@ -72,7 +72,7 @@ class StateTests(IsolatedTest):
         self.assertEqual(state.day_start_snapshot("go", "month", "2026-12-20", 30.0, "2027-01-01T00:00:00Z"),
                          (12.0, 0.0))
 
-    def test_a_v3_database_gets_the_stale_margin_column_with_zero_for_old_rows(self):
+    def test_a_v3_database_discards_todays_snapshot_and_rebuilds_it_from_a_fresh_reading(self):
         with closing(sqlite3.connect(paths.database())) as con, con:
             for migration in state._MIGRATIONS[:3]:
                 for statement in migration:
@@ -81,8 +81,11 @@ class StateTests(IsolatedTest):
                            '2026-12-26T00:00:00Z', '2026-12-20T07:00:00Z')""")
             con.execute("PRAGMA user_version = 3")
         state.init()
-        self.assertEqual(state.day_start_snapshot("codex-plus", "week", "2026-12-20", 70.0,
-                                                  "2026-12-26T00:00:00Z", 15.0), (55.0, 0.0))
+        # 55 was a raw 40 plus a margin of 15 that nobody recorded: it is not a baseline any more.
+        # The first fresh reading becomes one, with the margin kept apart from the raw value.
+        args = ("codex-plus", "week", "2026-12-20")
+        self.assertEqual(state.day_start_snapshot(*args, 54.0, "2026-12-26T00:00:00Z", 15.0), (54.0, 15.0))
+        self.assertEqual(state.day_start_snapshot(*args, 60.0, "2026-12-26T00:00:00Z", 0.0), (54.0, 15.0))
 
     def test_the_snapshot_keeps_the_raw_reading_and_margin_apart(self):
         args = ("codex-plus", "week", "2026-12-20")

@@ -133,6 +133,8 @@ class Adapter:
             if spec.permission not in {None, "never"}:
                 raise ValueError("codex: approval policy must be never")
             effort = effort or ("medium" if "medium" in route["efforts"] else route["efforts"][0])
+            # `ah done` cannot write state.db from inside the sandbox: it leaves its report in the inbox.
+            env["AH_SANDBOXED"] = "1"
             argv = [_executable("codex", self.cfg), "--no-daemon", "-m", model, "-c", f'model_reasoning_effort="{effort}"',
                     "-s", sandbox, "-a", "never"]
             for directory in spec.add_dirs:

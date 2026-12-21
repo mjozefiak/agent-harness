@@ -310,6 +310,9 @@ def wait(target: list[str] | str, mode: Literal["any", "all"],
     probe_deadline = time.monotonic() + 1 if timeout == 0 else deadline
 
     def snapshot():
+        from . import inbox  # inbox -> manifest -> reap -> wait: imported late
+        # A sandboxed agent's `ah done` only leaves a file; recording it is this command's job.
+        inbox.ingest_quietly()
         # hc being down is not fatal: SQLite still learns of reports from `ah done`.
         return _result(_snapshot(ids, Terminals(probe_deadline), reconciled), mode, probe_deadline)
 

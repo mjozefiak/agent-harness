@@ -28,14 +28,18 @@ Python callers receive exceptions or the explicit negative results below.
 - `paths.ROOT`, `paths.CONFIG` are Path constants. `paths.state_dir()`,
   `paths.database()`, `paths.ledger()` return Path and honor AH_STATE_DIR at call time.
 - `config.load(root: Path = paths.CONFIG) -> dict` reads providers, models,
-  policy and repos/*.toml (keyed by stem), merges ah-local.toml recursively
-  and applies optional `$AH_STATE_DIR/accounts.json` last, then validates.
+  policy and repos/*.toml (keyed by stem), merges the owner's local overrides recursively
+  (`paths.local_config()`, default `~/.config/agent-harness/local.toml`, `AH_CONFIG_DIR`
+  overrides the directory; never read from a directory an agent may write) and applies optional `$AH_STATE_DIR/accounts.json` last, then validates.
   Arrays replace whole arrays. Strings retain ~ until use.
   `config.validate(cfg: dict) -> None` raises ConfigError(ValueError) on an
   invalid schema or reference. Missing required files raise OSError.
   `config.client_path(name: str, cfg: dict | None = None) -> str` is the one way `ah`
   finds `hc`, `agy`, an agent client or `ah`: the absolute `[clients]` path (merged with
-  ah-local.toml, `~` expanded, same validation). Without `cfg` it reads only `[clients]`.
+  local.toml, `~` expanded, same validation). Without `cfg` it reads only `[clients]`.
+  A legacy `<state dir>/ah-local.toml` is copied once to the new place (0600, never over an
+  existing file), renamed `ah-local.toml.migrated`, and the move is warned about on stderr;
+  when both exist the legacy file is ignored with a warning.
   Launch, wait, reap, disk, the agy meter and the adapters use it; none names a program literally.
   The optional `[commit.coauthors]` table maps a canonical model ID to a
   `Name <address>` trailer value.
@@ -356,9 +360,19 @@ reporting. Pass the same executable path in the launch prompt.
    Select ordered routes. Apply brief rules, trusted worktree setup and the
    environment allowlist, including AH_ATTEMPT_ID and AH_STATE_DIR for reporting.
    Research is read-only by brief rule only; reporting and `ah done` work in
-   every mode (Codex gets `--add-dir` for `$AH_STATE_DIR` and the report
-   directory, Claude research gets Bash and Write, Codex research is
-   workspace-write, agy always skips prompts). Take appropriate
+   every mode. Codex gets `--add-dir` for the report directory and for
+   `$AH_STATE_DIR/inbox/<attempt_id>/` **only**, never for the state directory, and
+   `AH_SANDBOXED=1`; a writable directory (including `--cwd`, `--add-dir` and
+   `--report-dir`) that would contain `state.db`, the ledger, locks, `accounts.json`,
+   `private/`, `trash/` or any configuration file is refused (`paths.protected_files()`).
+   The launcher pre-generates the attempt ID, creates the inbox for Codex, and before the
+   agent exists writes the **launch manifest** `$AH_STATE_DIR/private/attempts/<id>.json`
+   (0600, one per attempt, never replaced: ids, repo, name, model, client, cwd, worktree,
+   branch, Git directory, HEAD SHA at launch, checkout, report directory). A failure to
+   write it or the inbox marks the attempt failed and starts nothing. `clients.*` must be
+   regular files with X_OK (a directory is refused). `--model` takes an alias or a full ID;
+   a refusal names the role and the allowed models. Claude research gets Bash and Write, Codex
+   research is workspace-write, agy always skips prompts. Take appropriate
    build and QA locks. The launcher serializes validation and intent recording in
    the state directory. Active intents and launches hold writer slots per
    repository and QA slots per configured lock name within that state directory.
@@ -416,6 +430,18 @@ disk.apply(plan: dict) -> dict
 notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
 ```
 
+- With `AH_SANDBOXED=1` (set by the launcher for Codex) `ah done` does not open `state.db`,
+  call `hc` or read a meter: it validates the ID (`a_<16 hex>`, a name is refused), status and
+  report file and writes `$AH_STATE_DIR/inbox/<id>/done.json` (v, attempt_id, status,
+  report_path, t) atomically. `inbox.ingest()` (called first by `ah wait` on every poll,
+  `ah reap` and `ah commit`) takes the `inbox` lock and, per `inbox/<id>/done.json`
+  (regular file, ≤64 KiB): directory name = attempt ID = `done.json` attempt ID, status valid,
+  attempt known, launch manifest present and consistent with the database row, report an
+  existing regular file whose resolved path is under the manifest's `report_dir`; then it calls
+  `done.report` (ledger, reservation release, parent `hc send` from the orchestrator). Accepted
+  files become `done.ingested`; refused ones `done.rejected` with one warning on stderr (a
+  second, different report for an ended attempt is refused this way); a database or disk
+  error leaves the file for the next call.
 - report validates the file and resolves the attempt through state. The CLI
   defaults to AH_ATTEMPT_ID when its positional argument is omitted. Map
   completed and blocked to reported, failed to failed, and abandoned
@@ -446,23 +472,38 @@ notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
   with launch under dispatch.lock. Check nested and deinitialized repositories
   under the worktree's modules directory, including detached HEAD and all refs.
   Every Git call that names `HEAD` ends with `--` (a repository root has a `HEAD` file).
-  Submodules must be clean and pushed (remote, no unpushed commits, no stash)
-  or the worktree stays with a reason; clearing removes the checkout and
-  `<gitdir>/modules` (`submodule deinit` only when the submodule config is
-  worktree-local); no archives are kept in `.git`. A closed run has
+  Submodules must be clean and pushed (remote, no unpushed commits, no stash; reflogs count:
+  `rev-list HEAD --all --reflog --not --remotes --`) or the worktree stays with a reason.
+  **Cleanup never deletes a worktree.** `apply` moves the worktree and its Git directory
+  (with `modules/`) to `<state dir>/trash/<UTC date>/<name>/{tree,gitdir,trash.json}`
+  (rename, rolled back on failure; no `git worktree remove`, `deinit` or `prune`) and records
+  `removed`. `trash.json` says how to restore (move both back, `git worktree repair`).
+  Items of action `purge-trash` are the only deletion: trash folders dated at least
+  `policy.trash_retention_days` (7) days ago. `ah reap` ingests the inbox first. A closed run has
   `runs.status = 'closed'`. disk uses the
   same ownership and liveness checks, accepts merged worktrees or closed runs,
   and removes only untracked `.build/` directories while free space is below
   policy. Its plan includes free_bytes, threshold_bytes and items by size.
 - `ah commit [<attempt>] -m <msg> [--push]` (`commit.commit(attempt, message, *, push=False) -> dict`)
   is the trusted commit step for agents that cannot write `.git` (Codex `workspace-write`).
-  The attempt must have reported or ended and share its worktree with no live attempt; the
-  worktree must belong to the attempt's run, be registered, unlocked and on its branch, and its
-  `.git` pointer must lie in the configured checkout's `worktrees/`. It runs under the cleanup
-  lock, with hooks off: `git add -A`, `git commit --no-verify` (author from the repository's git
-  config, `Co-Authored-By` from `commit.coauthors[model]` when present), and with `--push`
-  `git push --set-upstream origin HEAD:refs/heads/<branch>` using `gh_config_dir` and its
-  `gh auth token`. Nothing to commit is success (`committed: false`). Errors are ValueError.
+  It first ingests the inbox. The attempt must have reported or ended; no other attempt of
+  the worktree may be in `intent`/`launched`/`running`. Ownership is proven from three sources
+  that must agree: the database row, the launch manifest (run, repo, model, client, cwd,
+  worktree, branch, checkout, Git directory) and Git (`<worktree>/.git` is a plain file
+  `gitdir: <manifest gitdir>`, that directory lies in the configured checkout's `worktrees/` and
+  its `gitdir` file points back at `<worktree>/.git`, `symbolic-ref HEAD` is
+  `refs/heads/<manifest branch>`, the manifest's HEAD is an ancestor of HEAD). Everything runs
+  under the cleanup lock and then the dispatch lock (the order `ah reap` uses), so no launch
+  can start in the worktree meanwhile; every git command carries `-c core.hooksPath=/dev/null`:
+  `git add -A`, `git commit --no-verify` (author from the repository's git config,
+  `Co-Authored-By` from `commit.coauthors[model]` when present). With `--push` the token of
+  `gh_config_dir` is required (none: refused before anything is committed), the SHA is pinned
+  after the commit and pushed outside the dispatch lock as
+  `git -c core.hooksPath=/dev/null -c push.followTags=false -c credential.helper= -c
+  credential.helper='!gh auth git-credential' push --no-verify --no-follow-tags origin
+  <sha>:refs/heads/<branch>` (no `+`), followed by `branch --set-upstream-to`. Nothing to commit
+  is success (`committed: false`). The CLI warns about a missing trailer only for Anthropic
+  models. Errors are ValueError.
 - send persists one notification per dedupe_key. True means delivered now,
   False means duplicate or held for retry or digest. Only blocking desktop
   notifications interrupt, at most three per local day by default. Retain

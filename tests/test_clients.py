@@ -24,7 +24,7 @@ class ClientPathTests(IsolatedTest):
         self.assertEqual(config.client_path("ah"), str(paths.ROOT / "bin/ah"))
 
     def test_local_settings_override_and_the_same_value_reaches_the_loaded_config(self):
-        (self.root / "ah-local.toml").write_text('[clients]\nhc = "/tools/bin/hc"\nagy = "~/gemini/agy"\n')
+        self.local_toml.write_text('[clients]\nhc = "/tools/bin/hc"\nagy = "~/gemini/agy"\n')
         self.assertEqual(config.client_path("hc"), "/tools/bin/hc")
         self.assertEqual(config.client_path("agy"), str(self.root / "home/gemini/agy"))
         cfg = config.load()
@@ -33,11 +33,11 @@ class ClientPathTests(IsolatedTest):
 
     def test_the_same_validation_applies_without_loading_the_rest_of_the_configuration(self):
         for bad in ('hc = "/tools/bin/herdr"', 'agy = "agy"', 'agy = "../agy"', 'ah = "/x/y:z/ah"', 'rm = "/bin/rm"'):
-            (self.root / "ah-local.toml").write_text(f"[clients]\n{bad}\n")
+            self.local_toml.write_text(f"[clients]\n{bad}\n")
             with self.subTest(bad), self.assertRaises(config.ConfigError):
                 config.client_path("hc")
         # An unrelated mistake elsewhere must not stop an hc call in the middle of a cleanup.
-        (self.root / "ah-local.toml").write_text('[roles]\nimpl = "typo"\n')
+        self.local_toml.write_text('[roles]\nimpl = "typo"\n')
         self.assertEqual(config.client_path("hc"), str(self.root / "home/.local/bin/hc"))
         with self.assertRaises(config.ConfigError):
             config.load()
@@ -68,10 +68,10 @@ class OwnProcessTests(HcTest):
             events.close()
 
     def test_a_missing_or_unconfigured_hc_is_an_hc_error(self):
-        (self.root / "ah-local.toml").write_text('[clients]\nhc = "/nonexistent/bin/hc"\n')
+        self.local_toml.write_text('[clients]\nhc = "/nonexistent/bin/hc"\n')
         with self.assertRaises(wait.HcError):
             wait.hc("ls")
-        (self.root / "ah-local.toml").write_text('[clients]\nhc = "hc"\n')
+        self.local_toml.write_text('[clients]\nhc = "hc"\n')
         with self.assertRaisesRegex(wait.HcError, "not configured"):
             wait.hc("ls")
 
@@ -81,7 +81,7 @@ class OwnProcessTests(HcTest):
         decoy = bin_dir / "agy"
         decoy.write_text("#!/bin/sh\necho decoy\n")
         decoy.chmod(0o755)
-        (self.root / "ah-local.toml").write_text(
+        self.local_toml.write_text(
             f'[clients]\nhc = "{self.hc.dir / "hc"}"\nagy = "{self.root / "missing" / "agy"}"\n')
         with patch.dict(os.environ, PATH=f"{bin_dir}:{LAUNCHD_PATH}"):
             meter = agy.read()
@@ -89,7 +89,7 @@ class OwnProcessTests(HcTest):
         self.assertEqual(meter.error, "agy unavailable (FileNotFoundError)")
 
     def test_the_agy_meter_runs_exactly_the_configured_path(self):
-        (self.root / "ah-local.toml").write_text('[clients]\nagy = "/opt/gemini/agy"\n')
+        self.local_toml.write_text('[clients]\nagy = "/opt/gemini/agy"\n')
         with patch.object(agy.subprocess, "run",
                           return_value=subprocess.CompletedProcess([], 1, "", "")) as run:
             agy.read()

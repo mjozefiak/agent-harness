@@ -4,7 +4,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from . import ledger, locks, notify, state, usage
+from . import inbox, ledger, locks, notify, state, usage
 from .wait import HcError, Terminals, hc
 
 _REPORT_STATES = {"completed": "reported", "blocked": "reported",
@@ -123,6 +123,12 @@ def _handle(args):
     attempt = args.attempt or os.environ.get("AH_ATTEMPT_ID")
     if not attempt:
         args.done_parser.error("an attempt ID/name or AH_ATTEMPT_ID is required")
+    if os.environ.get("AH_SANDBOXED") == "1":
+        # A sandboxed agent cannot, and must not be able to, write state.db or call out:
+        # it leaves the report in its inbox and the orchestrator records it.
+        inbox.submit(attempt, args.status, args.report)
+        print("ah: report left in the inbox; the orchestrator records it", file=sys.stderr)
+        return 0
     report(attempt, args.status, args.report)
     return 0
 

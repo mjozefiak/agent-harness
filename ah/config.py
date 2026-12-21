@@ -1,7 +1,9 @@
 """Read and validate the registry and local overrides without probing clients."""
 import json
 import math
+import os
 import re
+import sys
 import tomllib
 from datetime import datetime
 from pathlib import Path
@@ -30,9 +32,44 @@ def _merge(base, patch):
             base[key] = value
 
 
-def _local():
+def _migrate_local():
+    """Move a legacy `<state dir>/ah-local.toml` to the owner-only config directory.
+
+    The state directory contains places a sandboxed agent may be allowed to write to, and
+    everything `ah` reads as configuration must stay out of its reach. The legacy file is
+    copied once, never overwritten, and kept as `ah-local.toml.migrated` for reference."""
+    legacy, current = paths.legacy_local_config(), paths.local_config()
+    if not legacy.is_file() or legacy.is_symlink():
+        return
+    if current.exists():
+        print(f"ah: warning: ignoring {legacy}: local overrides are read only from {current}",
+              file=sys.stderr)
+        return
+    current.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = current.with_name(current.name + f".{os.getpid()}.tmp")
     try:
-        return _read(paths.state_dir() / "ah-local.toml")
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as target:
+            target.write(legacy.read_bytes())
+        os.link(temporary, current)  # fails, never replaces, if another process migrated first
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise ConfigError(f"cannot migrate {legacy} to {current}: {exc.strerror}") from exc
+    finally:
+        temporary.unlink(missing_ok=True)
+    try:
+        legacy.rename(legacy.with_name(legacy.name + ".migrated"))
+    except OSError:
+        pass
+    print(f"ah: warning: moved {legacy} to {current}; local overrides are no longer read from "
+          "the state directory", file=sys.stderr)
+
+
+def _local():
+    _migrate_local()
+    try:
+        return _read(paths.local_config())
     except FileNotFoundError:
         return {}
 
@@ -303,7 +340,7 @@ def validate(cfg: dict) -> None:
     _fields(policy, "policy", dict.fromkeys(percentages, int) | dict(
         pace_burst=(int, float), pace_relax_hours=(int, float), pace_timezone=str,
         codex_stale_margin=(int, float), confirmation_valid_days=int, agent_path=list,
-        peak_lookahead_minutes=int,
+        peak_lookahead_minutes=int, trash_retention_days=int,
         disk_min_free_gb=int, notify_blocking_per_day=int, reported_terminal_grace_seconds=int,
         review_rounds_max=int, retry_budget_per_ticket=int, anthropic_only=list,
         go_forbid_claude=bool, agy_only_gemini=bool))
@@ -312,6 +349,7 @@ def validate(cfg: dict) -> None:
     _check(1 <= policy["pace_burst"] <= 10, "policy.pace_burst")
     _check(0 <= policy["codex_stale_margin"] <= 100, "policy.codex_stale_margin")
     _check(policy["confirmation_valid_days"] > 0, "policy.confirmation_valid_days")
+    _check(policy["trash_retention_days"] > 0, "policy.trash_retention_days")
     _check(0 <= policy["peak_lookahead_minutes"] <= 240, "policy.peak_lookahead_minutes")
     try:
         ZoneInfo(policy["pace_timezone"])

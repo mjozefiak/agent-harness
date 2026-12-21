@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from ah import reap, state, worktree
+from ah import paths, reap, state, worktree
 from support import HcTest
 
 GIT = shutil.which("git")
@@ -89,6 +89,36 @@ class RealGitReapTests(RealGit):
         self.assertFalse(path.exists())
         self.assertEqual(reap.owned_worktrees(), [])
         self.assertIn("refs/heads/ticket", git(self.checkout, "branch", "--list", "--format=%(refname)"))
+        # Moved, not deleted: the worktree and its Git directory, submodule repository included.
+        trashed, = (paths.trash() / state.now()[:10]).iterdir()
+        self.assertTrue((trashed / "tree/libs/lib/lib.txt").is_file())
+        self.assertTrue((trashed / "gitdir/modules/libs/lib/objects").is_dir())
+        self.assertNotIn(str(path), git(self.checkout, "worktree", "list", "--porcelain"))
+
+    def test_a_file_that_appears_in_the_submodule_after_the_checks_moves_with_it(self):
+        path = self.new_worktree()
+        moved = reap._to_trash
+
+        def late(*args, **kwargs):
+            (path / "libs/lib/later.txt").write_text("written after the last check\n")
+            return moved(*args, **kwargs)
+
+        with patch.object(reap, "_to_trash", late):
+            result, = reap.apply([self.item()])
+        self.assertEqual(result["result"], "applied", result)
+        trashed, = (paths.trash() / state.now()[:10]).iterdir()
+        self.assertEqual((trashed / "tree/libs/lib/later.txt").read_text(), "written after the last check\n")
+
+    def test_a_trashed_worktree_can_be_restored(self):
+        path = self.new_worktree()
+        git_dir = Path(git(path, "rev-parse", "--absolute-git-dir"))
+        self.assertEqual(reap.apply([self.item()])[0]["result"], "applied")
+        trashed, = (paths.trash() / state.now()[:10]).iterdir()
+        os.rename(trashed / "tree", path)
+        os.rename(trashed / "gitdir", git_dir)
+        git(self.checkout, "worktree", "repair", str(path))
+        self.assertEqual(git(path, "status", "--porcelain"), "")
+        self.assertEqual(git(path, "rev-parse", "--abbrev-ref", "HEAD"), "ticket")
 
     def test_a_deinitialized_submodule_is_checked_and_removed(self):
         path = self.new_worktree()
@@ -105,6 +135,8 @@ class RealGitReapTests(RealGit):
             "detached commit": lambda lib: (git(lib, "switch", "-q", "--detach"), self.commit(lib)),
             "local tag": lambda lib: (self.commit(lib), git(lib, "tag", "keep-me"), git(lib, "switch", "-q", "--detach", "origin/main")),
             "stash": lambda lib: ((lib / "lib.txt").write_text("changed\n"), git(lib, "stash", "push", "-q")),
+            # Only the reflog still reaches it, and the parent worktree is clean again.
+            "reflog only": lambda lib: (git(lib, "switch", "-q", "--detach"), self.commit(lib), git(lib, "switch", "-q", "--detach", "origin/main")),
         }
         for name, make in cases.items():
             for deinit in (False, True):

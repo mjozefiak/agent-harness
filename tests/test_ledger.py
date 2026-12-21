@@ -87,7 +87,7 @@ class LedgerTests(IsolatedTest):
         self.assertFalse(ledger.stats("2026-12-02"))
 
     def test_local_alias_and_snapshot(self):
-        (self.root / "ah-local.toml").write_text('[aliases]\ncustom="claude-haiku-5-5"\n')
+        self.local_toml.write_text('[aliases]\ncustom="claude-haiku-5-5"\n')
         paths.ledger().write_text('{"model":"custom"}\n{"model":"haiku"}\n')
         events = ledger.read()
         next(events)

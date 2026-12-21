@@ -20,6 +20,7 @@ class ReapFixture(HcTest):
         self.base.mkdir()
         self.local_config(f'[repos.lintel]\ncheckout="{self.checkout}"\nworktree_base="{self.base}"\n')
         self.registrations = {}
+        self.git_dirs = {}
         self.path, self.run_id = self.worktree("ticket")
         self.git_dir = self.checkout / ".git" / "worktrees" / "ticket"
         self.git_dir.mkdir(parents=True)
@@ -28,13 +29,11 @@ class ReapFixture(HcTest):
         self.unpushed = ""
         self.tracked_cache = ""
         self.submodule = ""
-        self.removal_code = 0
         self.shared_submodule_config = False
         self.tip = "a" * 40
         self.base_tip = "b" * 40
         self.ancestor = False
         self.merged = []
-        self.deinit_ran = False
 
         self.real_run = subprocess.run
         self.shared_config_origin = None
@@ -51,6 +50,9 @@ class ReapFixture(HcTest):
             db.execute("""INSERT INTO worktrees (path, repo, branch, run_id, created)
                           VALUES (?, 'lintel', ?, ?, ?)""", (str(path), name, run_id, state.now()))
         self.registrations[path] = name
+        self.git_dirs[str(path)] = self.checkout / ".git" / "worktrees" / name
+        if name != "ticket":
+            self.git_dirs[str(path)].mkdir(parents=True)
         return path, run_id
 
     def git(self, command, **kwargs):
@@ -75,7 +77,7 @@ class ReapFixture(HcTest):
             stdout = self.upstream
             code = 0 if self.upstream else 128
         elif args[0] == "rev-list" and "--all" in args:
-            self.assertEqual(args[2:], ("HEAD", "--all", "--not", "--remotes", "--"))
+            self.assertEqual(args[2:], ("HEAD", "--all", "--reflog", "--not", "--remotes", "--"))
             stdout = self.local_refs.get(command[3], self.unpushed_submodule)
         elif args[0] == "rev-list":
             self.assertEqual(args, ("rev-list", "--max-count=1", "@{u}..HEAD", "--"))
@@ -89,7 +91,7 @@ class ReapFixture(HcTest):
         elif args == ("ls-files", "-z", "--", ".build"):
             stdout = self.tracked_cache
         elif args == ("rev-parse", "--absolute-git-dir"):
-            stdout = str(self.git_dir) + "\n"
+            stdout = str(self.git_dirs[command[3]]) + "\n"
         elif args == ("rev-parse", "--path-format=absolute", "--git-common-dir"):
             stdout = str(self.checkout / ".git") + "\n"
         elif args == ("rev-parse", "--verify", "HEAD"):
@@ -99,24 +101,12 @@ class ReapFixture(HcTest):
         elif args == ("merge-base", "--is-ancestor", self.tip, self.base_tip):
             stdout = ""
             code = 0 if self.ancestor else 1
-        elif args[:2] == ("submodule", "deinit"):
-            self.assertEqual(args, ("submodule", "deinit", "--all"))
-            self.deinit_ran = True
-            shutil.rmtree(self.path / "child")
-            (self.path / "child").mkdir()
-            stdout = ""
         elif args[:2] == ("config", "--show-origin"):
             origin = (self.git_dir / "config.worktree") if not self.shared_submodule_config \
                 else (self.checkout / ".git" / "config")
             stdout = f"file:{origin}\tsubmodule.child.url\n"
-        elif args[:2] == ("worktree", "remove"):
-            self.assertIn(args[-1], [str(path) for path in self.registrations])
-            with (self.root / "dispatch.lock").open("a") as lock, self.assertRaises(BlockingIOError):
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assertFalse((self.git_dir / "modules").exists())
-            self.assertFalse(any((self.path / "child" / n).exists() for n in (".git", "Sources")))
-            stdout = ""
-            code = self.removal_code
+        elif args[:2] in (("worktree", "remove"), ("worktree", "prune"), ("submodule", "deinit")):
+            self.fail(f"cleanup must never delete or prune: {args}")
         else:
             self.fail(f"unexpected Git operation: {args}")
         return subprocess.CompletedProcess(command, code, stdout, "")
@@ -254,11 +244,16 @@ class ReapTests(ReapFixture):
                 events.append(f"hc {command[1]}")
             elif command[0] == "gh":
                 events.append("gh")
-            elif command[4:6] == ["worktree", "remove"]:
-                events.append("remove")
             return recorded(command, **kwargs)
 
         self.external.side_effect = record
+        moved = reap._to_trash
+
+        def move(*args, **kwargs):
+            events.append("remove")
+            return moved(*args, **kwargs)
+
+        self.enterContext(patch.object(reap, "_to_trash", move))
         self.assertEqual([r["result"] for r in reap.apply(plan)], ["applied", "applied"])
         removals = [i for i, event in enumerate(events) if event == "remove"]
         self.assertEqual(len(removals), 2)
@@ -282,7 +277,6 @@ class ReapTests(ReapFixture):
             self.assertEqual(reap.apply(plan)[0]["result"], "skipped")
             self.assertTrue((child / "Sources").exists())
             self.assertTrue(nested.exists())
-            self.assertFalse(self.deinit_ran)
 
     def test_deinitialized_repository_without_any_checkout_is_checked(self):
         repo = self.module_repo(self.git_dir / "modules" / "old")
@@ -307,25 +301,38 @@ class ReapTests(ReapFixture):
         self.module_repo(modules / "child")
         return child, modules
 
-    def test_submodule_with_worktree_local_config_is_deinited_not_archived(self):
+    def test_applying_moves_the_worktree_and_its_git_directory_with_the_modules_to_the_trash(self):
         child, modules = self.make_submodule()
-        self.shared_submodule_config = False
+        (self.path / "child" / "Sources" / "late.txt").write_text("arrived after the checks\n")
+        (self.git_dir / "HEAD").write_text("ref: refs/heads/ticket\n")
         result, = reap.apply(reap.plan())
         self.assertEqual(result["result"], "applied")
-        self.assertTrue(self.deinit_ran)
-        self.assertEqual(list((self.checkout / ".git").glob("ah-reaped-submodules-*")), [])
-        commands = [call.args[0][4:] for call in self.external.call_args_list if call.args[0][0] == "git"]
-        self.assertFalse(any("--force" in cmd for cmd in commands))
-        self.assertFalse(modules.exists())
+        trashed, = list((paths.trash() / state.now()[:10]).iterdir())
+        self.assertEqual(trashed.name, "ticket")
+        self.assertFalse(self.path.exists() or self.git_dir.exists())
+        self.assertEqual((trashed / "tree/child/Sources/late.txt").read_text(), "arrived after the checks\n")
+        self.assertTrue((trashed / "gitdir/modules/child/objects").is_dir())  # the module repository too
+        self.assertEqual((trashed / "gitdir/HEAD").read_text(), "ref: refs/heads/ticket\n")
+        record = json.loads((trashed / "trash.json").read_text())
+        self.assertEqual((record["worktree"], record["gitdir"]), (str(self.path), str(self.git_dir)))
+        self.assertEqual(reap.owned_worktrees(), [])
 
-    def test_submodule_with_shared_config_is_cleared_in_place_without_touching_shared_config(self):
-        child, modules = self.make_submodule()
-        self.shared_submodule_config = True
-        result, = reap.apply(reap.plan())
-        self.assertEqual(result["result"], "applied")
-        self.assertFalse(self.deinit_ran)  # deinit would edit the protected checkout's config
-        self.assertEqual(list((self.checkout / ".git").glob("ah-reaped-submodules-*")), [])
-        self.assertEqual(list(self.checkout.rglob("config*")), [])
+    def test_the_move_happens_under_the_dispatch_lock(self):
+        held = []
+        moved = reap._to_trash
+
+        def watch(*args, **kwargs):
+            with (self.root / "dispatch.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held.append(False)
+                except BlockingIOError:
+                    held.append(True)
+            return moved(*args, **kwargs)
+
+        with patch.object(reap, "_to_trash", watch):
+            self.assertEqual(reap.apply(reap.plan())[0]["result"], "applied")
+        self.assertEqual(held, [True])
 
     def test_submodule_with_unpushed_commits_or_local_content_keeps_the_worktree(self):
         child, modules = self.make_submodule()
@@ -340,10 +347,64 @@ class ReapTests(ReapFixture):
         self.dirty = "?? scratch\n"
         self.assertIn("uncommitted", reap.plan()[0]["reason"])
 
-    def test_failed_removal_after_clearing_submodules_leaves_an_owned_worktree(self):
+    def test_a_failed_move_puts_everything_back_and_leaves_an_owned_worktree(self):
         child, modules = self.make_submodule()
-        self.shared_submodule_config = True
-        self.removal_code = 128
-        result, = reap.apply(reap.plan())
-        self.assertEqual(result["result"], "error")
+        real = os.rename
+        calls = []
+
+        def flaky(source, target):
+            calls.append(str(source))
+            if len(calls) == 2:  # the Git directory: after the worktree itself was already moved
+                raise OSError(18, "Cross-device link")
+            return real(source, target)
+
+        with patch.object(reap.os, "rename", flaky):
+            result, = reap.apply(reap.plan())
+        self.assertEqual(result["result"], "skipped")
+        self.assertIn("stays where it is", result["reason"])
+        self.assertTrue((child / "Sources").exists() and modules.exists())
+        self.assertTrue(self.git_dir.is_dir())
         self.assertEqual(len(reap.owned_worktrees()), 1)  # still ours, to be retried
+        self.assertEqual(list((paths.trash() / state.now()[:10]).iterdir()), [])
+
+
+class TrashTests(ReapFixture):
+    def trashed(self, days_ago, name="old"):
+        day = (datetime.now(timezone.utc) - timedelta(days=days_ago)).date().isoformat()
+        entry = paths.trash() / day / name
+        (entry / "tree").mkdir(parents=True)
+        (entry / "tree" / "work.txt").write_text("kept for a while\n")
+        return entry
+
+    def test_the_trash_is_kept_for_the_retention_and_only_then_purged(self):
+        fresh, edge, old = self.trashed(0, "fresh"), self.trashed(6, "six"), self.trashed(7, "seven")
+        stranger = paths.trash() / "not-a-date"
+        stranger.mkdir()
+        (self.path / "scratch").write_text("x")  # keep the real worktree out of this test
+        self.dirty = "?? scratch\n"
+        purges = [item for item in reap.plan() if item["action"] == "purge-trash"]
+        self.assertEqual([item["path"] for item in purges], [str(old)])
+        self.assertTrue(old.exists())  # a plan deletes nothing
+        results = [r for r in reap.apply(reap.plan()) if r["action"] == "purge-trash"]
+        self.assertEqual([r["result"] for r in results], ["applied"])
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists() and edge.exists() and stranger.exists())
+        self.assertFalse(old.parent.exists())  # the emptied day folder goes with it
+
+    def test_only_expired_trash_can_be_purged_whatever_the_plan_says(self):
+        fresh = self.trashed(1)
+        outside = self.root / "precious"
+        outside.mkdir()
+        (self.path / "scratch").write_text("x")
+        self.dirty = "?? scratch\n"
+        for target in (fresh, outside, paths.trash()):
+            result, = [r for r in reap.apply([dict(action="purge-trash", path=str(target), safe=True, run_id=None)])]
+            self.assertEqual(result["result"], "skipped", target)
+        self.assertTrue(fresh.exists() and outside.exists())
+
+    def test_the_retention_is_a_policy_setting(self):
+        self.local_config(f'[repos.lintel]\ncheckout="{self.checkout}"\nworktree_base="{self.base}"\n'
+                          '[policy]\ntrash_retention_days = 2\n')
+        self.trashed(2)
+        self.dirty = "?? scratch\n"
+        self.assertEqual(len([i for i in reap.plan() if i["action"] == "purge-trash"]), 1)

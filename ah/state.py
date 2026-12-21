@@ -79,9 +79,15 @@ _PACE_AND_NOTIFY = (
     "ALTER TABLE notifications ADD COLUMN abandoned TEXT",
 )
 # The day's snapshot keeps the raw reading and, apart from it, the points a stale Codex
-# reading was widened by. Rows written before this column hold their effective value
-# with no margin, which only makes the remaining day more conservative.
-_STALE_MARGIN = ("ALTER TABLE pace_snapshots ADD COLUMN stale_margin REAL NOT NULL DEFAULT 0",)
+# reading was widened by. Rows written before this column hold an effective value (raw plus a
+# margin nobody recorded), and comparing a later raw reading with it undercounts the day's
+# spending: the first fresh reading would replace the baseline and wipe out what was spent.
+# Those rows cannot be repaired, so they are discarded; the next evaluation takes a baseline
+# from a fresh reading, with its margin kept apart.
+_STALE_MARGIN = (
+    "ALTER TABLE pace_snapshots ADD COLUMN stale_margin REAL NOT NULL DEFAULT 0",
+    "DELETE FROM pace_snapshots",
+)
 _MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY, _PACE_AND_NOTIFY, _STALE_MARGIN)
 
 
@@ -192,14 +198,18 @@ def _json(meter):
     return json.dumps(meter, allow_nan=False) if meter is not None else None
 
 
+def new_attempt_id() -> str:
+    return "a_" + secrets.token_hex(8)
+
+
 def record_intent(*, task_id: str, repo: str, name: str, role: str, profile: str,
                   provider: str, account: str, client: str, model: str, cwd: str,
                   run_id: str | None = None, title: str = "", effort: str | None = None,
                   parent_terminal: str | None = None, worktree: str | None = None,
                   base_sha: str | None = None, brief: str | None = None,
                   report_path: str | None = None, meter_before: dict | None = None,
-                  reservation: Iterable[Reservation] = ()) -> str:
-    attempt_id = "a_" + secrets.token_hex(8)
+                  reservation: Iterable[Reservation] = (), attempt_id: str | None = None) -> str:
+    attempt_id = attempt_id or new_attempt_id()
     with transaction() as db:
         # BEGIN IMMEDIATE serializes the check and insert, including across runs.
         if db.execute(f"SELECT 1 FROM attempts WHERE name=? AND status IN {ACTIVE}",

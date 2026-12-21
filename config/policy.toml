@@ -17,6 +17,9 @@ confirmation_valid_days = 30
 # Fixed system directories after the harness, Node, hc and configured client directories.
 agent_path = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 disk_min_free_gb = 25
+# `ah reap --apply` moves a finished worktree to <state dir>/trash/<date>/ and only deletes
+# it from there after this many days.
+trash_retention_days = 7
 notify_blocking_per_day = 3
 reported_terminal_grace_seconds = 86400
 review_rounds_max = 3
