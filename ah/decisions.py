@@ -135,6 +135,19 @@ def post_comment(prep: dict, *, reply_to: str | None, post_linear: bool) -> str 
     return comment.get("comment_id")
 
 
+def check_fresh(db, prep: dict) -> None:
+    """Refuse a decision prepared against a spec or QA head that has since moved (read only)."""
+    lin_id, spec, head = prep["ticket_id"], prep["spec_sha"], prep["qa_head"]
+    ticket = db.execute("SELECT spec_sha, qa_head FROM tickets WHERE linear_id=?", (lin_id,)).fetchone()
+    if ticket is None:
+        return
+    if ticket["spec_sha"] and ticket["spec_sha"] != spec:
+        raise StaleDecision(f"{lin_id}: spec moved to {ticket['spec_sha']}; "
+                            f"run `ah decision spec-update` or use the current SHA")
+    if head and ticket["qa_head"] and ticket["qa_head"] != head:
+        raise StaleDecision(f"{lin_id}: QA head is {ticket['qa_head']}, not {head}")
+
+
 def insert(db, prep: dict, *, question_id: int | None, reply_to: str | None,
            comment_id: str | None, after_db=None) -> dict:
     """Write the decision inside the caller's transaction; the file is the very last step.
@@ -142,16 +155,13 @@ def insert(db, prep: dict, *, question_id: int | None, reply_to: str | None,
     The decision only becomes active when the transaction commits, and that happens only after
     the file was written: a refused write rolls everything back. The ticket's spec and QA head
     must still be the ones the decision was prepared against; a QA head is never cleared here.
+    A direct decision (no question) is the owner's word on the ticket as of now: it closes the
+    ticket's still-open questions for this version, so a later answer to one of them is late.
     """
     lin_id, spec, head = prep["ticket_id"], prep["spec_sha"], prep["qa_head"]
     recorded_at = state.now()
+    check_fresh(db, prep)
     ticket = db.execute("SELECT spec_sha, qa_head FROM tickets WHERE linear_id=?", (lin_id,)).fetchone()
-    if ticket is not None:
-        if ticket["spec_sha"] and ticket["spec_sha"] != spec:
-            raise StaleDecision(f"{lin_id}: spec moved to {ticket['spec_sha']}; "
-                                f"run `ah decision spec-update` or use the current SHA")
-        if head and ticket["qa_head"] and ticket["qa_head"] != head:
-            raise StaleDecision(f"{lin_id}: QA head is {ticket['qa_head']}, not {head}")
     decision_file = prep["worktree"] / ".ai" / "decisions" / f"{lin_id}.md"
 
     db.execute("""UPDATE decision_records SET superseded_at=?
@@ -170,6 +180,14 @@ def insert(db, prep: dict, *, question_id: int | None, reply_to: str | None,
     else:
         db.execute("""UPDATE tickets SET spec_sha=?, qa_head=coalesce(?, qa_head), updated_at=?
                       WHERE linear_id=?""", (spec, head, recorded_at, lin_id))
+    closed_keys: list[str] = []
+    if question_id is None:
+        for q in db.execute("""SELECT id, dedupe_key FROM ticket_questions
+                               WHERE ticket_id=? AND status='open'
+                                 AND (spec_sha IS NULL OR spec_sha=?)""", (lin_id, spec)).fetchall():
+            db.execute("UPDATE ticket_questions SET status='stale', answered_at=? WHERE id=?",
+                       (recorded_at, q["id"]))
+            closed_keys.append(q["dedupe_key"])
     if after_db is not None:
         after_db(db, decision_id)
     linear_bridge.reconcile_ticket(db, lin_id, recorded_at)
@@ -190,6 +208,7 @@ def insert(db, prep: dict, *, question_id: int | None, reply_to: str | None,
         "linear_comment_id": comment_id,
         "reply_to": reply_to,
         "question_id": question_id,
+        "closed_question_keys": closed_keys,
     }
 
 
@@ -208,9 +227,15 @@ def record(
 ) -> dict:
     """Record an owner decision in Linear, state.db and <worktree>/.ai/decisions/<LIN>.md."""
     prep = prepare(ticket_id, text, spec_sha, worktree=worktree, qa_head=qa_head, repo=repo, cfg=cfg)
+    with state.transaction() as db:
+        check_fresh(db, prep)  # a stale decision must not be confirmed in Linear first
     comment_id = post_comment(prep, reply_to=reply_to, post_linear=post_linear)
     with state.transaction() as db:
-        return insert(db, prep, question_id=question_id, reply_to=reply_to, comment_id=comment_id)
+        result = insert(db, prep, question_id=question_id, reply_to=reply_to, comment_id=comment_id)
+    closed_keys = result.pop("closed_question_keys")
+    if closed_keys:
+        notify.acknowledge(closed_keys)
+    return result
 
 
 def record_qa_head(ticket_id: str, head: str) -> dict:

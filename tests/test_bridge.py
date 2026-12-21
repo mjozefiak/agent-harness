@@ -5,6 +5,7 @@ import os
 import sqlite3
 import stat
 import sys
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
@@ -207,19 +208,6 @@ class BridgeTests(BridgeTestBase):
         self.assertIn("--reply-to", calls[1])
         self.assertEqual(calls[1][calls[1].index("--reply-to") + 1], "cmt-123")
 
-    def test_gh_uses_repo_gh_config_dir_and_sanitizes_token_on_error(self):
-        os.environ["GH_TOKEN"] = "ambient_wrong_token"
-        self.set_gh_data({"token": "repo_only_secret_999", "fail_with_secret": True})
-        with self.assertRaises(linear_bridge.BridgeError) as ctx:
-            linear_bridge.gh_run("lintel", ["issue", "list", "-R", "mjozefiak/lintel"])
-        self.assertNotIn("repo_only_secret_999", str(ctx.exception))
-        self.assertIn("[redacted]", str(ctx.exception))
-        calls = self.gh_data()["calls"]
-        self.assertEqual(calls[0]["args"], ["auth", "token"])
-        self.assertTrue(calls[0]["gh_config_dir"].endswith("/.config/gh-lintel"))
-        self.assertFalse(calls[0]["has_token"])  # ambient GH_TOKEN stripped for auth token lookup
-        self.assertEqual(calls[1]["token"], "repo_only_secret_999")
-
     # --- helpers -------------------------------------------------------------------------
 
     def set_issues(self, nodes, cycle="cyc-2"):
@@ -312,7 +300,6 @@ class BridgeTests(BridgeTestBase):
         import hashlib
         self.set_issues([_issue_node("LIN-1", "One"), _issue_node("LIN-2", "Two")])
         linear_bridge.sync()
-        linear_bridge.push("LIN-1")
         self.assertEqual(self.db_files(), [])  # no database yet -> an empty state, no file
 
         with closing(sqlite3.connect(paths.database())) as con, con:
@@ -324,7 +311,6 @@ class BridgeTests(BridgeTestBase):
             return (paths.database().read_bytes(), self.db_files())
         before = fingerprint()
         result = linear_bridge.sync()
-        linear_bridge.push("LIN-1")
         self.assertEqual(result["tickets_seen"], 2)
         self.assertEqual(fingerprint(), before)
         with closing(sqlite3.connect(paths.database())) as con:
@@ -338,6 +324,39 @@ class BridgeTests(BridgeTestBase):
         self.assertEqual(fingerprint(), before)
         self.assertEqual(hashlib.sha256(before[0]).hexdigest(),
                          hashlib.sha256(paths.database().read_bytes()).hexdigest())
+
+    def test_dry_run_on_a_copy_of_an_active_database_creates_no_shm_file(self):
+        import hashlib
+        import shutil
+        state.init()
+        live = sqlite3.connect(paths.database())  # keeps the WAL un-checkpointed, as a writer would
+        self.addCleanup(live.close)
+        live.execute("PRAGMA wal_autocheckpoint = 0")
+        live.execute("INSERT INTO tickets (linear_id, repo, state, updated_at) "
+                     "VALUES ('LIN-77', 'lintel', 'idea', 'now')")
+        live.commit()
+        wal = Path(str(paths.database()) + "-wal")
+        self.assertGreater(wal.stat().st_size, 0)
+
+        copy_dir = self.root / "copied-state"
+        copy_dir.mkdir()
+        shutil.copyfile(paths.database(), copy_dir / "state.db")
+        shutil.copyfile(wal, copy_dir / "state.db-wal")  # the -shm is not copied
+        os.environ["AH_STATE_DIR"] = str(copy_dir)
+        self.assertEqual(paths.database(), copy_dir / "state.db")
+
+        def fingerprint():
+            return sorted((p.name, hashlib.sha256(p.read_bytes()).hexdigest()) for p in copy_dir.iterdir())
+        before = fingerprint()
+        self.assertEqual([n for n, _ in before], ["state.db", "state.db-wal"])
+        self.set_issues([_issue_node("LIN-77", "Seventy-seven"), _issue_node("LIN-78", "Other")])
+        plan = linear_bridge.sync()
+        self.assertEqual(plan["tickets_seen"], 2)
+        with state.readonly() as db:  # the row that only exists in the copied WAL is read
+            self.assertEqual([r[0] for r in db.execute("SELECT linear_id FROM tickets")], ["LIN-77"])
+        self.assertEqual(fingerprint(), before)  # no -shm, no change to the copied files
+        self.assertEqual(sorted(p.name for p in Path(tempfile.gettempdir()).glob("ah-readonly-*")),
+                         [])  # and the temporary copy is gone
 
     # --- repo always comes from the link --------------------------------------------------
 
@@ -378,60 +397,61 @@ class BridgeTests(BridgeTestBase):
         self.assertIsNone(linear_bridge.get_ticket("LIN-2"))
         self.assertEqual(self.external_writes(), ([], []))
 
-    # --- push: the one explicit GitHub write ----------------------------------------------
+    # --- the bridge never writes to GitHub or Linear (except decision comments) -----------------
 
-    def test_push_shows_a_plan_and_creates_exactly_one_issue_only_with_apply(self):
-        self.set_gh_data({"issues": {"mjozefiak/lintel": {"50": self.gh_issue(50, body="untouched")},
-                                     "mjozefiak/lintel-web": {}}})
-        self.set_issues([
-            _issue_node("LIN-102", "Follow-up", description="Do it", blocked_by=("LIN-101",)),
-            _issue_node("LIN-103", "Landing page", labels=("area:web",)),
-        ])
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            self.assertEqual(cli.main(["bridge", "push", "LIN-103", "--json"]), 0)
-        plan = json.loads(buf.getvalue())
-        self.assertEqual((plan["mode"], plan["action"], plan["repo"]), ("dry-run", "create_gh_issue", "lintel-web"))
+    def test_there_is_no_push_command_and_no_github_write_anywhere_in_the_code(self):
+        import re
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            cli.main(["bridge", "push", "LIN-1"])
+        self.assertEqual(ctx.exception.code, 2)
+        for name in ("push", "gh_run", "gh_token", "fetch_gh_issues"):
+            self.assertFalse(hasattr(linear_bridge, name), name)
+        pattern = re.compile(r"issue\W+(create|edit|close|reopen|delete|transfer)\b|ah:linear|mutation\b",
+                             re.I)
+        offenders = [f"{path.name}:{n}: {line.strip()}"
+                     for path in sorted((Path(linear_bridge.__file__).parent).glob("*.py"))
+                     for n, line in enumerate(path.read_text().splitlines(), 1)
+                     if pattern.search(line) and "issue comment add" not in line]
+        self.assertEqual(offenders, [])
+        # The only Linear write is the decision comment, and sync makes no external write at all.
+        self.set_issues([_issue_node("LIN-1", "One", attachments=[
+            {"url": "https://github.com/mjozefiak/lintel/issues/5", "sourceType": "github"}])])
+        linear_bridge.sync()
+        linear_bridge.sync(apply=True)
+        self.assertEqual(self.gh_data().get("calls", []), [])
         self.assertEqual(self.external_writes(), ([], []))
-        self.assertEqual(self.db_files(), [])
 
-        done = linear_bridge.push("LIN-103", apply=True)
-        self.assertEqual(done["gh_issue"], 101)
-        writes, _ = self.external_writes()
-        self.assertEqual(len(writes), 1)
-        self.assertEqual(writes[0][:2], ["issue", "create"])
-        created = self.gh_data()["issues"]["mjozefiak/lintel-web"]["101"]
-        self.assertIn("<!-- ah:linear:LIN-103 -->", created["body"])
-        ticket = linear_bridge.get_ticket("LIN-103")
-        self.assertEqual((ticket["repo"], ticket["gh_issue"]), ("lintel-web", 101))
-        self.assertIsNone(linear_bridge.get_ticket("LIN-102"))  # only the one ticket is touched
-        with self.assertRaisesRegex(linear_bridge.BridgeError, "already linked"):
-            linear_bridge.push("LIN-103", apply=True)
-        self.assertEqual(len(self.external_writes()[0]), 1)
-
-        # --repo picks the repository of a ticket with no link.
-        linear_bridge.push("LIN-102", repo="lintel-web", apply=True)
-        self.assertEqual(linear_bridge.get_ticket("LIN-102")["repo"], "lintel-web")
-        self.assertEqual(self.gh_data()["issues"]["mjozefiak/lintel"]["50"]["body"], "untouched")
-
-    def test_push_after_a_crash_links_the_issue_that_carries_the_marker_instead_of_duplicating(self):
-        self.set_gh_data({"issues": {
-            "mjozefiak/lintel": {"60": self.gh_issue(60, body="text\n<!-- ah:linear:LIN-9 -->\n")},
-            "mjozefiak/lintel-web": {}}})
+    def test_a_marker_in_a_github_body_is_not_a_link(self):
+        self.set_gh_data({"issues": {"mjozefiak/lintel": {
+            "60": self.gh_issue(60, body="text\n<!-- ah:linear:LIN-9 -->\n")}}})
         self.set_issues([_issue_node("LIN-9", "Nine")])
-        res = linear_bridge.push("LIN-9", apply=True)
-        self.assertEqual((res["action"], res["gh_issue"]), ("link_existing", 60))
-        self.assertEqual(self.external_writes(), ([], []))
-        self.assertEqual(linear_bridge.get_ticket("LIN-9")["gh_issue"], 60)
+        linear_bridge.sync(apply=True)
+        self.assertIsNone(linear_bridge.get_ticket("LIN-9")["gh_issue"])
+        self.assertEqual(self.gh_data().get("calls", []), [])
 
-    def test_push_refuses_conflicting_or_unknown_tickets(self):
-        self.set_gh_data({"issues": {"mjozefiak/lintel": {}, "mjozefiak/lintel-web": {}}})
-        self.set_issues([_issue_node("LIN-1", "One", state_name="Canceled", state_type="canceled")])
-        with self.assertRaisesRegex(linear_bridge.BridgeError, "not found"):
-            linear_bridge.push("LIN-5", apply=True)
-        with self.assertRaisesRegex(linear_bridge.BridgeError, "canceled"):
-            linear_bridge.push("LIN-1", apply=True)
-        self.assertEqual(self.external_writes(), ([], []))
+    def test_changing_the_repo_never_carries_a_stored_pr_number_to_it(self):
+        self.set_issues([_issue_node("LIN-1", "Web", attachments=[
+            {"url": "https://github.com/mjozefiak/lintel-web/pull/7", "sourceType": "github"}])])
+        linear_bridge.sync(apply=True)
+        ticket = linear_bridge.get_ticket("LIN-1")
+        self.assertEqual((ticket["repo"], ticket["gh_pr"], ticket["gh_issue"]), ("lintel-web", 7, None))
+
+        # Later Linear only shows an issue in the other repo: the stored (lintel-web, 7) pair conflicts.
+        self.set_issues([_issue_node("LIN-1", "Web", attachments=[
+            {"url": "https://github.com/mjozefiak/lintel/issues/9", "sourceType": "github"}])])
+        for apply in (False, True):
+            plan = linear_bridge.sync(apply=apply)
+            self.assertEqual([(i["linear_id"], i["reason"].split(":")[0]) for i in plan["skipped"]],
+                             [("LIN-1", "link_conflict")])
+            self.assertEqual(plan["actions"], [])
+        ticket = linear_bridge.get_ticket("LIN-1")
+        self.assertEqual((ticket["repo"], ticket["gh_pr"], ticket["gh_issue"]), ("lintel-web", 7, None))
+
+        # A PR in the same repo as the stored one is fine, and a fresh attachment replaces the number.
+        self.set_issues([_issue_node("LIN-1", "Web", attachments=[
+            {"url": "https://github.com/mjozefiak/lintel-web/pull/8", "sourceType": "github"}])])
+        linear_bridge.sync(apply=True)
+        self.assertEqual(linear_bridge.get_ticket("LIN-1")["gh_pr"], 8)
 
     # --- waiting follows current facts -----------------------------------------------------
 

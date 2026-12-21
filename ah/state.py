@@ -1,12 +1,15 @@
 """Transactional local state. No connection or filesystem access at import time."""
 import json
 import secrets
+import shutil
 import sqlite3
+import tempfile
 import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Iterable, NamedTuple
 
 from . import paths
@@ -298,25 +301,66 @@ def transaction():
         yield db
 
 
+def _readonly_copy(path):
+    """Read-only handle on a private copy of the database and its WAL, in a temp directory."""
+    tmp = tempfile.TemporaryDirectory(prefix="ah-readonly-")
+    try:
+        copy = Path(tmp.name) / path.name
+        shutil.copyfile(path, copy)
+        wal = path.with_name(path.name + "-wal")
+        if wal.is_file():
+            shutil.copyfile(wal, copy.with_name(copy.name + "-wal"))
+        db = sqlite3.connect(copy)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only = ON")
+        db.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+    except BaseException:
+        tmp.cleanup()
+        raise
+    return db, tmp
+
+
 @contextmanager
 def readonly():
-    """Read-only view for plans: never creates, migrates or writes anything.
+    """Read-only view for plans: never creates, migrates or writes anything in the state directory.
 
-    Yields None when there is no database yet (an empty state). A clean database (no WAL
-    files, so no writer holds it open) is opened `immutable`, which also creates no `-shm`/`-wal`
-    side files; otherwise the live files are read with `mode=ro`. The schema may be older than the
-    current one, so callers must tolerate missing tables (see `has_table`).
+    Yields None when there is no database yet (an empty state). A clean database (no WAL files, so
+    no writer holds it open) is opened `immutable`, which creates no `-shm`/`-wal` side files. A
+    live one (both `-wal` and `-shm` present) is read with `mode=ro`. A database whose `-wal` and
+    `-shm` do not come as a pair (a copy taken while a writer was active) would need a new `-shm`
+    next to it, so the database and its WAL are read from a private copy in a temp directory.
+    The schema may be older than the current one, so callers must tolerate missing tables
+    (see `has_table`).
     """
     path = paths.database()
     if not path.is_file():
         yield None
         return
-    live = any(path.with_name(path.name + suffix).exists() for suffix in ("-wal", "-shm"))
-    flags = "mode=ro" if live else "mode=ro&immutable=1"
-    with closing(sqlite3.connect(f"{path.as_uri()}?{flags}", uri=True)) as db:
+    wal = path.with_name(path.name + "-wal").exists()
+    shm = path.with_name(path.name + "-shm").exists()
+    db = tmp = None
+    if wal == shm:
+        flags = "mode=ro" if wal else "mode=ro&immutable=1"
+        try:
+            db = sqlite3.connect(f"{path.as_uri()}?{flags}", uri=True)
+            db.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+        except sqlite3.Error:
+            if db is not None:
+                db.close()
+            db = None
+            if not wal:
+                raise
+    if db is None:
+        db, tmp = _readonly_copy(path)
+    else:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only = ON")
+    try:
         yield db
+    finally:
+        db.close()
+        if tmp is not None:
+            tmp.cleanup()
 
 
 def has_table(db, name: str) -> bool:

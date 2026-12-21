@@ -81,6 +81,14 @@ def rank(*, repo: str | None = None, now: str | None = None,
             r[0] for r in db.execute(
                 "SELECT DISTINCT ticket_id FROM ticket_questions WHERE status='open'").fetchall()
         }
+        # Supervisor state (docs/CONTRACTS.md, B-sup): a wait that is not ready yet, and an
+        # exhausted retry budget, both keep the ticket out of the queue.
+        waiting_supervisor = {
+            r[0] for r in db.execute("SELECT task_id FROM deferred WHERE ready_at IS NULL")
+        } if state.has_table(db, "deferred") else set()
+        retry_stopped = {
+            r[0] for r in db.execute("SELECT task_id FROM retry_stops")
+        } if state.has_table(db, "retry_stops") else set()
 
     by_id = {row["linear_id"]: row for row in rows}
     non_terminal = {
@@ -124,6 +132,11 @@ def rank(*, repo: str | None = None, now: str | None = None,
             until_dt = _parse_iso(row["deferred_until"])
             if until_dt is None or until_dt > now_dt:
                 reasons.append("deferred")
+
+        if tid in waiting_supervisor:
+            reasons.append("supervisor_deferred")
+        if tid in retry_stopped:
+            reasons.append("retry_exhausted")
 
         active_blockers = sorted(
             b for b in blockers_of.get(tid, ())

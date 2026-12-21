@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-from ah import cli, decisions, linear_bridge, queue, questions, state
+from ah import cli, decisions, linear_bridge, notify, queue, questions, retry, state, supervisor
 from tests.test_bridge import BridgeTestBase
 
 
@@ -388,3 +388,155 @@ class TestReviewRound1Cases(BridgeTestBase):
         self.assertFalse(self.valid("LIN-10", "v1")["valid"])
         self.assertIsNone(queue.next_ticket())
         self.assertFalse(questions.answer(q["id"], "Yes", worktree=self.wt, post_linear=False)["stale"])
+
+
+class TestReviewRound2Cases(BridgeTestBase):
+    """Review r-b-bridge-2: blockers 1-2 and the majors that stayed open (HARNESS-v3 §6.4)."""
+
+    def setUp(self):
+        super().setUp()
+        self.wt = self.root / "git-wt"
+        self.head1 = _init_git_worktree(self.wt)
+        self.enterContext(patch("ah.notify._desktop", return_value=True))
+
+    def valid(self, ticket, spec, head=None):
+        return decisions.validate(ticket, spec_sha=spec, head=head)
+
+    def cli_answer(self, qid, text, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(["question", "answer", str(qid), "--text", text, "--worktree", str(self.wt),
+                           "--no-linear", "--json", *extra])
+        return rc, json.loads(out.getvalue())
+
+    def cli_record(self, text):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["decision", "record", "LIN-1", "--text", text, "--spec-sha", "v1",
+                                       "--worktree", str(self.wt), "--no-linear"]), 0)
+
+    # --- blocker 1 ---------------------------------------------------------------------------
+
+    def test_late_answer_cannot_replace_a_newer_direct_decision_even_after_another_answer(self):
+        q1 = questions.ask("LIN-1", "Badge?", "No", spec_sha="v1")
+        self.cli_record("NIE")                                   # direct decision: closes Q1
+        self.assertEqual(questions.list_questions("LIN-1"), [])
+        q2 = questions.ask("LIN-1", "Border?", "Yes")
+        rc, res = self.cli_answer(q2["id"], "other matter")
+        self.assertEqual((rc, res["stale"]), (0, False))
+        self.assertEqual([d["id"] for d in decisions.list_decisions("LIN-1")], [2, 1])
+
+        rc, res = self.cli_answer(q1["id"], "TAK")
+        self.assertEqual((rc, res["stale"], res["reason"]), (1, True, "late_answer_superseded"))
+        rows = decisions.list_decisions("LIN-1")
+        self.assertEqual([d["id"] for d in rows], [2, 1])        # no third decision
+        self.assertNotIn("TAK", [d["decision_text"] for d in rows])
+        self.assertNotIn(q1["id"], [d["question_id"] for d in rows])
+        self.assertEqual(self.valid("LIN-1", "v1")["decision_id"], 2)  # the late one never became active
+        self.assertEqual(linear_bridge.get_ticket("LIN-1")["state"], "spec_approved")
+
+    def test_a_late_answer_is_superseded_while_a_second_question_is_still_open(self):
+        q1 = questions.ask("LIN-1", "Badge?", "No", spec_sha="v1")
+        self.cli_record("NIE")
+        questions.ask("LIN-1", "Border?", "Yes")
+        rc, res = self.cli_answer(q1["id"], "TAK")
+        self.assertEqual((rc, res["reason"]), (1, "late_answer_superseded"))
+        self.assertEqual([d["decision_text"] for d in decisions.list_decisions("LIN-1")], ["NIE"])
+        self.assertEqual(linear_bridge.get_ticket("LIN-1")["state"], "spec_waiting")  # Q2 still open
+        self.assertIsNone(queue.next_ticket())                  # spec_approved is not offered
+
+    def test_the_whole_decision_history_is_checked_not_only_the_last_answer(self):
+        q1 = questions.ask("LIN-1", "Badge?", "No", spec_sha="v1")
+        self.cli_record("NIE")
+        q2 = questions.ask("LIN-1", "Border?", "Yes")
+        questions.answer(q2["id"], "other matter", worktree=self.wt, post_linear=False)
+        # The direct decision is now superseded; a question that was left open is still late.
+        with state.transaction() as db:
+            db.execute("UPDATE ticket_questions SET status='open', answered_at=NULL WHERE id=?", (q1["id"],))
+        res = questions.answer(q1["id"], "TAK", worktree=self.wt, post_linear=False)
+        self.assertEqual((res["stale"], res["reason"]), (True, "late_answer_superseded"))
+        self.assertEqual(len(decisions.list_decisions("LIN-1")), 2)
+
+    # --- blocker 2 ---------------------------------------------------------------------------
+
+    def test_an_answer_cannot_give_a_question_without_a_sha_its_version(self):
+        q = questions.ask("LIN-1", "Badge?", "No")
+        self.assertIsNone(q["spec_sha"])
+        rc, res = self.cli_answer(q["id"], "TAK", "--spec-sha", "v2")
+        self.assertEqual((rc, res["stale"], res["reason"]), (1, True, "needs_spec"))
+        self.assertEqual(decisions.list_decisions("LIN-1"), [])
+        ticket = linear_bridge.get_ticket("LIN-1")
+        self.assertIsNone(ticket["spec_sha"])
+        self.assertNotEqual(ticket["state"], "spec_approved")
+        self.assertFalse(self.valid("LIN-1", "v2")["valid"])
+        self.assertFalse(self.valid("LIN-1", "v1")["valid"])
+        self.assertFalse((self.wt / ".ai").exists())
+        rc, res = self.cli_answer(q["id"], "TAK")                # the closed question stays closed
+        self.assertEqual((rc, res["reason"]), (1, "needs_spec"))
+        self.assertNotEqual((queue.next_ticket() or {}).get("state"), "spec_approved")
+
+    # --- M3 ----------------------------------------------------------------------------------
+
+    def test_only_an_open_question_deduplicates(self):
+        q1 = questions.ask("LIN-1", "Border?", "Yes", spec_sha="v1", qa_head=self.head1)
+        self.assertEqual(questions.answer(q1["id"], "Keep", head="other", worktree=self.wt,
+                                          post_linear=False)["reason"], "late_answer_head_changed")
+        self.assertEqual(queue.next_ticket()["linear_id"], "LIN-1")
+        again = questions.ask("LIN-1", "Border?", "Yes", spec_sha="v1", qa_head=self.head1)
+        self.assertFalse(again["duplicate"])
+        self.assertNotEqual(again["id"], q1["id"])
+        self.assertEqual(again["status"], "open")
+        self.assertIsNone(queue.next_ticket())                  # the repeated question holds the ticket
+        self.assertTrue(questions.ask("LIN-1", "Border?", "Yes", spec_sha="v1",
+                                      qa_head=self.head1)["duplicate"])
+        questions.answer(again["id"], "Keep", head="other", worktree=self.wt, post_linear=False)
+        third = questions.ask("LIN-1", "Border?", "Yes", spec_sha="v1", qa_head=self.head1)
+        self.assertFalse(third["duplicate"])
+        self.assertEqual(len({q1["dedupe_key"], again["dedupe_key"], third["dedupe_key"]}), 3)
+        self.assertEqual([q["id"] for q in questions.list_questions("LIN-1")], [third["id"]])
+
+    # --- false confirmation in Linear --------------------------------------------------------
+
+    def test_a_stale_decision_is_refused_before_anything_is_published_to_linear(self):
+        decisions.record("LIN-1", "v1 ok", "v1", worktree=self.wt)
+        self.assertEqual(len(self.linear_calls()), 1)
+        decisions.update_spec("LIN-1", "v2")
+        with self.assertRaisesRegex(decisions.StaleDecision, "spec moved to v2"):
+            decisions.record("LIN-1", "again v1", "v1", worktree=self.wt)
+        self.assertEqual(len(self.linear_calls()), 1)            # zero new Linear calls
+        self.assertEqual(len(decisions.list_decisions("LIN-1")), 1)
+
+        decisions.record("LIN-1", "v2 ok", "v2", worktree=self.wt, post_linear=False)
+        decisions.record_qa_head("LIN-1", "H1")
+        with self.assertRaisesRegex(decisions.StaleDecision, "QA head is H1"):
+            decisions.record("LIN-1", "other head", "v2", worktree=self.wt, qa_head="H2")
+        self.assertEqual(len(self.linear_calls()), 1)
+
+    def test_a_stale_answer_posts_nothing_to_linear(self):
+        q = questions.ask("LIN-1", "Badge?", "No", spec_sha="v1")
+        decisions.update_spec("LIN-1", "v2")
+        res = questions.answer(q["id"], "Yes", worktree=self.wt)
+        self.assertEqual(res["reason"], "late_answer_spec_changed")
+        self.assertEqual(self.linear_calls(), [])
+
+    # --- the queue honours the supervisor ----------------------------------------------------
+
+    def test_queue_skips_tickets_the_supervisor_has_deferred_or_stopped(self):
+        decisions.record("LIN-1", "ok", "v1", worktree=self.wt, post_linear=False)
+        decisions.record("LIN-2", "ok", "v1", worktree=self.wt, post_linear=False)
+        self.assertEqual(queue.next_ticket()["linear_id"], "LIN-1")
+
+        supervisor.defer("LIN-1", screen=True)
+        self.assertEqual(queue.next_ticket()["linear_id"], "LIN-2")
+        reasons = {t["linear_id"]: t["skip_reasons"] for t in queue.rank()["skipped"]}
+        self.assertEqual(reasons["LIN-1"], ["supervisor_deferred"])
+
+        with state.transaction() as db:                          # the wait is over: ready_at is set
+            db.execute("UPDATE deferred SET ready_at=? WHERE task_id='LIN-1'", (state.now(),))
+        self.assertEqual(queue.next_ticket()["linear_id"], "LIN-1")
+
+        for layer in ("rescue", "client", "escalation"):
+            info = retry.note("LIN-1", layer)
+        self.assertTrue(info["exhausted"])
+        self.assertEqual(queue.next_ticket()["linear_id"], "LIN-2")
+        reasons = {t["linear_id"]: t["skip_reasons"] for t in queue.rank()["skipped"]}
+        self.assertEqual(reasons["LIN-1"], ["retry_exhausted"])

@@ -66,17 +66,31 @@ def ask(
         eff_head = _bind("head", qa_head, ticket["qa_head"] if ticket else None, lin_id)
         dkey = _dedupe_key(lin_id, text, eff_spec, eff_head, dedupe_key)
 
-        existing_q = db.execute(
-            "SELECT * FROM ticket_questions WHERE dedupe_key=?", (dkey,)).fetchone()
-        if existing_q is not None:
-            if dedupe_key is not None and existing_q["status"] != "open":
-                raise ValueError(f"dedupe_key {dkey!r} already belongs to a {existing_q['status']} "
-                                 f"question (#{existing_q['id']}); use a new key")
-            row = dict(existing_q)
+        # Only an open question deduplicates. A derived key also matches the later generations
+        # (`<key>:r2`, ...) that re-asking after a closed question had to take.
+        open_q = db.execute(
+            """SELECT * FROM ticket_questions WHERE status='open'
+               AND (dedupe_key=? OR (? AND dedupe_key GLOB ?)) ORDER BY id LIMIT 1""",
+            (dkey, int(dedupe_key is None), dkey + ":r[0-9]*")).fetchone()
+        if open_q is not None:
+            row = dict(open_q)
             row["blocking"] = bool(row["blocking"])
             row["duplicate"] = True
             row["notified"] = False
             return row
+        closed_q = db.execute(
+            "SELECT id, status FROM ticket_questions WHERE dedupe_key=?", (dkey,)).fetchone()
+        if closed_q is not None:
+            if dedupe_key is not None:
+                raise ValueError(f"dedupe_key {dkey!r} already belongs to a {closed_q['status']} "
+                                 f"question (#{closed_q['id']}); use a new key")
+            # The key column is unique: asking again after a closed question takes the next
+            # free generation of the derived key.
+            base, gen = dkey, 2
+            while db.execute("SELECT 1 FROM ticket_questions WHERE dedupe_key=?",
+                             (dkey,)).fetchone() is not None:
+                dkey = f"{base}:r{gen}"
+                gen += 1
 
         if ticket is None:
             db.execute("""INSERT INTO tickets (
@@ -234,7 +248,7 @@ def digest(
     }
 
 
-def _stale_reason(question: dict, ticket: dict | None, newer: dict | None, *,
+def _stale_reason(question: dict, ticket: dict | None, newer: list[dict], *,
                   spec_arg: str | None, head_arg: str | None) -> str | None:
     """Why an answer can no longer be used. The question carries the spec and QA head of the
     moment it was asked; the ticket's current ones and the caller's arguments must all match it."""
@@ -243,32 +257,38 @@ def _stale_reason(question: dict, ticket: dict | None, newer: dict | None, *,
     asked_spec = question["spec_sha"]
     if asked_spec != (ticket["spec_sha"] if ticket else None):
         return "late_answer_spec_changed"
-    if spec_arg is not None and asked_spec is not None and spec_arg != asked_spec:
+    if asked_spec is None:
+        # An answer never gives a question its version: it would approve a spec nobody asked about.
+        return "needs_spec"
+    if spec_arg is not None and spec_arg != asked_spec:
         return "late_answer_spec_changed"
     asked_head = question["qa_head"]
     if asked_head != (ticket["qa_head"] if ticket else None):
         return "late_answer_head_changed"
     if head_arg is not None and head_arg != asked_head:
         return "late_answer_head_changed"
-    if newer is not None:
-        # A decision taken on the same spec by answering a sibling question does not void this one.
-        if newer["question_id"] is None or (asked_spec and newer["spec_sha"] != asked_spec):
+    for later in newer:
+        # A decision taken on the same spec by answering a sibling question does not void this one;
+        # a direct decision, or one on another version, does, whatever has become of it since.
+        if later["question_id"] is None or later["spec_sha"] != asked_spec:
             return "late_answer_superseded"
     return None
 
 
-def _load(db, question_id: int) -> tuple[dict, dict | None, dict | None]:
+def _load(db, question_id: int) -> tuple[dict, dict | None, list[dict]]:
     q_row = db.execute("SELECT * FROM ticket_questions WHERE id=?", (question_id,)).fetchone()
     if q_row is None:
         raise ValueError(f"unknown question {question_id}")
     question = dict(q_row)
     t_row = db.execute("SELECT * FROM tickets WHERE linear_id=?", (question["ticket_id"],)).fetchone()
-    n_row = db.execute("""SELECT * FROM decision_records
-                          WHERE ticket_id=? AND recorded_at > ?
-                            AND superseded_at IS NULL AND invalid_reason IS NULL
-                          ORDER BY id DESC LIMIT 1""",
-                       (question["ticket_id"], question["asked_at"])).fetchone()
-    return question, (dict(t_row) if t_row else None), (dict(n_row) if n_row else None)
+    # The whole decision history of the ticket since the question was asked, not just the active one:
+    # a later answer to another question must not hide an earlier direct decision.
+    newer = [dict(r) for r in db.execute("""SELECT * FROM decision_records
+                                            WHERE ticket_id=? AND recorded_at > ?
+                                              AND (question_id IS NULL OR question_id != ?)
+                                            ORDER BY id""",
+                                         (question["ticket_id"], question["asked_at"], question_id))]
+    return question, (dict(t_row) if t_row else None), newer
 
 
 def _close_stale(db, question: dict, text: str, now: str) -> None:
@@ -330,10 +350,7 @@ def answer(
         return _stale_result(question, reason)
 
     lin_id = question["ticket_id"]
-    eff_spec = question["spec_sha"] or spec_arg
-    if not eff_spec:
-        raise ValueError("spec_sha is required to record decision (pass --spec-sha)")
-    prep = decisions.prepare(lin_id, text, eff_spec, worktree=worktree,
+    prep = decisions.prepare(lin_id, text, question["spec_sha"], worktree=worktree,
                              qa_head=question["qa_head"],
                              repo=ticket["repo"] if ticket else None, cfg=cfg)
     comment_id = decisions.post_comment(prep, reply_to=reply_to, post_linear=post_linear)
@@ -358,6 +375,8 @@ def answer(
 
             decision = decisions.insert(db, prep, question_id=question_id, reply_to=reply_to,
                                         comment_id=comment_id, after_db=mark_answered)
+    if decision is not None:
+        decision.pop("closed_question_keys", None)
     notify.acknowledge([question["dedupe_key"]])
     if reason is not None:
         return _stale_result(question, reason, comment_id)

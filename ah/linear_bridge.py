@@ -1,7 +1,6 @@
 """Deterministic Linear <-> GitHub bridge and durable ticket state in state.db."""
 import hashlib
 import json
-import os
 import re
 import subprocess
 from pathlib import Path
@@ -34,11 +33,6 @@ _TICKET_RE = re.compile(r"^[A-Z][A-Z0-9]*-[0-9]+$")
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 _GH_ISSUE_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)")
 _GH_PR_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
-_LINEAR_MARKER_RE = re.compile(r"<!--\s*ah:linear:([A-Z][A-Z0-9]*-\d+)\s*-->")
-_BRIDGE_BLOCK_RE = re.compile(
-    r"\n*<!--\s*ah:linear:[A-Z][A-Z0-9]*-\d+\s*-->\s*\n<!--\s*ah:bridge:start\s*-->.*?<!--\s*ah:bridge:end\s*-->",
-    re.S,
-)
 
 _ISSUES_QUERY = """
 query BridgeIssues($teamKey: String!, $after: String) {
@@ -125,7 +119,7 @@ def _graphql_error_message(payload) -> str | None:
 
 def linear_api(query: str, variables: dict | None = None, *, cfg: dict | None = None,
                timeout: float = 30) -> dict:
-    """Execute a Linear GraphQL query/mutation via `linear api` and check payload errors.
+    """Execute a read-only Linear GraphQL query via `linear api` and check payload errors.
 
     Known pitfall: `linear api` may exit 0 even when GraphQL returns top-level `errors`.
     """
@@ -204,49 +198,6 @@ def _repo_settings(repo: str, cfg: dict) -> dict:
     if settings is None:
         raise BridgeError(f"unknown repo: {repo}")
     return settings
-
-
-def gh_token(repo: str, *, cfg: dict | None = None, timeout: float = 15) -> str:
-    """Read GH_TOKEN from the repo's configured gh_config_dir without exposing it."""
-    cfg = cfg if cfg is not None else config.load()
-    bcfg = bridge_config(cfg)
-    settings = _repo_settings(repo, cfg)
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")}
-    env["GH_CONFIG_DIR"] = str(Path(settings["gh_config_dir"]).expanduser())
-    env["GH_PROMPT_DISABLED"] = "1"
-    try:
-        proc = subprocess.run([bcfg["gh_cli"], "auth", "token"], text=True,
-                              capture_output=True, env=env, timeout=timeout)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise BridgeError(f"gh auth token failed to run: {exc.__class__.__name__}") from exc
-    token = (proc.stdout or "").strip()
-    if proc.returncode != 0 or not token:
-        raise BridgeError(f"no gh token for repo {repo} (gh_config_dir={settings['gh_config_dir']})")
-    return token
-
-
-def gh_run(repo: str, args: list[str], *, cfg: dict | None = None,
-           timeout: float = 30, token: str | None = None) -> str:
-    """Run `gh` authenticated strictly with the repo's gh_config_dir token."""
-    cfg = cfg if cfg is not None else config.load()
-    bcfg = bridge_config(cfg)
-    settings = _repo_settings(repo, cfg)
-    tok = token if token is not None else gh_token(repo, cfg=cfg)
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")}
-    env["GH_CONFIG_DIR"] = str(Path(settings["gh_config_dir"]).expanduser())
-    env["GH_PROMPT_DISABLED"] = "1"
-    env["GH_TOKEN"] = tok
-    try:
-        proc = subprocess.run([bcfg["gh_cli"], *args], text=True,
-                              capture_output=True, env=env, timeout=timeout)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise BridgeError(f"gh command failed to run: {exc.__class__.__name__}") from exc
-    if proc.returncode != 0:
-        detail = _sanitize(proc.stderr or proc.stdout, secrets=(tok,))
-        raise BridgeError(f"gh exited {proc.returncode}" + (f": {detail}" if detail else ""))
-    return proc.stdout
 
 
 def resolve_repo(labels: list[str], *, existing_repo: str | None = None,
@@ -350,34 +301,6 @@ def reconcile_ticket(db, lin_id: str, now: str) -> None:
                    (new_state, int(waiting), now, lin_id))
 
 
-def _render_bridge_block(linear_id: str, ticket_state: str, blockers: list[str],
-                         blocks: list[str], gh_numbers: dict[str, int]) -> str:
-    def fmt(tid: str) -> str:
-        num = gh_numbers.get(tid)
-        return f"{tid} (#{num})" if num is not None else tid
-
-    lines = [
-        f"<!-- ah:linear:{linear_id} -->",
-        "<!-- ah:bridge:start -->",
-        f"Linear: {linear_id}",
-        f"State: {ticket_state} ({STATE_LABELS.get(ticket_state, ticket_state)})",
-    ]
-    if blockers:
-        lines.append("Blocked by: " + ", ".join(fmt(tid) for tid in sorted(blockers)))
-    if blocks:
-        lines.append("Blocks: " + ", ".join(fmt(tid) for tid in sorted(blocks)))
-    lines.append("<!-- ah:bridge:end -->")
-    return "\n".join(lines)
-
-
-def _compose_gh_body(description: str, linear_id: str, ticket_state: str,
-                     blockers: list[str], blocks: list[str],
-                     gh_numbers: dict[str, int]) -> str:
-    base = _BRIDGE_BLOCK_RE.sub("", (description or "").rstrip()).rstrip()
-    block = _render_bridge_block(linear_id, ticket_state, blockers, blocks, gh_numbers)
-    return f"{base}\n\n{block}\n" if base else f"{block}\n"
-
-
 def _content_hash(title: str, body: str, ticket_state: str,
                   blockers: list[str], blocks: list[str]) -> str:
     payload = json.dumps({
@@ -414,51 +337,14 @@ def fetch_linear_issues(*, team: str | None = None, cfg: dict | None = None) -> 
     return active_cycle_id, issues
 
 
-_GH_LIST_LIMIT = 500
-
-
-def _gh_list(repo: str, *, cfg: dict | None = None,
-             token: str | None = None) -> tuple[dict[int, dict], bool]:
-    """Read-only `gh issue list`; the flag says the list hit the limit (may be incomplete)."""
-    cfg = cfg if cfg is not None else config.load()
-    slug = _repo_settings(repo, cfg)["github"]
-    raw = gh_run(repo, [
-        "issue", "list", "-R", slug, "--state", "all", "--limit", str(_GH_LIST_LIMIT),
-        "--json", "number,title,body,state,labels,url",
-    ], cfg=cfg, token=token)
-    try:
-        items = json.loads(raw or "[]")
-    except ValueError as exc:
-        raise BridgeError(f"gh issue list returned invalid JSON for {repo}") from exc
-    if not isinstance(items, list):
-        raise BridgeError(f"gh issue list returned unexpected shape for {repo}")
-    return ({int(item["number"]): item for item in items if "number" in item},
-            len(items) >= _GH_LIST_LIMIT)
-
-
-def fetch_gh_issues(repo: str, *, cfg: dict | None = None,
-                    token: str | None = None) -> dict[int, dict]:
-    return _gh_list(repo, cfg=cfg, token=token)[0]
-
-
-def _parse_created_issue_number(stdout: str) -> int:
-    match = _GH_ISSUE_URL_RE.search(stdout or "")
-    if match:
-        return int(match.group(2))
-    digits = re.search(r"\b(\d+)\b", (stdout or "").strip())
-    if digits:
-        return int(digits.group(1))
-    raise BridgeError("could not parse created GitHub issue number")
-
-
-# --- sync (local only) and push (explicit GitHub write) --------------------------------------
+# --- sync (Linear -> local state.db only) -----------------------------------------------------
 
 def _labels(raw: dict) -> list[str]:
     return [n["name"] for n in ((raw.get("labels") or {}).get("nodes") or []) if n and n.get("name")]
 
 
 def _collect(cfg: dict, *, team: str | None) -> dict:
-    """Read everything external a plan needs. Reads only: no Linear or GitHub write."""
+    """Read what a plan needs from Linear. Reads only: the bridge never writes to GitHub."""
     active_cycle_id, issues = fetch_linear_issues(team=team, cfg=cfg)
     blockers_map: dict[str, set[str]] = {}
     blocks_map: dict[str, set[str]] = {}
@@ -481,16 +367,9 @@ def _collect(cfg: dict, *, team: str | None) -> dict:
         blocks_map.setdefault(blocker, set()).add(blocked)
         blockers_map.setdefault(blocked, set()).add(blocker)
 
-    gh_by_repo: dict[str, dict[int, dict]] = {}
-    truncated: set[str] = set()
-    for repo_key in sorted(cfg["repos"]):
-        gh_by_repo[repo_key], cut = _gh_list(repo_key, cfg=cfg, token=gh_token(repo_key, cfg=cfg))
-        if cut:
-            truncated.add(repo_key)
     return {
         "active_cycle_id": active_cycle_id, "issues": issues, "edges": edges,
         "synced_ids": synced_ids, "blockers_map": blockers_map, "blocks_map": blocks_map,
-        "gh_by_repo": gh_by_repo, "truncated": truncated,
         "repo_by_slug": {s["github"]: name for name, s in cfg["repos"].items()},
     }
 
@@ -511,20 +390,14 @@ def _snapshot(db) -> dict:
     return snap
 
 
-def _marker_index(ctx: dict) -> dict[str, set[tuple[str, int]]]:
-    index: dict[str, set[tuple[str, int]]] = {}
-    for repo_key, items in ctx["gh_by_repo"].items():
-        for num, item in items.items():
-            match = _LINEAR_MARKER_RE.search(item.get("body") or "")
-            if match:
-                index.setdefault(match.group(1).upper(), set()).add((repo_key, num))
-    return index
+def _existing_links(raw: dict, prev: dict | None,
+                    ctx: dict) -> tuple[set[tuple[str, int]], list[tuple[str, int]]]:
+    """Every GitHub issue/PR already tied to the ticket, each as a (repo, number) pair.
 
-
-def _existing_links(raw: dict, prev: dict | None, lin_id: str, ctx: dict,
-                    markers: dict) -> tuple[set[tuple[str, int]], list[tuple[str, int]]]:
-    """Every GitHub issue/PR already tied to the ticket, each as a (repo, number) pair."""
-    issues: set[tuple[str, int]] = set(markers.get(lin_id, ()))
+    The stored row counts as much as a Linear attachment: a PR number is only meaningful with
+    its repo, so a changed repo must be reported as a conflict, never carry the old number over.
+    """
+    issues: set[tuple[str, int]] = set()
     prs: list[tuple[str, int]] = []
     if prev is not None and prev.get("gh_issue") is not None:
         issues.add((prev["repo"], prev["gh_issue"]))
@@ -539,25 +412,25 @@ def _existing_links(raw: dict, prev: dict | None, lin_id: str, ctx: dict,
             pair = (by_slug[m_pr.group(1)], int(m_pr.group(2)))
             if pair not in prs:
                 prs.append(pair)
+    if prev is not None and prev.get("gh_pr") is not None:
+        pair = (prev["repo"], prev["gh_pr"])
+        if pair not in prs:
+            prs.append(pair)  # last: a fresh attachment of the same repo still wins
     return issues, prs
 
 
-def _plan(ctx: dict, snap: dict, cfg: dict, *, repo_filter: str | None = None,
-          only: str | None = None, repo_override: str | None = None) -> dict:
+def _plan(ctx: dict, snap: dict, cfg: dict, *, repo_filter: str | None = None) -> dict:
     """Pure planning step. The repo always comes from an existing link, never from a default."""
     rows = snap["rows"]
     claimed = {(r["repo"], r["gh_issue"]): tid for tid, r in rows.items() if r["gh_issue"] is not None}
-    markers = _marker_index(ctx)
     entries, actions, skipped, unlinked = [], [], [], []
     now = state.now()
 
     for raw in ctx["issues"]:
         lin_id = normalize_ticket_id(raw["identifier"])
-        if only is not None and lin_id != only:
-            continue
         prev = rows.get(lin_id)
         labels = _labels(raw)
-        issues, prs = _existing_links(raw, prev, lin_id, ctx, markers)
+        issues, prs = _existing_links(raw, prev, ctx)
 
         reason = None
         gh_issue = None
@@ -572,7 +445,7 @@ def _plan(ctx: dict, snap: dict, cfg: dict, *, repo_filter: str | None = None,
             if len(pr_repos) > 1:
                 reason = "link_conflict: PRs in " + ", ".join(pr_repos)
         else:
-            target_repo = repo_override or resolve_repo(
+            target_repo = resolve_repo(
                 labels, existing_repo=prev["repo"] if prev else None, cfg=cfg)
         if reason is None and issues and any(r != target_repo for r, _ in prs):
             reason = f"link_conflict: PR repo differs from {target_repo}#{gh_issue}"
@@ -704,8 +577,8 @@ def sync(apply: bool = False, *, repo: str | None = None, team: str | None = Non
     """Plan (default dry-run) or apply a Linear -> local state.db sync.
 
     Never writes to GitHub or Linear: `--apply` only records local links, states and dependencies.
-    A dry-run opens the database read-only (no file, no migration). Creating a GitHub issue is the
-    explicit, per-ticket `push`.
+    A dry-run opens the database read-only (no file, no migration). There is no GitHub write at all:
+    issues live in Linear, pull requests on GitHub, and links come from Linear attachments.
     """
     cfg = cfg if cfg is not None else config.load()
     if repo is not None and repo not in cfg["repos"]:
@@ -740,65 +613,6 @@ def sync(apply: bool = False, *, repo: str | None = None, team: str | None = Non
             "removed": [list(edge) for edge in plan["deps_removed"]],
         },
     }
-
-
-def push(ticket_id: str, *, repo: str | None = None, apply: bool = False,
-         team: str | None = None, cfg: dict | None = None) -> dict:
-    """Create the missing GitHub issue for ONE ticket (never edits an existing issue).
-
-    Without `apply` it only prints the plan. A GitHub issue that already carries the ticket's
-    `ah:linear` marker (an earlier push that died before the local write) is linked, not duplicated.
-    """
-    lin_id = normalize_ticket_id(ticket_id)
-    cfg = cfg if cfg is not None else config.load()
-    if repo is not None and repo not in cfg["repos"]:
-        raise BridgeError(f"unknown repo: {repo}")
-    ctx = _collect(cfg, team=team)
-    if lin_id not in ctx["synced_ids"]:
-        raise BridgeError(f"{lin_id} not found in Linear")
-    with state.readonly() as db:
-        snap = _snapshot(db)
-    plan = _plan(ctx, snap, cfg, only=lin_id, repo_override=repo)
-    if plan["skipped"]:
-        raise BridgeError(f"{lin_id} skipped: {plan['skipped'][0]['reason']}")
-    entry = plan["entries"][0]
-    if repo is not None and entry["repo"] != repo:
-        raise BridgeError(f"{lin_id} is tied to {entry['repo']}, not {repo}")
-    prev = snap["rows"].get(lin_id)
-    if entry["gh_issue"] is not None and prev is not None and prev["gh_issue"] is not None:
-        raise BridgeError(f"{lin_id} is already linked to {entry['repo']}#{entry['gh_issue']}")
-    if entry["state"] == "canceled":
-        raise BridgeError(f"{lin_id} is canceled; not creating a GitHub issue")
-
-    result = {"mode": "apply" if apply else "dry-run", "ticket": lin_id, "repo": entry["repo"],
-              "title": entry["title"]}
-    if entry["gh_issue"] is not None:
-        result.update(action="link_existing", gh_issue=entry["gh_issue"])
-    else:
-        if entry["repo"] in ctx["truncated"]:
-            raise BridgeError(f"gh issue list for {entry['repo']} hit its limit; cannot rule out a duplicate")
-        gh_numbers = {tid: r["gh_issue"] for tid, r in snap["rows"].items() if r["gh_issue"] is not None}
-        body = _compose_gh_body(entry["description"], lin_id, entry["state"],
-                                entry["blockers"], entry["blocks"], gh_numbers)
-        result.update(action="create_gh_issue", gh_issue=None, body=body)
-    if not apply:
-        return result
-
-    if result["action"] == "create_gh_issue":
-        slug = cfg["repos"][entry["repo"]]["github"]
-        out = gh_run(entry["repo"], ["issue", "create", "-R", slug,
-                                     "--title", entry["title"], "--body", result["body"]], cfg=cfg)
-        number = _parse_created_issue_number(out)
-        # The created issue carries the marker, so the plan below discovers it like any link.
-        ctx["gh_by_repo"][entry["repo"]][number] = {
-            "number": number, "title": entry["title"], "body": result["body"], "state": "OPEN"}
-        result["gh_issue"] = number
-    with state.transaction() as db:
-        final = _plan(ctx, _snapshot(db), cfg, only=lin_id, repo_override=repo)
-        if final["skipped"]:
-            raise BridgeError(f"{lin_id} skipped: {final['skipped'][0]['reason']}")
-        _write_entries(db, final["entries"], final["now"])
-    return result
 
 
 def _decode_ticket(row) -> dict:
@@ -934,17 +748,7 @@ def _handle(args):
                       f"-{len(result['dependencies']['removed'])}")
             if result["unlinked"]:
                 print(f"  {len(result['unlinked'])} ticket(s) without a GitHub issue "
-                      "(create one with `ah bridge push LIN-n --apply`)")
-        return 0
-    if args.action == "push":
-        result = push(args.ticket, repo=args.repo, apply=args.apply, team=args.team)
-        if args.json:
-            print(json.dumps(result, indent=2, ensure_ascii=False))
-        else:
-            target = f"{result['repo']}#{result['gh_issue']}" if result["gh_issue"] else result["repo"]
-            print(f"bridge push ({result['mode']}): {result['action']} {result['ticket']} -> {target}")
-            if result["mode"] == "dry-run":
-                print("  nothing written; pass --apply to execute")
+                      "(link a GitHub issue or PR to it in Linear)")
         return 0
     if args.action == "show":
         ticket = get_ticket(args.ticket)
@@ -997,14 +801,6 @@ def register(subparsers):
     p_sync.add_argument("--repo")
     p_sync.add_argument("--team")
     p_sync.add_argument("--json", action="store_true")
-
-    p_push = commands.add_parser(
-        "push", help="create the missing GitHub issue for one ticket (explicit GitHub write)")
-    p_push.add_argument("ticket", metavar="LIN_ID")
-    p_push.add_argument("--repo")
-    p_push.add_argument("--team")
-    p_push.add_argument("--apply", action="store_true", help="create the issue (default: show the plan)")
-    p_push.add_argument("--json", action="store_true")
 
     p_show = commands.add_parser("show", help="show one synced ticket")
     p_show.add_argument("ticket", metavar="LIN_ID")

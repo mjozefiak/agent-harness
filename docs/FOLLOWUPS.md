@@ -55,10 +55,10 @@ Przed włączeniem `--apply` trzeba zamknąć wszystkie punkty 1–6 poniżej.
 
 ## B-bridge (review PR #5, round 1)
 
-- **Sync of GitHub content** (decision of 2026-12-21): `ah bridge sync` is local-only and `push`
-  only creates missing issues. Editing, closing or reopening GitHub issues from Linear state (with a
-  per-run cap, active-cycle scope and protection of manual edits) is not implemented; design it
-  separately before adding any write to `sync`.
+- **Tracker moved to Linear** (decision of 2026-12-21, round 2): `ah bridge push`, the `ah:linear`
+  marker and every GitHub read of the bridge were removed; `ah bridge sync` only reads Linear and
+  writes the local `state.db`. Any future GitHub write (issue edit/close) needs its own design.
+  The `gh_cli` key of `[bridge]` is now unused and can be dropped from the config schema.
 - A comment posted to Linear for an answer that is rejected in the final transaction (the spec or QA
   head moved while publishing) stays in Linear; the CLI reports its id but nothing retracts it.
 - Retry after a refused decision file *after* a posted comment (not the symlink case, which is checked

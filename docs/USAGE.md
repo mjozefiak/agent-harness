@@ -268,7 +268,6 @@ Configure `[bridge]` in `config/policy.toml` (overridable in `local.toml`):
 ah bridge sync [--dry-run | --apply] [--repo REPO] [--team TEAM] [--json]
 ah bridge ls [--state STATE] [--repo REPO] [--json]
 ah bridge show LIN-124
-ah bridge push LIN-124 [--repo REPO] [--apply] [--json]
 ah bridge link LIN-124 --repo lintel --gh 532 [--pr 518]
 ah bridge defer LIN-124 --until 2026-12-22T08:00:00Z --reason "screen locked"
 ah bridge undefer LIN-124
@@ -289,17 +288,18 @@ ah question ls [LIN-42] [--all] [--json]
 ```
 
 - **Bridge (`ah bridge sync`)**: reads Linear via `linear api` (checks GraphQL `errors` even when
-  the exit status is 0) and GitHub via `gh` with the repository's `gh_config_dir` token. It
-  **never writes to GitHub or Linear**: `--apply` only records local `LIN <-> GH#` links, states and
-  `blocks` dependencies in `state.db`. The default dry-run is read-only (it creates no database
-  file and runs no migration). The repo of a ticket comes from its link; conflicting links skip the
-  ticket and the plan says why. `unlinked` lists tickets with no GitHub issue.
-- **`ah bridge push LIN-n [--repo R] [--apply]`**: the one explicit GitHub write. It creates the
-  missing issue for a single ticket (never edits an existing one) and shows the plan without
-  `--apply`. An issue left by an interrupted push is found by its `ah:linear` marker and linked.
+  the exit status is 0); issues live in Linear and PRs on GitHub, and the GitHub issue/PR links
+  come from Linear attachments. The bridge **never writes to GitHub** and writes to Linear only the
+  decision comment: `--apply` only records local `LIN <-> GH#` links, states and `blocks`
+  dependencies in `state.db`. The default dry-run is read-only (it creates no file in the state
+  directory and runs no migration; the copy of an active database without its `-shm` is read from
+  a temporary copy). The repo of a ticket comes from its link, issue and PR alike; conflicting
+  links (also a PR whose repo changed) skip the ticket and the plan says why. `unlinked` lists
+  tickets with no GitHub issue.
 - **Queue (`ah queue next`)**: orders eligible tickets by active cycle first, then critical path
   depth and downstream unblocked count, then priority. Skips blocked, waiting-for-decision,
-  deferred, block-parent, `build_ready` and terminal (`accepted`, `canceled`) tickets.
+  deferred, block-parent, `build_ready` and terminal (`accepted`, `canceled`) tickets, and tickets
+  the supervisor holds (a deferral that is not ready yet, an exhausted retry budget).
 - **Decision registry (`ah decision`)**: records a Linear comment (`--reply-to` for replies),
   persists spec SHA and timestamp in `state.db`, and writes `.ai/decisions/<LIN>.md` in the
   project worktree (returning its path; committing stays with the orchestrator, and protected
@@ -310,9 +310,11 @@ ah question ls [LIN-42] [--all] [--json]
   moves on immediately. Only `--blocking` questions send macOS notifications (deduplicated, capped
   at `notify_blocking_per_day = 3`; overflow moves to the digest). `digest` collects open
   questions with recommendations (2x daily with `--scheduled`). `answer` records the decision via
-  the registry and rejects late answers (spec or QA head differs from the question's, or the
-  decision was superseded) with exit 1 so stale approvals can never be used; a rejected answer
-  changes no decision, spec or QA head. Identical wording for a newer spec is a new question.
+  the registry and rejects late answers (spec or QA head differs from the question's, a later
+  decision exists, or the question has no spec SHA) with exit 1 so stale approvals can never be
+  used; a rejected answer changes no decision, spec or QA head. A direct `ah decision record`
+  closes the ticket's open questions of that version. Identical wording for a newer spec is a new
+  question, and so is asking again after a question was closed.
 
 See [CONTRACTS.md](CONTRACTS.md) for APIs and policies.
 
