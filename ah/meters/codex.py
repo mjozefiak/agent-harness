@@ -122,7 +122,12 @@ def read(sessions_dir: Path | None = None, *, now: datetime | None = None) -> Me
     unlimited = credits.get("unlimited") if isinstance(credits.get("unlimited"), bool) else None
     balance = credits.get("balance")
     reached = best_limits.get("rate_limit_reached_type")
+    limited = None
+    if reached in ("primary", "secondary"):
+        minutes = best_limits[reached].get("window_minutes")
+        limited = {300: "5h", 10080: "week"}.get(minutes)
     meta: dict[str, Any] = {
+        "limited_window": limited,
         "has_credits": has_credits,
         "unlimited": unlimited,
         "balance": balance,

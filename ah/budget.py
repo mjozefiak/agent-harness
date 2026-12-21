@@ -1,9 +1,8 @@
 """Quota pace regulator, billing guard, and atomic reservation planner.
 
-`budget.check` is strictly read-only: it never writes to SQLite or local state.
+`budget.check` records daily baselines, never attempts or reservations.
 Callers pass Decision.reservation unchanged to `state.record_intent`.
 """
-from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -11,12 +10,11 @@ import json
 import math
 import os
 from pathlib import Path
-import sqlite3
 from statistics import median
 from typing import Any, Mapping
 
 from . import account, config, ledger, models, pace, paths, state, usage
-from .meters.common import Meter, Window, format_iso, format_iso_us, parse_iso, utc_now
+from .meters.common import format_iso, format_iso_us, parse_iso, utc_now
 
 __all__ = [
     "Decision",
@@ -29,7 +27,7 @@ __all__ = [
 
 STRICT_EPS = Decimal("0.0001")
 DEFAULT_METER_MAX_AGE_SECONDS = 300.0
-# A finished Codex turn writes its rollout shortly before `ah done` releases the reservation.
+# Suggested retry time only. Waiting never makes a pre-release reading valid.
 CODEX_ROLLOUT_FLUSH_SECONDS = 120.0
 
 # 2026-12-20 calibration defaults when [budget.default_reservation.<provider>] is not yet in policy.toml.
@@ -75,25 +73,22 @@ def _is_zero_balance(value: Any) -> bool:
     return False
 
 
-def _last_release_info(provider: str, canonical_acct: str) -> tuple[datetime | None, datetime | None]:
-    """Read-only lookup of the latest reservation release (released_at, created_at) for an account."""
-    db_path = paths.database()
-    if not db_path.is_file():
-        return None, None
-    try:
-        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
-            db.execute("PRAGMA busy_timeout = 5000")
-            row = db.execute(
-                """SELECT released, created FROM reservations
-                   WHERE provider=? AND account=? AND released IS NOT NULL
-                   ORDER BY released DESC, id DESC LIMIT 1""",
-                (provider, canonical_acct),
-            ).fetchone()
-    except sqlite3.Error:
-        return None, None
-    if not row:
-        return None, None
-    return parse_iso(row[0]), parse_iso(row[1])
+def _reservation_snapshot(provider, account_name):
+    """A release cannot fall between the freshness check and the sum of holds."""
+    if not paths.database().is_file():
+        return None, {}
+    held = {}
+    with state.transaction() as db:
+        params = provider, account_name
+        released = db.execute("""SELECT MAX(released) FROM reservations
+                                 WHERE provider=? AND account=?""", params).fetchone()[0]
+        for window, points in db.execute("""SELECT window, points FROM reservations
+                                           WHERE provider=? AND account=? AND released IS NULL""", params):
+            held[window] = held.get(window, Decimal(0)) + Decimal(str(points))
+    stamp = parse_iso(released)
+    if released is not None and stamp is None:
+        raise ValueError("invalid reservation release timestamp")
+    return stamp, held
 
 
 def _fable_proved_included(meter: usage.Meter) -> bool:
@@ -335,42 +330,10 @@ def estimate_points(
 
 def _max_meter_age(source: str, policy: dict[str, Any]) -> float | None:
     """Codex readings come from rollouts only Codex writes, so their age is handled by
-    `_codex_assume_stale` (assumed resets and a margin), not by a refusal."""
+    `pace.effective_meter` (assumed resets and a margin), not by a refusal."""
     if source == "codex_rollout":
         return None
     return float(policy.get("meter_max_age_seconds", DEFAULT_METER_MAX_AGE_SECONDS))
-
-
-def _codex_assume_stale(meter: usage.Meter, policy: dict[str, Any], now_dt: datetime) -> usage.Meter:
-    """Adjust an old Codex sample instead of refusing it (Amendments 2, point 2).
-
-    A window whose reset time has passed is assumed to have reset (0%, `assumed_reset`).
-    The week window keeps the sampled value plus `codex_stale_margin` points per 24 h of
-    reading age, because other clients may have used the plan since.
-    """
-    read_dt = parse_iso(meter.read_at)
-    if read_dt is None:
-        return meter
-    age_days = max(0.0, (now_dt - read_dt).total_seconds() / 86400.0)
-    margin = float(policy["codex_stale_margin"]) * age_days
-    windows: dict[str, Window] = {}
-    assumed: list[str] = []
-    for name, win in meter.windows.items():
-        reset = parse_iso(win.resets_at)
-        if reset is not None and reset <= now_dt:
-            assumed.append(name)
-            since = (now_dt - reset).total_seconds() / 86400.0
-            used = 0.0 if name == "5h" else min(100.0, float(policy["codex_stale_margin"]) * max(1.0, since))
-            windows[name] = Window(used_percent=used, resets_at=win.resets_at)
-        elif name == "week":
-            windows[name] = Window(used_percent=min(100.0, win.used_percent + margin), resets_at=win.resets_at)
-        else:
-            windows[name] = win
-    meta = dict(meter.meta)
-    meta["assumed_reset"] = assumed
-    meta["stale_margin_points"] = round(margin, 2)
-    return Meter(windows=windows, source=meter.source, read_at=meter.read_at, ok=meter.ok,
-                 error=meter.error, meta=meta)
 
 
 def _window_cap_rule(policy: dict[str, Any], provider: str, win_name: str) -> tuple[Decimal, bool]:
@@ -411,7 +374,7 @@ def check(
     env: Mapping[str, str] | None = None,
     agy_settings_path: Path | None = None,
 ) -> Decision:
-    """Evaluate billing, quota caps, weekly pace and active holds without mutating state."""
+    """Evaluate billing, quota caps, weekly pace and active holds against a consistent reservation snapshot."""
     loaded = cfg if cfg is not None else config.load()
     policy = loaded["policy"]
     now_dt = now or utc_now()
@@ -453,55 +416,25 @@ def check(
     if (profile in restricted or resolved_profile in restricted) and provider != "anthropic":
         return Decision(False, f"profile {profile} is restricted to Anthropic", ())
 
-    # Amendment 1 #8 / Amendment 2 #7: the reading must be newer than the account's latest
-    # reservation release, and that release is looked up again after the reading, because a
-    # release landing during a 1-2 s read leaves its usage out of the numbers.
-    last_released, last_released_created = _last_release_info(provider, canonical_acct)
-
-    if meter is None:
-        require_fresh = fresh or canonical_acct == "anthropic-company"
-        meter = usage.read_account(
-            canonical_acct,
-            fresh=require_fresh,
-            cfg=loaded,
-            now=now_dt,
-            min_fresh_after=last_released,
-        )
-        again, again_created = _last_release_info(provider, canonical_acct)
-        if again != last_released:
-            last_released, last_released_created = again, again_created
+    last_released, _ = _reservation_snapshot(provider, canonical_acct)
+    supplied = meter is not None
+    for retry in (False, True):
+        if not supplied:
             meter = usage.read_account(
-                canonical_acct, fresh=True, cfg=loaded, now=now_dt, min_fresh_after=last_released
+                canonical_acct, fresh=retry or fresh or canonical_acct == "anthropic-company",
+                cfg=loaded, now=now_dt, min_fresh_after=last_released,
             )
-            final, _ = _last_release_info(provider, canonical_acct)
-            if final != last_released:
-                return Decision(
-                    False,
-                    f"{canonical_acct}: a reservation was released while reading the meter; retry",
-                    (),
-                    meter_before=asdict(meter),
-                )
+        base_estimates = estimate_points(loaded, canonical_acct, model, profile)
+        latest, held_by_win = _reservation_snapshot(provider, canonical_acct)
+        if latest == last_released:
+            break
+        if supplied or retry:
+            return Decision(False, f"{canonical_acct}: a reservation was released while reading the meter; retry",
+                            (), meter_before=asdict(meter))
+        last_released = latest
 
-    if meter.ok and meter.source == "codex_rollout":
-        meter = _codex_assume_stale(meter, policy, now_dt)
-
+    meter = pace.effective_meter(meter, policy, now_dt)
     meter_dict = asdict(meter)
-
-    # Billing guard (fail closed).
-    ok_billing, billing_reason = billing_guard(
-        canonical_acct,
-        meter=meter,
-        cfg=loaded,
-        env=env,
-        agy_settings_path=agy_settings_path,
-    )
-    if not ok_billing:
-        resume = None
-        if provider == "go" and "month" in meter.windows:
-            month_win = meter.windows["month"]
-            if Decimal(str(month_win.used_percent)) >= Decimal(str(policy["go_month_stop_percent"])):
-                resume = month_win.resets_at or None
-        return Decision(False, billing_reason, (), meter_before=meter_dict, resume_at=resume)
 
     if not meter.ok:
         return Decision(False, f"{canonical_acct}: meter error ({meter.error})", (), meter_before=meter_dict)
@@ -526,27 +459,37 @@ def check(
             (),
             meter_before=meter_dict,
         )
-    if last_released is not None:
+    if last_released is not None and read_dt <= last_released:
+        resume = None
         if meter.source == "codex_rollout":
-            cutoff = last_released_created or last_released
-            since_release = (now_dt - last_released).total_seconds()
-            if read_dt < cutoff and since_release < CODEX_ROLLOUT_FLUSH_SECONDS:
-                # The turn just ended and its rollout may not be written yet.
-                return Decision(
-                    False,
-                    f"{canonical_acct}: codex rollout ({meter.read_at}) predates the reservation released "
-                    f"{int(since_release)}s ago; retry shortly",
-                    (),
-                    meter_before=meter_dict,
-                    resume_at=format_iso(last_released + timedelta(seconds=CODEX_ROLLOUT_FLUSH_SECONDS)),
-                )
-        elif read_dt <= last_released:
-            return Decision(
-                False,
-                f"{canonical_acct}: meter reading ({meter.read_at}) is not newer than last reservation release ({format_iso_us(last_released)})",
-                (),
-                meter_before=meter_dict,
-            )
+            retry_at = last_released + timedelta(seconds=CODEX_ROLLOUT_FLUSH_SECONDS)
+            if retry_at > now_dt:
+                resume = format_iso(retry_at)
+        return Decision(
+            False,
+            f"{canonical_acct}: meter reading ({meter.read_at}) is not newer than last reservation release "
+            f"({format_iso_us(last_released)})",
+            (), meter_before=meter_dict, resume_at=resume,
+        )
+
+    # Even a refused route (including skip_peak) sets the day's baseline.
+    day_start = pace.snapshot(canonical_acct, meter, policy, now_dt)
+
+    # Billing guard (fail closed).
+    ok_billing, billing_reason = billing_guard(
+        canonical_acct,
+        meter=meter,
+        cfg=loaded,
+        env=env,
+        agy_settings_path=agy_settings_path,
+    )
+    if not ok_billing:
+        resume = None
+        if provider == "go" and "month" in meter.windows:
+            month_win = meter.windows["month"]
+            if Decimal(str(month_win.used_percent)) >= Decimal(str(policy["go_month_stop_percent"])):
+                resume = month_win.resets_at or None
+        return Decision(False, billing_reason, (), meter_before=meter_dict, resume_at=resume)
 
     # Explicit rate-limited flags block launch.
     if meter.meta.get("rate_limited") or meter.meta.get("rate_limit_reached_type"):
@@ -575,16 +518,10 @@ def check(
                 meter_before=meter_dict,
             )
 
-    # Fable plan inclusion check (Amendment #7: live no-skip_spend proof OR explicit confirmation).
-    if model_cfg.get("requires_included_plan"):
-        if not (_fable_proved_included(meter) or account.is_confirmed(canonical_acct, "fable_included_confirmed", cfg=loaded)):
-            return Decision(
-                False,
-                f"{canonical_acct}/{model}: plan inclusion not confirmed — live endpoint did not prove "
-                f"credits_can_pay=no/can_toggle=false with fable allowance; run: ah account {canonical_acct} confirm fable-included",
-                (),
-                meter_before=meter_dict,
-            )
+    if model_cfg.get("requires_included_plan") or req_win == "fable":
+        if not _fable_proved_included(meter):
+            return Decision(False, f"{canonical_acct}/{model}: live meter did not prove plan inclusion",
+                            (), meter_before=meter_dict)
 
     # Go DeepSeek peak hours (x2): applied ONLY by W3 (Amendments 1 #2, 2 #8).
     # A route marked skip_peak is denied during a peak so the launcher falls through to the
@@ -614,7 +551,6 @@ def check(
         multiplier = Decimal(str(model_cfg["peak"]["multiplier"]))
 
     # Resolve per-window estimates (explicit est_points take precedence; fallback to [budget.*]).
-    base_estimates = estimate_points(loaded, canonical_acct, model, profile)
     resolved_est: dict[str, Decimal] = {}
     for w in required_windows:
         if est_points is not None and w in est_points:
@@ -628,33 +564,14 @@ def check(
             return Decision(False, f"estimate for window {w} out of (0, 100]: {pts}", (), meter_before=meter_dict)
         resolved_est[w] = pts
 
-    # Read active holds without creating state.db if absent.
-    held_by_win: dict[str, Decimal] = {w: Decimal("0") for w in required_windows}
-    if paths.database().is_file():
-        for row in state.active_reservations(provider, canonical_acct):
-            rw = row["window"]
-            if rw in held_by_win:
-                held_by_win[rw] += Decimal(str(row["points"]))
-
     reservations: list[state.Reservation] = []
     denials: list[str] = []
     resume_at: str | None = None
 
-    # The day's first reading of every paced window becomes its used_at_day_start, even
-    # when this very check is denied by something else.
-    day_start: dict[str, float | None] = {}
-    for w, win in meter.windows.items():
-        if w in pace.PACED_WINDOWS and win.resets_at:
-            try:
-                day_start[w] = pace.used_at_day_start(
-                    canonical_acct, w, win.used_percent, win.resets_at, now_dt, policy)
-            except (OSError, ValueError, sqlite3.Error):
-                day_start[w] = None
-
     for w in required_windows:
         win = meter.windows[w]
         used = Decimal(str(win.used_percent))
-        held = held_by_win[w]
+        held = held_by_win.get(w, Decimal(0))
         est = resolved_est[w]
         projected = used + held + est
         cap, strict = _window_cap_rule(policy, provider, w)
@@ -675,23 +592,25 @@ def check(
                     resume_at = _later_iso(resume_at, win.resets_at)
             continue
 
+        capacity = cap - used - (STRICT_EPS if strict else Decimal("0"))
         # Daily pace allowance for week, fable and month (Amendments 2 #1); 5h windows use the cap only.
         if w in pace.PACED_WINDOWS and win.resets_at:
             used_start = day_start.get(w)
             if used_start is None:
                 denials.append(f"{canonical_acct}/{w}: pace snapshot unavailable")
                 continue
-            ok_pace, pace_reason, pace_resume = pace.evaluate(
+            pace_capacity, pace_reason, pace_resume = pace.evaluate(
                 cap=float(cap), used_now=float(used), used_start=used_start, held=float(held),
                 est=float(est), resets_at=win.resets_at, now=now_dt, policy=policy,
             )
-            if not ok_pace:
+            if pace_reason:
                 denials.append(f"{canonical_acct}/{w}: {pace_reason}")
                 resume_at = _later_iso(resume_at, pace_resume)
                 continue
 
-        headroom = cap - used - (STRICT_EPS if strict else Decimal("0"))
-        capacity = max(Decimal("0"), headroom)
+            # record_intent checks this against concurrent holds under its write lock.
+            if pace_capacity is not None:
+                capacity = min(capacity, Decimal(str(pace_capacity)))
         if held + est > capacity:
             denials.append(
                 f"{canonical_acct}/{w}: held {held:.2f}% + est {est:.2f}% exceeds capacity {capacity:.4f}%"

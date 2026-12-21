@@ -91,6 +91,15 @@ class DailyPaceTests(IsolatedTest):
         self.assertFalse(bad.allowed)
         self.assertIn("go/month: daily pace", bad.reason)
 
+    def test_two_prior_decisions_cannot_overbook_the_daily_allowance(self):
+        first, second = [self.check(week_meter(40), 6) for _ in range(2)]
+        args = dict(task_id="T", repo="lintel", role="qa", profile="qa", provider="anthropic",
+                    account="anthropic-private", client="claude", model=QA[1], cwd="/tmp")
+        state.record_intent(**args, name="first", reservation=first.reservation)
+        with self.assertRaises(state.CapacityError):
+            state.record_intent(**args, name="second", reservation=second.reservation)
+        self.assertEqual(len(state.attempts()), 1)
+
     def test_reservations_count_against_the_days_allowance(self):
         meter = week_meter(40.0)
         first = self.check(meter, 6.0)
@@ -123,6 +132,26 @@ class CodexStaleTests(IsolatedTest):
         self.assertEqual(before["windows"]["week"]["used_percent"], 50.0)
         self.assertEqual(before["meta"]["assumed_reset"], ["5h"])
 
+    def test_first_usage_and_first_check_take_the_same_effective_snapshot(self):
+        sample = self.meter(100, 55, read_at="2026-12-17T20:00:00Z",
+                            five_reset="2026-12-18T01:00:00Z", week_reset="2026-12-24T20:00:00Z")
+        for usage_first in (True, False):
+            if usage_first:
+                pace.record_day_start({"codex-plus": sample}, config.load()["policy"], NOW)
+            self.assertTrue(self.check(sample).allowed)
+            with state.transaction() as db:
+                self.assertEqual(db.execute("SELECT used FROM pace_snapshots").fetchone()[0], 70)
+                db.execute("DELETE FROM pace_snapshots")
+
+    def test_only_the_expired_codex_limit_flag_is_cleared(self):
+        sample = self.meter(100, 20, read_at="2026-12-19T20:00:00Z",
+                            five_reset="2026-12-20T01:00:00Z", week_reset="2026-12-24T20:00:00Z")
+        sample.meta["rate_limit_reached_type"] = "primary"
+        self.assertTrue(self.check(sample).allowed)
+        for flag in ("secondary", "unknown"):
+            sample.meta["rate_limit_reached_type"] = flag
+            self.assertFalse(self.check(sample).allowed)
+
     def test_the_stale_margin_can_still_close_the_week(self):
         old = self.meter(30.0, 82.0, read_at="2026-12-18T20:00:00Z",
                          five_reset="2026-12-19T01:00:00Z", week_reset="2026-12-24T00:00:00Z")
@@ -143,7 +172,7 @@ class CodexStaleTests(IsolatedTest):
         decision = self.check(fresh)
         self.assertEqual(decision.meter_before["windows"]["week"]["used_percent"], 40.0 + 5 * (60 / 86400))
 
-    def test_a_just_finished_turn_waits_for_its_rollout_but_an_old_release_does_not(self):
+    def test_rollout_must_postdate_release_even_after_the_retry_time(self):
         created, released = "2026-12-20T19:00:00Z", "2026-12-20T19:59:50Z"
         aid = state.record_intent(task_id="T", repo="lintel", name="cx", role="impl", profile="worker-web",
                                   provider="codex", account="codex-plus", client="codex",
@@ -157,8 +186,14 @@ class CodexStaleTests(IsolatedTest):
         soon = self.check(sample)
         self.assertFalse(soon.allowed)
         self.assertEqual(soon.resume_at, "2026-12-20T20:01:50Z")
+        for timestamp in ("2026-12-20T19:45:00Z", released):
+            sample.read_at = timestamp
+            self.assertFalse(self.check(sample).allowed)
+        sample.read_at = created
         with state.transaction() as db:
             db.execute("UPDATE reservations SET released=? WHERE attempt_id=?", ("2026-12-20T19:30:00Z", aid))
+        self.assertFalse(self.check(sample).allowed)
+        sample.read_at = "2026-12-20T19:30:00.000001Z"
         self.assertTrue(self.check(sample).allowed)
 
 
@@ -179,6 +214,21 @@ class ReleaseRaceTests(IsolatedTest):
         older = _meter("anthropic_oauth", read_at="2026-12-20T20:00:10.400000Z")
         self.assertFalse(budget.check(*QA, {"5h": 1.0, "week": 1.0}, now=NOW + timedelta(seconds=11),
                                       meter=older).allowed)
+
+    def test_release_during_estimation_forces_a_new_sample_with_updated_spend(self):
+        real = budget.estimate_points
+        def estimate(*args):
+            if read.call_count == 1:
+                self.release("2026-12-20T19:59:59.900000Z")
+            return real(*args)
+
+        with patch.object(usage, "read_account", side_effect=[week_meter(40, five_h=78),
+                                                              week_meter(40, five_h=83, now=NOW + timedelta(seconds=1))]) as read, \
+                patch.object(budget, "estimate_points", side_effect=estimate):
+            denied = budget.check(*QA, now=NOW)
+        self.assertEqual(read.call_count, 2)
+        self.assertFalse(denied.allowed)
+        self.assertIn("88.00%", denied.reason)
 
     def test_a_release_during_the_reading_forces_a_second_reading(self):
         calls = []
@@ -228,6 +278,17 @@ class PeakRouteTests(IsolatedTest):
         other = budget.check("go", "glm-5.3", "worker-app", self.GO, batch=False, now=peak,
                              meter=self.meter("2026-12-21T02:29:00Z"))
         self.assertTrue(other.allowed, other.reason)
+
+    def test_skip_peak_still_records_the_first_reading(self):
+        account.confirm("go", "use-balance-off", True)
+        peak = datetime(2026, 12, 21, 2, 30, tzinfo=timezone.utc)
+        for when, used, reason in ((peak, 40, "skipped"), (peak + timedelta(hours=1.5), 55, "daily pace")):
+            meter = self.meter(format_iso_us(when))
+            meter.windows["week"] = Window(used, "2026-12-27T04:00:00Z")
+            decision = budget.check("go", "deepseek-v4.1-flash", "worker-app",
+                                    dict(self.GO, week=2), now=when, meter=meter)
+            self.assertFalse(decision.allowed)
+            self.assertIn(reason, decision.reason)
 
     def test_a_peak_starting_soon_already_counts_for_batch_work(self):
         account.confirm("go", "use-balance-off", True)

@@ -323,10 +323,10 @@ class BudgetTests(IsolatedTest):
         self.assertTrue(dec3.allowed, dec3.reason)
         self.assertEqual([r.window for r in dec3.reservation], ["5h", "week", "fable"])
 
-        # Explicit confirmation also allows when window is present and extra_usage=false.
+        # An owner confirmation cannot replace missing live proof.
         account.confirm("anthropic-private", "fable-included", True)
         dec4 = budget.check("anthropic-private", "claude-fable-5-2", "spec", {"5h": 5.0, "week": 2.0, "fable": 5.0}, now=NOW, meter=m_unproved)
-        self.assertTrue(dec4.allowed, dec4.reason)
+        self.assertFalse(dec4.allowed, dec4.reason)
 
     def test_go_deepseek_peak_window_deferral_and_multiplier(self):
         account.confirm("go", "use-balance-off", True)

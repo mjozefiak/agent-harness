@@ -121,6 +121,8 @@ class Adapter:
                 advisor_route = self.cfg["models"].get(advisor)
                 if not advisor_route or advisor_route["provider"] != "anthropic" or advisor_route.get("dominated"):
                     raise ValueError("claude: unsupported advisor model")
+                if advisor_route.get("required_window") == "fable" or advisor_route.get("requires_included_plan"):
+                    raise ValueError("claude: Fable advisor sublimit is not reserved")
                 argv += ["--advisor", advisor]
             if spec.orchestrator:
                 argv += ["--disallowedTools", "Edit Write NotebookEdit"]

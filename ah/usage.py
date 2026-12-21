@@ -128,7 +128,7 @@ def _cache_hit(
     meter = _deserialize_meter(entry.get("meter"))
     if meter is None or not meter.ok:
         return None
-    if min_fresh_after is not None and meter.source != "codex_rollout":
+    if min_fresh_after is not None:
         sample_dt = parse_iso(meter.read_at)
         if sample_dt is None or sample_dt <= min_fresh_after:
             return None

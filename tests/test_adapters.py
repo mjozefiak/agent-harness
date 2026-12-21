@@ -28,6 +28,11 @@ class AdapterTests(IsolatedTest):
         self.assertNotIn("-p", command.argv)
         return command
 
+    def test_fable_advisor_requires_an_unavailable_sublimit_reservation(self):
+        for advisor in ("fable", "claude-fable-5-2"):
+            with self.assertRaisesRegex(ValueError, "Fable advisor"):
+                self.build("claude", "anthropic-private", "opus", advisor=advisor)
+
     def test_claude_accounts_and_orchestrator(self):
         private = self.build("claude", "anthropic-private", "haiku", "low", advisor="opus", orchestrator=True)
         self.assertEqual(private.env, {})
