@@ -7,7 +7,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Iterable
+from typing import Iterable, NamedTuple
 
 from . import paths
 
@@ -15,7 +15,9 @@ ACTIVE = ("intent", "launched", "running", "reported")
 FINAL = ("accepted", "rejected", "failed", "abandoned")
 # Only mark_launched can attach a terminal and enter "launched".
 _TRANSITIONS = {
-    "intent": {"failed", "abandoned"},
+    # A report from the agent itself proves the launch happened, even when `ah launch`
+    # died before recording the terminal.
+    "intent": {"reported", "failed", "abandoned"},
     "launched": {"running", "reported", "failed", "abandoned"},
     "running": {"reported", "failed", "abandoned"},
     "reported": set(FINAL),
@@ -66,7 +68,27 @@ _WORKTREE_HISTORY = (
     "DROP TABLE worktrees_v1",
     "CREATE UNIQUE INDEX owned_path ON worktrees(path) WHERE removed IS NULL",
 )
-_MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY)
+# used_at_day_start per window for the daily pace allowance, and retry bookkeeping
+# so that unreachable notification targets are eventually given up on.
+_PACE_AND_NOTIFY = (
+    """CREATE TABLE pace_snapshots (
+        account TEXT NOT NULL, window TEXT NOT NULL, day TEXT NOT NULL,
+        used REAL NOT NULL, resets_at TEXT NOT NULL, taken TEXT NOT NULL,
+        PRIMARY KEY(account, window, day))""",
+    "ALTER TABLE notifications ADD COLUMN tries INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE notifications ADD COLUMN abandoned TEXT",
+)
+# The day's snapshot keeps the raw reading and, apart from it, the points a stale Codex
+# reading was widened by. Rows written before this column hold an effective value (raw plus a
+# margin nobody recorded), and comparing a later raw reading with it undercounts the day's
+# spending: the first fresh reading would replace the baseline and wipe out what was spent.
+# Those rows cannot be repaired, so they are discarded; the next evaluation takes a baseline
+# from a fresh reading, with its margin kept apart.
+_STALE_MARGIN = (
+    "ALTER TABLE pace_snapshots ADD COLUMN stale_margin REAL NOT NULL DEFAULT 0",
+    "DELETE FROM pace_snapshots",
+)
+_MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY, _PACE_AND_NOTIFY, _STALE_MARGIN)
 
 
 class StateError(ValueError):
@@ -75,6 +97,11 @@ class StateError(ValueError):
 
 class CapacityError(StateError):
     """The available quota changed before the reservation could be committed."""
+
+
+class DayStart(NamedTuple):
+    used: float          # raw reading at the start of the local day
+    stale_margin: float  # points added on top of it for cap checks only
 
 
 @dataclass(frozen=True)
@@ -171,14 +198,18 @@ def _json(meter):
     return json.dumps(meter, allow_nan=False) if meter is not None else None
 
 
+def new_attempt_id() -> str:
+    return "a_" + secrets.token_hex(8)
+
+
 def record_intent(*, task_id: str, repo: str, name: str, role: str, profile: str,
                   provider: str, account: str, client: str, model: str, cwd: str,
                   run_id: str | None = None, title: str = "", effort: str | None = None,
                   parent_terminal: str | None = None, worktree: str | None = None,
                   base_sha: str | None = None, brief: str | None = None,
                   report_path: str | None = None, meter_before: dict | None = None,
-                  reservation: Iterable[Reservation] = ()) -> str:
-    attempt_id = "a_" + secrets.token_hex(8)
+                  reservation: Iterable[Reservation] = (), attempt_id: str | None = None) -> str:
+    attempt_id = attempt_id or new_attempt_id()
     with transaction() as db:
         # BEGIN IMMEDIATE serializes the check and insert, including across runs.
         if db.execute(f"SELECT 1 FROM attempts WHERE name=? AND status IN {ACTIVE}",
@@ -308,3 +339,30 @@ def active_reservations(provider: str, account: str) -> list[dict]:
                              WHERE provider=? AND account=? AND released IS NULL ORDER BY id""",
                           (provider, account))
         return [dict(row) for row in rows]
+
+
+def day_start_snapshot(account: str, window: str, day: str, used: float, resets_at: str,
+                       stale_margin: float = 0.0) -> DayStart:
+    """Return the day's starting reading, recording this one if it is the day's first.
+
+    `used` is always the raw reading and `stale_margin` the points a stale reading was
+    widened by; they are never added together here, so a later fresh reading is compared with
+    like. A window that reset since the stored reading (its resets_at moved, or usage fell)
+    starts a new snapshot from the current reading.
+    """
+    from datetime import datetime  # local: keep module import free of side effects
+    with transaction() as db:
+        row = db.execute("""SELECT used, resets_at, stale_margin FROM pace_snapshots
+                            WHERE account=? AND window=? AND day=?""", (account, window, day)).fetchone()
+        if row is not None:
+            try:
+                moved = abs((datetime.fromisoformat(resets_at.replace("Z", "+00:00"))
+                             - datetime.fromisoformat(row["resets_at"].replace("Z", "+00:00"))
+                             ).total_seconds()) > 3600
+            except ValueError:
+                moved = True
+            if not moved and used >= row["used"] - 1e-6:
+                return DayStart(row["used"], row["stale_margin"])
+        db.execute("""INSERT OR REPLACE INTO pace_snapshots(account, window, day, used, resets_at, taken, stale_margin)
+                      VALUES (?,?,?,?,?,?,?)""", (account, window, day, used, resets_at, now(), stale_margin))
+        return DayStart(used, stale_margin)

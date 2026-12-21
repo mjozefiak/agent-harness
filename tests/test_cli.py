@@ -21,7 +21,7 @@ class CliTests(IsolatedTest):
     def test_config(self):
         self.assertEqual(self.cli("config", "validate"), "OK\n")
         self.assertIn("profiles", json.loads(self.cli("config", "show", "--json")))
-        (self.root / "ah-local.toml").write_text('[roles]\nimpl="typo"\n')
+        self.local_toml.write_text('[roles]\nimpl="typo"\n')
         self.assertIn("roles.impl", self.cli("config", "validate", code=1))
 
     def test_state(self):

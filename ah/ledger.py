@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from typing import Iterator
 
-from . import config, models, paths
+from . import config, locks, models, paths
 from .state import now
 
 _IDS = ("attempt_id", "run_id", "task_id")
@@ -82,6 +82,18 @@ def read() -> Iterator[dict]:
                 yield event
             elif event["v"] == 2 and event.get("ev") in _EVENTS and _valid_ids(event):
                 yield event
+
+
+def ensure_start(row, *, cli_version=None):
+    """Serialize launch and crash recovery so a fast report cannot duplicate a start."""
+    fields = ("name", "role", "profile", "provider", "account", "client", "model",
+              "effort", "terminal", "meter_before")
+    with locks.state_lock("starts"):
+        if any(event.get("v") == 2 and event.get("ev") == "start"
+               and all(event[key] == row[key] for key in _IDS) for event in read()):
+            return
+        append("start", **{key: row[key] for key in (*_IDS, *fields)},
+               t=row["t_launch"] or row["t_intent"], harness="ah", cli_version=cli_version)
 
 
 def _starts():

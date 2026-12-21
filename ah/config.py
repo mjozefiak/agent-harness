@@ -1,10 +1,13 @@
 """Read and validate the registry and local overrides without probing clients."""
 import json
 import math
+import os
 import re
+import sys
 import tomllib
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import models, paths
 
@@ -29,14 +32,71 @@ def _merge(base, patch):
             base[key] = value
 
 
+def _keep_legacy(legacy):
+    """Take the migrated file out of the way without ever replacing an earlier copy: the first goes
+    to `.migrated`, later ones to `.migrated.<UTC time>`. A file that cannot be moved stays."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    names = [legacy.name + ".migrated"]
+    names += [legacy.name + f".migrated.{stamp}" + (f"-{n}" if n else "") for n in range(1000)]
+    for name in names:
+        try:
+            os.link(legacy, legacy.with_name(name))  # fails, never replaces, if the name is taken
+        except FileExistsError:
+            continue
+        except OSError:
+            return
+        try:
+            legacy.unlink()
+        except OSError:
+            pass
+        return
+
+
+def _migrate_local():
+    """Move a legacy `<state dir>/ah-local.toml` to the owner-only config directory.
+
+    The state directory contains places a sandboxed agent may be allowed to write to, and
+    everything `ah` reads as configuration must stay out of its reach. The legacy file is
+    copied once, never overwritten, and kept as `ah-local.toml.migrated` for reference (an
+    earlier `.migrated` is never replaced: the next copy is `.migrated.<UTC time>`)."""
+    legacy, current = paths.legacy_local_config(), paths.local_config()
+    if not legacy.is_file() or legacy.is_symlink():
+        return
+    if current.exists():
+        print(f"ah: warning: ignoring {legacy}: local overrides are read only from {current}",
+              file=sys.stderr)
+        return
+    current.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = current.with_name(current.name + f".{os.getpid()}.tmp")
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as target:
+            target.write(legacy.read_bytes())
+        os.link(temporary, current)  # fails, never replaces, if another process migrated first
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise ConfigError(f"cannot migrate {legacy} to {current}: {exc.strerror}") from exc
+    finally:
+        temporary.unlink(missing_ok=True)
+    _keep_legacy(legacy)
+    print(f"ah: warning: moved {legacy} to {current}; local overrides are no longer read from "
+          "the state directory", file=sys.stderr)
+
+
+def _local():
+    _migrate_local()
+    try:
+        return _read(paths.local_config())
+    except FileNotFoundError:
+        return {}
+
+
 def load(root: Path = paths.CONFIG) -> dict:
     cfg = {"repos": {p.stem: _read(p) for p in sorted((root / "repos").glob("*.toml"))}}
     for name in ("providers", "models", "policy"):
         _merge(cfg, _read(root / f"{name}.toml"))
-    try:
-        local = _read(paths.state_dir() / "ah-local.toml")
-    except FileNotFoundError:
-        local = {}
+    local = _local()
     policy = local.get("policy", {})
     if isinstance(policy, dict):
         for old, new in (("max_review_rounds", "review_rounds_max"),
@@ -45,9 +105,38 @@ def load(root: Path = paths.CONFIG) -> dict:
                 _check(new not in policy, f"policy.{new} (also set as {old})")
                 policy[new] = policy.pop(old)
     _merge(cfg, local)
+    _default_ah(cfg.get("clients"))
     _account_overrides(cfg.get("accounts"))
     validate(cfg)
     return cfg
+
+
+def _default_ah(clients):
+    if isinstance(clients, dict):
+        clients.setdefault("ah", str(paths.ROOT / "bin/ah"))
+
+
+def client_path(name: str, cfg: dict | None = None) -> str:
+    """Absolute path of a configured client: the only way `ah` itself finds `hc`, `agy`, an
+    agent client or `ah` (the agent's `PATH` is built from the same table).
+
+    Without `cfg` only `[clients]` is read, so an unrelated problem in the rest of the
+    configuration cannot stop `hc` calls in the middle of a wait or a cleanup."""
+    if cfg is not None:
+        clients = cfg["clients"]
+    else:
+        clients = _read(paths.CONFIG / "providers.toml").get("clients", {})
+        local = _local().get("clients", {})
+        _check(isinstance(clients, dict) and isinstance(local, dict), "clients")
+        _merge(clients, local)
+        _default_ah(clients)
+        _clients(clients)
+    location = clients.get(name)
+    _check(isinstance(location, str), f"clients.{name}")
+    path = Path(location).expanduser()
+    if not path.is_absolute():
+        raise ConfigError(f"{name}: executable path must be absolute")
+    return str(path)
 
 
 def _check(condition, where):
@@ -81,7 +170,8 @@ def _account_overrides(accounts):
     except FileNotFoundError:
         return
     except ValueError as exc:
-        raise ConfigError("invalid accounts.json") from exc
+        raise ConfigError(f"accounts.json is unreadable ({path}): fix it or restore the file; "
+                          "nothing can start until it parses") from exc
 
     # W3 atomically replaces the whole file. Only project switch and confirmation
     # values, never billing rules, paths or account definitions.
@@ -160,9 +250,14 @@ def _model(cfg, name, m):
     _check(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", name), where)
     _check(set(m["roles"]) <= cfg["profiles"].keys(), where + ".roles")
     provider = m["provider"]
-    for client in m["clients"]:
-        _check(any(a["provider"] == provider and client in a["clients"]
-                   for a in cfg["accounts"].values()), where + ".clients/provider")
+    # The registry lists what a model supports; accounts decide which clients may be used
+    # (opencode can be switched off per account), so one permitted client is enough.
+    _check(set(m["clients"]) <= _CLIENTS.get(provider, set()), where + ".clients/provider")
+    _check(any(a["provider"] == provider and set(m["clients"]) & set(a["clients"])
+               for a in cfg["accounts"].values()), where + ".clients/provider")
+    if provider == "anthropic" and name.startswith(("claude-fable", "fable")):
+        _check(m.get("required_window") == "fable" and m.get("requires_included_plan"),
+               where + ".fable sublimit")
     if provider == "go":
         _check(not name.lower().startswith(("claude", "opus", "sonnet", "haiku", "fable")), where)
     if provider == "google":
@@ -223,33 +318,69 @@ def _budget(cfg):
         _check(profile in cfg["profiles"] and _positive(factor), f"budget.profile_factor.{profile}")
 
 
+def _clients(clients):
+    _fields(clients, "clients", dict.fromkeys(("claude", "codex", "agy", "opencode", "ah", "hc"), str))
+    for name, location in clients.items():
+        _check(location.startswith(("/", "~/")) and ":" not in location, f"clients.{name}")
+        if name in ("ah", "hc"):
+            _check(Path(location).name == name, f"clients.{name}")
+
+
+_COAUTHOR = re.compile(r"[^<>\r\n\x00]+ <[^<>\s@]+@[^<>\s@]+>")
+
+
+def _commit(cfg):
+    section = cfg.get("commit", {})
+    _fields(section, "commit", {}, dict(coauthors=dict))
+    for model, trailer in section.get("coauthors", {}).items():
+        _check(model in cfg["models"], f"commit.coauthors.{model}")
+        _check(isinstance(trailer, str) and _COAUTHOR.fullmatch(trailer),
+               f"commit.coauthors.{model} (use \"Name <address>\")")
+
+
 def validate(cfg: dict) -> None:
-    keys = "accounts models aliases policy budget profiles roles role_routes repos".split()
-    _fields(cfg, "config", dict.fromkeys(keys, dict))
+    keys = "accounts clients models aliases policy budget profiles roles role_routes repos".split()
+    _fields(cfg, "config", dict.fromkeys(keys, dict), dict(commit=dict))
     for key in keys:
         _check(cfg[key] or key == "role_routes", key)
     for name, a in cfg["accounts"].items():
         _account(name, a)
+    _clients(cfg["clients"])
     _budget(cfg)
     for name, m in cfg["models"].items():
         _model(cfg, name, m)
+    _commit(cfg)
     for alias, name in cfg["aliases"].items():
         _check(isinstance(name, str) and name in cfg["models"] and alias not in cfg["models"],
                f"aliases.{alias}")
     policy = cfg["policy"]
     percentages = ["target_percent", "claude_owner_reserve_percent", "go_month_stop_percent"]
     _fields(policy, "policy", dict.fromkeys(percentages, int) | dict(
-        pace_margin=(int, float), pace_relax_hours=(int, float),
-        disk_min_free_gb=int, notify_blocking_per_day=int,
+        pace_burst=(int, float), pace_relax_hours=(int, float), pace_timezone=str,
+        codex_stale_margin=(int, float), confirmation_valid_days=int, agent_path=list,
+        peak_lookahead_minutes=int, trash_retention_days=int, reports_root=str,
+        disk_min_free_gb=int, notify_blocking_per_day=int, reported_terminal_grace_seconds=int,
         review_rounds_max=int, retry_budget_per_ticket=int, anthropic_only=list,
         go_forbid_claude=bool, agy_only_gemini=bool))
     for key in percentages:
         _check(0 < policy[key] <= 100, "policy." + key)
-    _check(0 <= policy["pace_margin"] <= 100, "policy.pace_margin")
+    _check(1 <= policy["pace_burst"] <= 10, "policy.pace_burst")
+    _check(0 <= policy["codex_stale_margin"] <= 100, "policy.codex_stale_margin")
+    _check(policy["confirmation_valid_days"] > 0, "policy.confirmation_valid_days")
+    _check(policy["trash_retention_days"] > 0, "policy.trash_retention_days")
+    _check(policy["reports_root"].startswith(("/", "~/")) and "\x00" not in policy["reports_root"],
+           "policy.reports_root")
+    _check(0 <= policy["peak_lookahead_minutes"] <= 240, "policy.peak_lookahead_minutes")
+    try:
+        ZoneInfo(policy["pace_timezone"])
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        raise ConfigError("invalid or missing policy.pace_timezone") from None
+    _strings(policy["agent_path"], "policy.agent_path")
+    _check(all(p.startswith("/") for p in policy["agent_path"]), "policy.agent_path")
     _check(0 <= policy["pace_relax_hours"] < math.inf, "policy.pace_relax_hours")
     for key in ("disk_min_free_gb", "review_rounds_max"):
         _check(policy[key] > 0, "policy." + key)
-    for key in ("notify_blocking_per_day", "retry_budget_per_ticket"):
+    for key in ("notify_blocking_per_day", "retry_budget_per_ticket", "reported_terminal_grace_seconds"):
         _check(policy[key] >= 0, "policy." + key)
     _check(policy["go_forbid_claude"] and policy["agy_only_gemini"], "policy guards")
     _strings(policy["anthropic_only"], "policy.anthropic_only")

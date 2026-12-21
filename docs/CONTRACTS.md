@@ -1,4 +1,4 @@
-# Block A integration contracts — Amendments 1 applied
+# Block A integration contracts — Amendments 1 and 2 applied
 
 W1 implements the shared APIs below. W2–W4 replace only their own stubs and
 add their own tests. The signatures in those sections are the interfaces to
@@ -28,11 +28,23 @@ Python callers receive exceptions or the explicit negative results below.
 - `paths.ROOT`, `paths.CONFIG` are Path constants. `paths.state_dir()`,
   `paths.database()`, `paths.ledger()` return Path and honor AH_STATE_DIR at call time.
 - `config.load(root: Path = paths.CONFIG) -> dict` reads providers, models,
-  policy and repos/*.toml (keyed by stem), merges ah-local.toml recursively
-  and applies optional `$AH_STATE_DIR/accounts.json` last, then validates.
+  policy and repos/*.toml (keyed by stem), merges the owner's local overrides recursively
+  (`paths.local_config()`, default `~/.config/agent-harness/local.toml`, `AH_CONFIG_DIR`
+  overrides the directory; never read from a directory an agent may write) and applies optional `$AH_STATE_DIR/accounts.json` last, then validates.
   Arrays replace whole arrays. Strings retain ~ until use.
   `config.validate(cfg: dict) -> None` raises ConfigError(ValueError) on an
   invalid schema or reference. Missing required files raise OSError.
+  `config.client_path(name: str, cfg: dict | None = None) -> str` is the one way `ah`
+  finds `hc`, `agy`, an agent client or `ah`: the absolute `[clients]` path (merged with
+  local.toml, `~` expanded, same validation). Without `cfg` it reads only `[clients]`.
+  A legacy `<state dir>/ah-local.toml` is copied once to the new place (0600, never over an
+  existing file), kept as `ah-local.toml.migrated`, and the move is warned about on stderr; an
+  earlier `.migrated` is never replaced: the next copy is `ah-local.toml.migrated.<UTC time>`
+  (`%Y%m%dT%H%M%SZ`, with `-<n>` on a collision); when both exist the legacy file is ignored
+  with a warning.
+  Launch, wait, reap, disk, the agy meter and the adapters use it; none names a program literally.
+  The optional `[commit.coauthors]` table maps a canonical model ID to a
+  `Name <address>` trailer value.
 - Top-level maps are accounts, models, aliases, policy, budget, profiles, roles,
   role_routes and repos. Account IDs select subscriptions, provider IDs
   select families (anthropic, go, codex, google). Client IDs select adapters.
@@ -84,9 +96,27 @@ attempts to override billing rules raise ConfigError.
 
 #### Policy and default estimates
 
-In `[policy]`, weekly pace allows elapsed percentage plus `pace_margin = 15`
-points. Relax this pace check when fewer than `pace_relax_hours = 12` hours
-remain. Hard caps still apply. Other defaults are `disk_min_free_gb = 25`,
+In `[policy]`, paced windows (Claude `week`, Fable, Go `month`) follow a daily
+allowance, not an elapsed-percentage rule: `(cap - used_at_day_start) / max(1,
+days to reset)`, times `pace_burst = 1.5`. `used_at_day_start` is the first
+reading of the local day (`pace_timezone = "Europe/Warsaw"`), stored in
+`state.db` (`pace_snapshots`; a window that reset starts a new snapshot). Usage
+since that snapshot, held reservations and the estimate must fit the allowance
+and the cap. The snapshot keeps the **raw** reading (`used`) and, apart from it,
+the points a stale Codex reading was widened by (`stale_margin`, set by
+`pace.effective_meter` in `meta["raw_used"]`/`meta["stale_margin"]`). Today's spending
+and the allowance use raw readings only; the margin narrows the cap check alone, so a
+fresh rollout that drops it is never mistaken for a reset of the day. Both usage and
+budget checks store the same snapshot, even if billing, routing or quota denies the start.
+The pace is not applied when fewer than `pace_relax_hours = 12`
+hours remain; the cap always applies; 5h windows have only the cap. A pace denial
+returns `resume_at` (the next local midnight). `pace_margin` no longer exists.
+Codex readings: `codex_stale_margin = 5` points per 24 h of reading age on the
+week window. Owner confirmations expire after `confirmation_valid_days = 30`.
+`peak_lookahead_minutes = 30` makes a peak that starts soon count already.
+`[clients]` (providers.toml) gives each client's absolute path and
+`agent_path` the fixed system part of the agents' `PATH`. `reports_root` is where the launcher
+creates the default report directory. Other defaults are `disk_min_free_gb = 25`,
 `notify_blocking_per_day = 3`, `review_rounds_max = 3` and
 `retry_budget_per_ticket = 3`. Local TOML overrides using `max_review_rounds`
 or `retries_per_ticket` map to the corresponding new names.
@@ -150,7 +180,10 @@ attempt columns plus task_id, repo and title. Meter snapshots round-trip as
 JSON dictionaries. The run owner manages runs.status separately.
 
 Use mark_launched to attach the terminal to intent. Continue through running,
-reported and accepted or rejected. A quick report can skip running. Failure
+reported and accepted or rejected. A quick report can skip running, and an agent's
+report is also accepted in `intent` (the launcher died before recording the
+address). The recorded terminal address is the source of truth for the attempt's
+terminal; the `ah.attempt` label only recovers the address of an `intent`. Failure
 or abandonment can close any active stage. Repeating the same terminal is
 a no-op. Repeating a status updates supplied metadata, preserving omitted
 fields and t_end. A report ends agent work (t_end) and stays
@@ -159,8 +192,9 @@ atomically. Final statuses cannot transition. Use outcome for finer distinctions
 such as escalated. StateError(ValueError) signals invalid transitions, IDs
 or run conflicts. SQLite errors propagate, including duplicate held windows.
 
-Reservation points must be positive. Capacity is the window headroom **before**
-pending holds. For example, with a cap of 85 and usage of 70 pass capacity 15.
+Reservation points must be positive. Capacity is the smaller of window headroom
+and remaining daily allowance where applicable, **before** pending holds.
+For a 5h cap of 85 and usage of 70 pass capacity 15.
 An existing hold of 9 allows at most 6 more. record_intent checks every window
 against current holds for the same provider/account/window under one write
 lock. CapacityError(StateError) rolls back the full operation, including any
@@ -203,9 +237,10 @@ Use dataclasses with these public fields. Serialize Meter with asdict for storag
 
 ```python
 Window(used_percent: float, resets_at: str)
-Meter(windows: dict[str, Window], source: str, read_at: str, ok: bool, error: str | None)
+Meter(windows: dict[str, Window], source: str, read_at: str, ok: bool, error: str | None,
+      meta: dict[str, Any] = field(default_factory=dict))
 Decision(allowed: bool, reason: str, reservation: tuple[state.Reservation, ...],
-         meter_before: dict | None = None)
+         meter_before: dict | None = None, resume_at: str | None = None)
 usage.read_all(fresh: bool) -> dict[str, Meter]
 budget.billing_guard(account: str) -> tuple[bool, str]
 budget.check(account: str, model: str, profile: str,
@@ -219,9 +254,18 @@ account.set_enabled(name: str, enabled: bool) -> None
   week, month per account plus required_window for the selected model.
   Convert Gemini remaining fraction to used percentage. Keep read_at tied
   to the sample, including Codex rollouts. For each account, budget.check
-  requires `read_at` strictly later than its last reservation release
-  (`max(reservations.released)`). Otherwise fetch a fresh reading and deny
-  if it still fails that test.
+  requires `read_at` (microsecond precision) strictly later than its last
+  reservation release (`max(reservations.released)`). Otherwise fetch a fresh
+  reading and deny if it still fails that test. After every reading the release
+  is checked again; a release that landed during the read forces one more fresh
+  reading, and a second change denies. Codex rollout readings have no maximum
+  age: an expired `primary.resets_at` means 5h = 0 % (`assumed_reset`), and the
+  week gets the stale margin. A limit flag expires only with its own window.
+  The 120 s Codex retry hint never waives freshness after release. Read the
+  latest release and active holds together in one SQLite snapshot after estimation.
+- Go peak handling lives in `budget.check`: a `skip_peak` route is skipped
+  during the peak (the launcher goes to the next route), batch and routine work
+  is deferred to the peak end, other work is charged at the multiplier once.
 - billing_guard returns False on uncertainty. Require the configured evidence
   for each account. Absent useG1Credits in valid settings is acceptable,
   true is forbidden. Verify the environment too. Check explicit opencode
@@ -235,7 +279,8 @@ account.set_enabled(name: str, enabled: bool) -> None
   Require `extra_usage.is_enabled == false`. Fable stays off for spec and
   sensitive, including overrides, until W3 verifies from `extra_usage` and
   `limits[]` that Fable cannot charge credits. A stored confirmation alone
-  cannot enable it. Its 50% weekly allowance is a separate sublimit.
+  cannot enable it. Its 50% weekly allowance is a separate sublimit. Refuse
+  Fable as an advisor until reservations cover the advisor's sublimit.
 - W3 owns estimates. For `est_points=None`, multiply each provider default
   above by the profile factor. Explicit estimates supply unscaled per-window
   points. W2 passes only `batch` for peak handling. W3 checks the canonical
@@ -247,8 +292,10 @@ account.set_enabled(name: str, enabled: bool) -> None
   Target 95%, Claude cap min(target, 100 − reserve) = 85% for 5h and week.
   Go refuses month usage or a projected total at or above 98%. Account for
   strict inequalities in the returned capacity. Denials return False,
-  reason and (). Success returns one Reservation per required window and
-  the reading used. **No write here**. W2 passes the tuple unchanged to
+  reason and (), with `resume_at` when the time is known (pace, peak, Codex
+  grace). Success returns one Reservation per required window and
+  the reading used. **The only write here is the day's `used_at_day_start`
+  snapshot** (no attempts, no reservations). W2 passes the tuple unchanged to
   record_intent. On contention re-evaluate from a fresh reading.
 - set_enabled accepts stage24 as an alias for anthropic-company. Before
   enabling it verify live extra_usage.is_enabled is false. Use the atomic
@@ -259,13 +306,14 @@ account.set_enabled(name: str, enabled: bool) -> None
 
 ```python
 Spec(model: str, effort: str | None, prompt: str, cwd: Path, sandbox: str | None,
-     permission: str | None, account: str, name: str)
+     permission: str | None, account: str, name: str, advisor: str | None = None,
+     add_dirs: tuple[Path, ...] = (), orchestrator: bool = False)
 Command(argv: list[str], env: dict[str, str], cwd: Path, interactive: bool = True,
         unset_env: list[str] = field(default_factory=list))
 adapters.get(client: str) -> Adapter
 Adapter.build(spec: Spec) -> Command
 launch.launch(role: str, name: str, brief: Path, cwd: Path, overrides: dict) -> str
-worktree.new(repo: str, branch: str, *, run_id: str | None = None) -> Path
+worktree.new(repo: str, branch: str, base: str = "origin/main", *, run_id: str | None = None) -> Path
 ```
 
 Adapters only build commands. Reject invalid client/model/effort/permission
@@ -277,7 +325,7 @@ Run every agent interactively under hc, including reviewers.
 | claude | `claude --model MODEL [--effort LEVEL] "task"`, unset CLAUDE_CONFIG_DIR for private |
 | claude-go | same executable with Go config dir and explicit non-Claude model, no effort or advisor |
 | codex | `codex --no-daemon -m MODEL -c 'model_reasoning_effort="high"' -s SANDBOX -a never "task"` |
-| agy | `agy --dangerously-skip-permissions --model MODEL [--effort LEVEL] -i "task"`, Gemini only, suffix XOR flag |
+| agy | `agy --dangerously-skip-permissions --model MODEL [--effort LEVEL] -i "task"`, Gemini only, suffix XOR flag; research uses the same flag (read-only is a brief rule, not a sandbox) |
 | opencode | `opencode mini -m opencode-go/MODEL --prompt "task"`, require configured route |
 
 Gemini agents need `--dangerously-skip-permissions` because `accept-edits`
@@ -292,21 +340,61 @@ the first ~15 seconds of startup. Act only if the block persists.
 -- /usr/bin/env -u X -u Y K=V ... <program> ...
 ```
 
-Always use `-u GEMINI_API_KEY` for agy and `-u CLAUDE_CONFIG_DIR` for
-private Claude. Set `CLAUDE_CONFIG_DIR=<configured directory>` explicitly
-for company and Go. Set `GH_CONFIG_DIR` and `PATH` using repo settings
-(including node_bin). Include `AH_ATTEMPT_ID=<id>` and the absolute
-`AH_STATE_DIR` for `ah done`.
+The order is fixed: every `-u NAME`, then every `K=V`, then the program (the
+client's absolute path from `[clients]`). Always unset the credential variables
+of the client (`GEMINI_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_*`, ...)
+and `CLAUDE_CONFIG_DIR` for private Claude. Set `CLAUDE_CONFIG_DIR=<configured
+directory>` explicitly for company and Go; an empty directory for those two
+refuses the start. Build `PATH` from the directory of `clients.ah` (default
+`bin/ah` in the running harness), repo `node_bin`, the directory of `clients.hc`,
+other client directories and `policy.agent_path`. Set `GH_CONFIG_DIR` from the
+repo. Include `AH_ATTEMPT_ID`, `AH_STATE_DIR` and the absolute `AH_BIN` for
+reporting. Pass the same executable path in the launch prompt.
 
 1. role accepts a profile or legacy name. Overrides may specify repo, task_id,
    run_id, parent_terminal, account, client, model, effort, sandbox, permission,
-   est_points, batch. Reject unsupported overrides and bypasses. Resolve protected
-   paths including symlinks and descendants, STOP, disabled accounts, role
-   restrictions, ownership and existing live attempts before launch. Select
-   ordered routes. Apply brief rules, trusted worktree setup and environment
-   allowlist. Keep research read-only. Take appropriate build and QA locks.
+   est_points, advisor, add_dirs, escalation, batch. An advisor is available for Anthropic
+   Claude. add_dirs is available for Codex. escalation requires an explicit model
+   allowed for the profile. W2 passes the optional est_points and batch flag to W3;
+   W3 owns default reservations and peak policy (skip_peak). W2 reads account
+   switches only through config.load(). Reject unsupported overrides and bypasses.
+   Resolve protected paths including symlinks and descendants, STOP, disabled
+   accounts, role restrictions, ownership and existing live attempts before launch.
+   Select ordered routes. Apply brief rules, trusted worktree setup and the
+   environment allowlist, including AH_ATTEMPT_ID and AH_STATE_DIR for reporting.
+   Research is read-only by brief rule only; reporting and `ah done` work in
+   every mode. Codex gets `--add-dir` for the report directory and for
+   `$AH_STATE_DIR/inbox/<attempt_id>/` **only**, never for the state directory, and
+   `AH_SANDBOXED=1`; a writable directory (including `--cwd`, `--add-dir` and
+   `--report-dir`) is refused when it overlaps, **in either direction** (neither ancestor nor
+   descendant), the worktree of any other registered attempt or its Git directory, a protected
+   checkout, `AH_STATE_DIR` as a whole (the only grants are the attempt's own `inbox/<id>`, which
+   the launcher creates, and the subtree `<state dir>/reports`), `AH_CONFIG_DIR` or the checkout
+   `ah` runs from; it may not be an ancestor of the attempt's own worktree or contain a configured
+   `worktree_base`. The report directory is `--report-dir` (must exist) or
+   `<policy.reports_root>/<YYYY-MM-DD>` (`reports_root` default `~/.lintel-agents/reports`, date in
+   `pace_timezone`), created by the launcher; it is never derived from the brief's path. The check
+   covers what a sandbox confines (Codex); other clients are not sandboxed by `ah`.
+   The full path, date included, is built first and refused when any existing component from
+   `reports_root` (itself included) or from `AH_STATE_DIR` down is a symbolic link (`lstat`); only then
+   is it resolved (`realpath`) and tested in both directions. That one resolved path goes to argv
+   and to the manifest. The `<state dir>/reports` exception holds only for a real directory, never
+   a link. Directories are created component by component, never through a link.
+   The launcher pre-generates the attempt ID, creates the inbox for Codex, and before the
+   agent exists writes the **launch manifest** `$AH_STATE_DIR/private/attempts/<id>.json`
+   (0600, one per attempt, never replaced: ids, repo, name, model, client, cwd, worktree,
+   branch, Git directory, HEAD SHA at launch, checkout, report directory). A failure to
+   write it or the inbox marks the attempt failed and starts nothing. `clients.*` must be
+   regular files with X_OK (a directory is refused). `--model` takes an alias or a full ID;
+   a refusal names the role and the allowed models. Claude research gets Bash and Write, Codex
+   research is workspace-write, agy always skips prompts. Take appropriate
+   build and QA locks. The launcher serializes validation and intent recording in
+   the state directory. Active intents and launches hold writer slots per
+   repository and QA slots per configured lock name within that state directory.
 2. Call W3 check with optional est_points and batch (default true for routine
-   or a skip_peak route). On denial skip or raise LaunchError(ValueError) with reason.
+   or a skip_peak route). On denial skip to the next route or raise
+   LaunchError with reason; a ValueError from the check (e.g. an unreadable
+   accounts.json) becomes `LaunchError("budget check refused: ...")`.
    Call record_intent with the base SHA, parent, canonical route, meter_before
    and reservation. On CapacityError do not start a terminal.
 3. Run `hc run --bg --json --name NAME --cwd DIR --outlive-parent --label ah.attempt=ID -- /usr/bin/env ...`
@@ -314,8 +402,15 @@ for company and Go. Set `GH_CONFIG_DIR` and `PATH` using repo settings
    append start, return the attempt ID. Mark definite failures failed. If
    launch is uncertain or state/ledger fails after spawn, preserve the
    attempt and reconcile by label before any retry. Surface the attempt ID.
-4. worktree.new uses the configured checkout and base, initializes recursive
-   submodules when enabled, and records path, repo, branch, run_id and created
+   Launch, wait and done serialize start recovery by attempt IDs. If a
+   start event is missing, use the stored launch time or intent time and
+   leave the unavailable CLI version null.
+   The guarded trust-prompt fallback runs after the dispatch lock is released.
+   `.claude.json` trust edits retry up to three times, comparing the file right
+   before `os.replace`.
+4. worktree.new uses the configured checkout and worktree directory, defaults
+   to the origin/main ref, initializes recursive submodules when enabled,
+   and records path, repo, branch, run_id and created
    in worktrees. Pass the owning run for launches. For a standalone call
    create a run for the branch. Reject path escapes and conflicting owners.
    Report failures with ValueError or OSError, retaining evidence for recovery.
@@ -340,31 +435,100 @@ submitted status in the ledger end event. Map it to state as follows.
 
 ```python
 done.report(attempt_id: str, status: str, report_path: Path) -> None
+done.adjudicate(attempt_id: str, outcome: str, *, review_rounds: int | None = None) -> None
 wait.wait(target: list[str] | str, mode: Literal["any", "all"],
           timeout: float | None = None) -> list[dict]
 reap.plan() -> list[dict]
 reap.apply(plan: list[dict]) -> list[dict]
+disk.plan() -> dict
+disk.apply(plan: dict) -> dict
 notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
 ```
 
-- report validates the file and ID. Internal recovery may also report
-  abandoned, which sets both status and outcome to abandoned.
-  Capture meter_after when possible, mark_status, append end, inform the
-  stored parent and close the finished terminal when safe. No default
-  terminal. Persist notification failures for retry without redoing work.
-  Final adjudication writes outcome once. Invalid input raises ValueError.
-- wait takes a list of IDs or a run ID string. Snapshot run membership,
-  reconcile state with hc labels after restarts, then return completed rows
-  (reported or final) when the mode is satisfied. Unknown or empty selection
-  raises ValueError. Raise TimeoutError on expiry. Missing child links alone
-  prove nothing about completion.
+- With `AH_SANDBOXED=1` (set by the launcher for Codex) `ah done` does not open `state.db`,
+  call `hc` or read a meter: it validates the ID (`a_<16 hex>`, a name is refused), status and
+  report file and writes `$AH_STATE_DIR/inbox/<id>/done.json` (v, attempt_id, status,
+  report_path, t) atomically. `inbox.ingest()` (called first by `ah wait` on every poll,
+  `ah reap` and `ah commit`) takes the `inbox` lock and, per `inbox/<id>/done.json`
+  (regular file, ≤64 KiB): directory name = attempt ID = `done.json` attempt ID, status valid,
+  attempt known, launch manifest present and consistent with the database row, report an
+  existing regular file whose resolved path is under the manifest's `report_dir`; then it calls
+  `done.report` (ledger, reservation release, parent `hc send` from the orchestrator). Accepted
+  files become `done.ingested`; refused ones `done.rejected` with one warning on stderr (a
+  second, different report for an ended attempt is refused this way); a database or disk
+  error leaves the file for the next call.
+- report validates the file and resolves the attempt through state. The CLI
+  defaults to AH_ATTEMPT_ID when its positional argument is omitted. Map
+  completed and blocked to reported, failed to failed, and abandoned
+  (Python only) to abandoned. Capture meter_after when possible (one fresh reading, only for the attempt's account), mark_status,
+  append end with the supplied report status, inform the stored parent and
+  remove the terminal record if it has already finished. Persist notification
+  failures for retry without redoing work. adjudicate records the final
+  verdict and appends its outcome once. Invalid input raises ValueError.
+- wait takes attempt IDs or `ah.attempt=ID` selectors, or one run ID string.
+  Snapshot membership, read each attempt's terminal with `hc get ADDRESS --json`
+  (labels, `status` object; `hc ls` has neither), recover an `intent`'s address
+  from the label, follow one `hc events` stream per attempt (reopened when it
+  ends), tolerate an hc restart until the timeout, and
+  return all selected rows with SQLite status and hc_status when any/all
+  attempts are reported or final. Return early for hc blocked (include a
+  screen excerpt), or hc error or finished before a durable report. Treat
+  Gemini's initial blocked/auth as startup for the first 15 seconds. Unknown
+  or empty selection raises ValueError. Positive timeouts share one deadline
+  across hc probes and screen reads. Zero requests one poll with at most
+  one second for hc. Raise TimeoutError on expiry.
+- **`ah reap --apply` and `ah disk --apply` are disabled** until Block B (`docs/FOLLOWUPS.md`):
+  the CLI exits 2 with `reap apply disabled until Block B (see docs/FOLLOWUPS.md)` /
+  `disk apply disabled ...` before reading or changing anything. The functions below stay and
+  describe the intended behaviour; their tests are skipped for the same reason. Calling them from
+  Python is refused too: `reap.apply`, `reap._remove`, `reap._to_trash`, `reap._purge`, `disk.apply`
+  and `disk._remove` raise `reap.CleanupDisabled("... disabled until Block B (see docs/FOLLOWUPS.md)")`
+  as their first statement, before any rename, move or delete.
 - plan is read-only. Each item carries action, path, run_id, reason and safe.
   apply rechecks ownership, protected roots, containment, git cleanliness,
   pushed commits, merge and terminal liveness. Skip on uncertainty. Return
   each item with result applied/skipped/error and reason. Record removed
-  after success. Only clean build caches in merged owned trees under disk
-  pressure (below 25 GB free).
+  after success. A closed run has `runs.status = 'closed'`. Every item reads `hc` anew, twice, after its slow lookups, the last read right
+  before removal; no view is shared between items. A foreign
+  terminal that vanished is not an error. Serialize final checks and removal
+  with launch under dispatch.lock. Check nested and deinitialized repositories
+  under the worktree's modules directory, including detached HEAD and all refs.
+  Every Git call that names `HEAD` ends with `--` (a repository root has a `HEAD` file).
+  Submodules must be clean and pushed (remote, no unpushed commits, no stash; reflogs count:
+  `rev-list HEAD --all --reflog --not --remotes --`) or the worktree stays with a reason.
+  **Cleanup never deletes a worktree.** `apply` moves the worktree and its Git directory
+  (with `modules/`) to `<state dir>/trash/<UTC date>/<name>/{tree,gitdir,trash.json}`
+  (rename, rolled back on failure; no `git worktree remove`, `deinit` or `prune`) and records
+  `removed`. `trash.json` says how to restore (move both back, `git worktree repair`).
+  Items of action `purge-trash` are the only deletion: trash folders dated at least
+  `policy.trash_retention_days` (7) days ago. `ah reap` ingests the inbox first. A closed run has
+  `runs.status = 'closed'`. disk uses the
+  same ownership and liveness checks, accepts merged worktrees or closed runs,
+  and removes only untracked `.build/` directories while free space is below
+  policy. Its plan includes free_bytes, threshold_bytes and items by size.
+- `ah commit [<attempt>] -m <msg> [--push]` (`commit.commit(attempt, message, *, push=False) -> dict`)
+  is the trusted commit step for agents that cannot write `.git` (Codex `workspace-write`).
+  It first ingests the inbox. The attempt must have reported or ended; no other attempt of
+  the worktree may be in `intent`/`launched`/`running`. Ownership is proven from three sources
+  that must agree: the database row, the launch manifest (run, repo, model, client, cwd,
+  worktree, branch, checkout, Git directory) and Git (`<worktree>/.git` is a plain file
+  `gitdir: <manifest gitdir>`, that directory lies in the configured checkout's `worktrees/` and
+  its `gitdir` file points back at `<worktree>/.git`, `symbolic-ref HEAD` is
+  `refs/heads/<manifest branch>`, the manifest's HEAD is an ancestor of HEAD). Everything runs
+  under the cleanup lock and then the dispatch lock (the order `ah reap` uses), so no launch
+  can start in the worktree meanwhile; every git command carries `-c core.hooksPath=/dev/null`:
+  `git add -A`, `git commit --no-verify` (author from the repository's git config,
+  `Co-Authored-By` from `commit.coauthors[model]` when present). With `--push` the token of
+  `gh_config_dir` is required (none: refused before anything is committed), the SHA is pinned
+  after the commit and pushed outside the dispatch lock as
+  `git -c core.hooksPath=/dev/null -c push.followTags=false -c credential.helper= -c
+  credential.helper='!gh auth git-credential' push --no-verify --no-follow-tags origin
+  <sha>:refs/heads/<branch>` (no `+`), followed by `branch --set-upstream-to`. Nothing to commit
+  is success (`committed: false`). The CLI warns about a missing trailer only for Anthropic
+  models. Errors are ValueError.
 - send persists one notification per dedupe_key. True means delivered now,
-  False means duplicate or queued for digest. Only blocking notifications
-  interrupt, at most three daily. Retain undelivered entries. Storage errors
-  propagate. Never log secrets.
+  False means duplicate or held for retry or digest. Only blocking desktop
+  notifications interrupt, at most three per local day by default. Retain
+  undelivered entries. `ah notify digest --ack` marks printed entries read;
+  retries stop after 5 tries including desktop timeouts. Abandon missing
+  parent addresses at once. Storage errors propagate. Never log secrets.

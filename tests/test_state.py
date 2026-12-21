@@ -47,15 +47,58 @@ class StateTests(IsolatedTest):
             self.assertTrue(con.in_transaction)
             self.assertEqual(con.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertGreater(con.execute("PRAGMA busy_timeout").fetchone()[0], 0)
-            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], len(state._MIGRATIONS))
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({"runs", "attempts", "reservations", "decisions", "worktrees",
-                             "notifications"} <= tables)
+                             "notifications", "pace_snapshots"} <= tables)
         with closing(sqlite3.connect(paths.database())) as con, con:
             con.execute("BEGIN IMMEDIATE")
             con.execute("PRAGMA user_version = 999")
         with self.assertRaisesRegex(state.StateError, "999"):
             state.init()
+
+    def test_a_v2_database_gets_pace_snapshots_and_notification_tries(self):
+        with closing(sqlite3.connect(paths.database())) as con, con:
+            for migration in state._MIGRATIONS[:2]:
+                for statement in migration:
+                    con.execute(statement)
+            con.execute("PRAGMA user_version = 2")
+        state.init()
+        with state.transaction() as con:
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], len(state._MIGRATIONS))
+            columns = {r[1] for r in con.execute("PRAGMA table_info(notifications)")}
+            self.assertTrue({"tries", "abandoned"} <= columns)
+        state.day_start_snapshot("go", "month", "2026-12-20", 12.0, "2027-01-01T00:00:00Z")
+        self.assertEqual(state.day_start_snapshot("go", "month", "2026-12-20", 30.0, "2027-01-01T00:00:00Z"),
+                         (12.0, 0.0))
+
+    def test_a_v3_database_discards_todays_snapshot_and_rebuilds_it_from_a_fresh_reading(self):
+        with closing(sqlite3.connect(paths.database())) as con, con:
+            for migration in state._MIGRATIONS[:3]:
+                for statement in migration:
+                    con.execute(statement)
+            con.execute("""INSERT INTO pace_snapshots VALUES ('codex-plus', 'week', '2026-12-20', 55.0,
+                           '2026-12-26T00:00:00Z', '2026-12-20T07:00:00Z')""")
+            con.execute("PRAGMA user_version = 3")
+        state.init()
+        # 55 was a raw 40 plus a margin of 15 that nobody recorded: it is not a baseline any more.
+        # The first fresh reading becomes one, with the margin kept apart from the raw value.
+        args = ("codex-plus", "week", "2026-12-20")
+        self.assertEqual(state.day_start_snapshot(*args, 54.0, "2026-12-26T00:00:00Z", 15.0), (54.0, 15.0))
+        self.assertEqual(state.day_start_snapshot(*args, 60.0, "2026-12-26T00:00:00Z", 0.0), (54.0, 15.0))
+
+    def test_the_snapshot_keeps_the_raw_reading_and_margin_apart(self):
+        args = ("codex-plus", "week", "2026-12-20")
+        self.assertEqual(state.day_start_snapshot(*args, 40.0, "2026-12-26T00:00:00Z", 15.0), (40.0, 15.0))
+        # A fresh reading above the raw baseline, margin gone: the baseline stays.
+        self.assertEqual(state.day_start_snapshot(*args, 54.0, "2026-12-26T00:00:00Z", 0.0), (40.0, 15.0))
+        # A lower raw reading is a real reset and starts over.
+        self.assertEqual(state.day_start_snapshot(*args, 3.0, "2026-12-26T00:00:00Z", 0.0), (3.0, 0.0))
+
+    def test_intent_can_be_reported_by_the_agent_itself(self):
+        attempt = intent()
+        state.mark_status(attempt, "reported")
+        self.assertEqual(state.find_attempt(attempt)["status"], "reported")
 
     def test_recreate_worktree_after_v1_migration(self):
         insert = "INSERT INTO worktrees VALUES ('/tmp/w', 'app', ?, 'r', ?, NULL)"
