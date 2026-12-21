@@ -206,6 +206,12 @@ class ReleaseRaceTests(IsolatedTest):
         with state.transaction() as db:
             db.execute("UPDATE reservations SET created=?, released=? WHERE attempt_id=?", (created, when, aid))
 
+    def test_mixed_timestamp_precision_preserves_the_latest_release(self):
+        self.release("2026-12-20T20:00:00Z")
+        self.release("2026-12-20T20:00:00.500000Z")
+        sample = _meter(read_at="2026-12-20T20:00:00.100000Z")
+        self.assertFalse(budget.check(*QA, now=NOW, meter=sample).allowed)
+
     def test_microsecond_reading_after_a_release_in_the_same_second_is_accepted(self):
         self.release("2026-12-20T20:00:10.500000Z")
         newer = _meter("anthropic_oauth", read_at="2026-12-20T20:00:10.600000Z")

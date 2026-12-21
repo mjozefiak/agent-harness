@@ -169,6 +169,9 @@ def _model(cfg, name, m):
     _check(set(m["clients"]) <= _CLIENTS.get(provider, set()), where + ".clients/provider")
     _check(any(a["provider"] == provider and set(m["clients"]) & set(a["clients"])
                for a in cfg["accounts"].values()), where + ".clients/provider")
+    if provider == "anthropic" and name.startswith(("claude-fable", "fable")):
+        _check(m.get("required_window") == "fable" and m.get("requires_included_plan"),
+               where + ".fable sublimit")
     if provider == "go":
         _check(not name.lower().startswith(("claude", "opus", "sonnet", "haiku", "fable")), where)
     if provider == "google":

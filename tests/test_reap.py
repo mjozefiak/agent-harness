@@ -253,6 +253,12 @@ class ReapTests(ReapFixture):
             self.assertTrue(nested.exists())
             self.assertFalse(self.deinit_ran)
 
+    def test_deinitialized_repository_without_any_checkout_is_checked(self):
+        repo = self.module_repo(self.git_dir / "modules" / "old")
+        self.local_refs[str(repo)] = "local-only"
+        self.assertIn("unpushed", reap.plan()[0]["reason"])
+        self.assertTrue(repo.is_dir())
+
     def test_unknown_module_store_content_stops_cleanup(self):
         child, modules = self.make_submodule()
         (modules / "unknown").touch()

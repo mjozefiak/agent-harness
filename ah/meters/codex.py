@@ -125,7 +125,7 @@ def read(sessions_dir: Path | None = None, *, now: datetime | None = None) -> Me
     limited = None
     if reached in ("primary", "secondary"):
         minutes = best_limits[reached].get("window_minutes")
-        limited = {300: "5h", 10080: "week"}.get(minutes)
+        limited = "5h" if minutes == 300 else "week" if minutes == 10080 else None
     meta: dict[str, Any] = {
         "limited_window": limited,
         "has_credits": has_credits,

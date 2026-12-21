@@ -80,7 +80,7 @@ def _reservation_snapshot(provider, account_name):
     held = {}
     with state.transaction() as db:
         params = provider, account_name
-        released = db.execute("""SELECT MAX(released) FROM reservations
+        released = db.execute("""SELECT MAX(rtrim(released, 'Z')) FROM reservations
                                  WHERE provider=? AND account=?""", params).fetchone()[0]
         for window, points in db.execute("""SELECT window, points FROM reservations
                                            WHERE provider=? AND account=? AND released IS NULL""", params):
@@ -100,8 +100,8 @@ def _fable_proved_included(meter: usage.Meter) -> bool:
         and meter.meta.get("credits_can_pay") == "no"
         and meter.meta.get("spend_enabled") is False
         and meter.meta.get("spend_can_toggle") is False
-        and isinstance(allowance, (int, float))
-        and allowance > 0
+        and type(allowance) in (int, float)
+        and 0 < allowance <= 100
     )
 
 
@@ -416,12 +416,13 @@ def check(
     if (profile in restricted or resolved_profile in restricted) and provider != "anthropic":
         return Decision(False, f"profile {profile} is restricted to Anthropic", ())
 
+    needs_proof = model_cfg.get("requires_included_plan") or model_cfg.get("required_window") == "fable"
     last_released, _ = _reservation_snapshot(provider, canonical_acct)
     supplied = meter is not None
     for retry in (False, True):
         if not supplied:
             meter = usage.read_account(
-                canonical_acct, fresh=retry or fresh or canonical_acct == "anthropic-company",
+                canonical_acct, fresh=retry or fresh or needs_proof or canonical_acct == "anthropic-company",
                 cfg=loaded, now=now_dt, min_fresh_after=last_released,
             )
         base_estimates = estimate_points(loaded, canonical_acct, model, profile)
@@ -518,10 +519,9 @@ def check(
                 meter_before=meter_dict,
             )
 
-    if model_cfg.get("requires_included_plan") or req_win == "fable":
-        if not _fable_proved_included(meter):
-            return Decision(False, f"{canonical_acct}/{model}: live meter did not prove plan inclusion",
-                            (), meter_before=meter_dict)
+    if needs_proof and not _fable_proved_included(meter):
+        return Decision(False, f"{canonical_acct}/{model}: live meter did not prove plan inclusion",
+                        (), meter_before=meter_dict)
 
     # Go DeepSeek peak hours (x2): applied ONLY by W3 (Amendments 1 #2, 2 #8).
     # A route marked skip_peak is denied during a peak so the launcher falls through to the

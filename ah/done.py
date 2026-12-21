@@ -68,6 +68,7 @@ def report(attempt_id: str, status: str, report_path: Path) -> None:
         if end:
             if end.get("status") != status or end.get("report_path") != str(path):
                 raise ValueError("attempt already has a different report")
+            ledger.ensure_start(row)
         else:
             if row["status"] == "intent":
                 # The agent reporting proves the launch happened even if `ah launch`

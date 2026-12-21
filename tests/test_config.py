@@ -27,6 +27,12 @@ class ConfigTests(IsolatedTest):
             routes = cfg["profiles"].get(profile, [])
             self.assertFalse([r for r in routes if "fable" in r["model"]], profile)
 
+    def test_fable_guard_cannot_be_removed_by_an_override(self):
+        (self.root / "ah-local.toml").write_text(
+            '[models."claude-fable-5-2"]\nrequired_window="week"\nrequires_included_plan=false\n')
+        with self.assertRaisesRegex(config.ConfigError, "fable sublimit"):
+            config.load()
+
     def test_override(self):
         (self.root / "ah-local.toml").write_text(
             '[accounts.go]\nenabled=false\n[policy]\nretries_per_ticket=1\n'

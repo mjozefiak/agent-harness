@@ -69,6 +69,7 @@ def _external(command, operation, *, allowed=(0,), env=None, mutating=False):
 def _git(path, *args, allowed=(0,), mutating=False):
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return _external(["git", "--no-optional-locks", "-C", str(path), *args],
                      f"git {args[0]}", allowed=allowed, env=env, mutating=mutating)
 
@@ -288,7 +289,9 @@ def _check_refs(path, *prefix):
 def _check_module_store(root):
     # Module names may contain slashes. Descend through namespace directories and
     # each repository's own modules/ directory, never through its object database.
-    if not os.path.lexists(root):
+    try:
+        root.lstat()
+    except FileNotFoundError:
         return
     if root.is_symlink() or not root.is_dir() or root.is_mount():
         raise Unsafe("unverified submodule storage")
@@ -305,6 +308,12 @@ def _check_module_store(root):
             raise Unsafe("invalid submodule repository")
         # core.worktree can point to a missing directory after deinit.
         _check_refs(entry, "--git-dir=.", "--work-tree=.")
+        # A nonstandard nested repository or linked worktree must never be
+        # swept up merely because its parent was safe.
+        standard = {"branches", "hooks", "info", "logs", "modules", "objects", "refs", "rr-cache", "reftable"}
+        for child in entry.iterdir():
+            if child.is_symlink() or (child.is_dir() and child.name not in standard):
+                raise Unsafe("unverified nested submodule data")
         _check_module_store(entry / "modules")
 
 
@@ -377,8 +386,7 @@ def _remove(item, repos, view, final):
     _no_pending_attempt(path)
     _inactive(path, final)
     _clear_submodules(path, git_dir, children)
-    if _git(path, *_STATUS).stdout:
-        raise Unsafe("worktree changed during cleanup")
+    _, _, reason, _ = _tree_checks(row, repos, final)
     _no_pending_attempt(path)
     _git(checkout, "worktree", "remove", "--", str(path), mutating=True)
     with state.transaction() as db:
