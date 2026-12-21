@@ -48,3 +48,7 @@ Przed włączeniem `--apply` trzeba zamknąć wszystkie punkty 1–6 poniżej.
    (`~/.lintel-agents/reports/<data>`) leży pod domyślnym katalogiem stanu, więc launcher wyłącza z zakazu
    zapisu w katalogu stanu wyłącznie poddrzewo `<state dir>/reports`. Czystsze jest umieszczenie raportów
    poza katalogiem stanu; wtedy wyjątek można usunąć (`ah/launch.py` `_check_write_dirs`).
+
+## Accepted risk at merge of PR #2 (orchestrator decision, 2026-12-21)
+- **Codex write dirs: swap between check and use (r-int6 #2).** A directory in `reports_root` replaced by a symlink after the check and before the client starts can redirect `--add-dir`. Outside the threat model for Block A: a sandboxed Codex agent has write access only inside `reports/<date>` and its own `inbox/<id>`, not to their parents, so it cannot perform the swap; unsandboxed clients are not bounded by this check at all. Block B: create and hold the directories via `openat`/`O_NOFOLLOW` descriptors, or give each attempt a private report dir created under a root-owned-by-harness parent; add race regression tests.
+- **First start with `reports_root` under the state dir and no `reports/` yet** refuses before `mkdir` (r-int6 follow-up). Workaround: `mkdir ~/.lintel-agents/reports` once at install.
