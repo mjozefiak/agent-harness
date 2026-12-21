@@ -68,7 +68,7 @@ class DecisionRegistryTests(BridgeTestBase):
         checkout = self.root / "protected-lintel"
         checkout.mkdir()
         self.local_toml.write_text(
-            f'[bridge]\nlinear_cli = "{self.linear_bin}"\ngh_cli = "{self.gh_bin}"\n'
+            f'[bridge]\nlinear_cli = "{self.linear_bin}"\n[clients]\ngh = "{self.gh_bin}"\n'
             f'[repos.lintel]\ncheckout = "{checkout}"\n'
         )
         with self.assertRaisesRegex(ValueError, "protected checkout"):
@@ -306,6 +306,7 @@ class TestReviewRound1Cases(BridgeTestBase):
     def test_spec_change_voids_the_approval_and_the_queue_stops_offering_the_ticket(self):
         decisions.record("LIN-6", "ok", "v1", worktree=self.wt, post_linear=False)
         self.assertEqual(linear_bridge.get_ticket("LIN-6")["state"], "spec_approved")
+        self.mark_ready("LIN-6")
         self.assertEqual(queue.next_ticket()["linear_id"], "LIN-6")
         changed = decisions.update_spec("LIN-6", "v2")
         self.assertTrue(changed["changed"])
@@ -325,6 +326,7 @@ class TestReviewRound1Cases(BridgeTestBase):
     @patch("ah.notify._desktop", return_value=True)
     def test_rejected_answer_releases_the_queue_and_a_new_version_gets_a_new_question(self, _d):
         q1 = questions.ask("LIN-7", "Badge?", "No", spec_sha="v1")
+        self.mark_ready("LIN-7")
         self.assertIsNone(queue.next_ticket())
         decisions.update_spec("LIN-7", "v2")                   # closes the v1 question as stale
         self.assertEqual(questions.list_questions("LIN-7"), [])
@@ -347,6 +349,7 @@ class TestReviewRound1Cases(BridgeTestBase):
     @patch("ah.notify._desktop", return_value=True)
     def test_head_rejection_recomputes_state_and_frees_the_queue(self, _d):
         q = questions.ask("LIN-8", "Border?", "Yes", spec_sha="v1", qa_head=self.head1)
+        self.mark_ready("LIN-8")
         self.assertIsNone(queue.next_ticket())
         res = questions.answer(q["id"], "Keep", head="other", worktree=self.wt, post_linear=False)
         self.assertEqual(res["reason"], "late_answer_head_changed")
@@ -358,6 +361,7 @@ class TestReviewRound1Cases(BridgeTestBase):
     @patch("ah.notify._desktop", return_value=True)
     def test_refused_decision_file_publishes_nothing_and_can_be_retried(self, _d):
         q = questions.ask("LIN-9", "Badge?", "No", spec_sha="v1")
+        self.mark_ready("LIN-9")
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()
         (self.wt / ".ai").symlink_to(elsewhere)
@@ -478,6 +482,7 @@ class TestReviewRound2Cases(BridgeTestBase):
 
     def test_only_an_open_question_deduplicates(self):
         q1 = questions.ask("LIN-1", "Border?", "Yes", spec_sha="v1", qa_head=self.head1)
+        self.mark_ready("LIN-1")
         self.assertEqual(questions.answer(q1["id"], "Keep", head="other", worktree=self.wt,
                                           post_linear=False)["reason"], "late_answer_head_changed")
         self.assertEqual(queue.next_ticket()["linear_id"], "LIN-1")
@@ -511,6 +516,24 @@ class TestReviewRound2Cases(BridgeTestBase):
             decisions.record("LIN-1", "other head", "v2", worktree=self.wt, qa_head="H2")
         self.assertEqual(len(self.linear_calls()), 1)
 
+    def test_record_reports_comment_when_spec_moves_during_publication(self):
+        decisions.update_spec("LIN-1", "v1")
+        def publish(*args, **kwargs):
+            decisions.update_spec("LIN-1", "v2")
+            return "comment-42"
+        with patch.object(decisions, "post_comment", side_effect=publish), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = cli.main(["decision", "record", "LIN-1", "--text", "ok", "--spec-sha", "v1",
+                           "--worktree", str(self.wt), "--json"])
+        self.assertEqual(rc, 1)
+        self.assertIn("comment-42", err.getvalue())
+        result = json.loads(out.getvalue())
+        self.assertTrue(result["stale"])
+        self.assertEqual(result["linear_comment_id"], "comment-42")
+        self.assertEqual(linear_bridge.get_ticket("LIN-1")["spec_sha"], "v2")
+        self.assertEqual(decisions.list_decisions("LIN-1"), [])
+        self.assertFalse((self.wt / ".ai/decisions/LIN-1.md").exists())
+
     def test_a_stale_answer_posts_nothing_to_linear(self):
         q = questions.ask("LIN-1", "Badge?", "No", spec_sha="v1")
         decisions.update_spec("LIN-1", "v2")
@@ -523,6 +546,7 @@ class TestReviewRound2Cases(BridgeTestBase):
     def test_queue_skips_tickets_the_supervisor_has_deferred_or_stopped(self):
         decisions.record("LIN-1", "ok", "v1", worktree=self.wt, post_linear=False)
         decisions.record("LIN-2", "ok", "v1", worktree=self.wt, post_linear=False)
+        self.mark_ready("LIN-1", "LIN-2")
         self.assertEqual(queue.next_ticket()["linear_id"], "LIN-1")
 
         supervisor.defer("LIN-1", screen=True)

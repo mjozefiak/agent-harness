@@ -262,6 +262,8 @@ def _meter_notes(acct_name: str, meter: Meter, win_name: str | None) -> str:
         if win_name == "fable" and meter.meta.get("fable_allowance_percent") is not None:
             parts.append(f"sublimit={meter.meta['fable_allowance_percent']:.0f}%wk")
     elif meter.source == "codex_rollout":
+        if win_name in meter.meta.get("assumed_reset", ()):
+            parts.append("assumed_reset")
         age = meter.meta.get("age_seconds")
         if isinstance(age, (int, float)):
             parts.append(f"age={_format_age(int(age))}")
@@ -281,13 +283,13 @@ def _meter_notes(acct_name: str, meter: Meter, win_name: str | None) -> str:
 def _handle(args) -> int:
     cfg = config.load()
     readings = read_all(fresh=args.fresh, cfg=cfg)
-    pace.record_day_start(readings, cfg["policy"], utc_now())
+    now_dt = utc_now()
+    readings = pace.record_day_start(readings, cfg["policy"], now_dt)
     if args.json:
         payload = {name: asdict(m) for name, m in readings.items()}
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
 
-    now_dt = utc_now()
     has_db = paths.database().is_file()
     print("ACCOUNT\tWINDOW\tUSED%\tCAP%\tHELD%\tPROJ_RESET\tRESETS_AT\tNOTES")
     for acct_name, meter in readings.items():

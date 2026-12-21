@@ -58,19 +58,17 @@ Przed włączeniem `--apply` trzeba zamknąć wszystkie punkty 1–6 poniżej.
 - **Tracker moved to Linear** (decision of 2026-12-21, round 2): `ah bridge push`, the `ah:linear`
   marker and every GitHub read of the bridge were removed; `ah bridge sync` only reads Linear and
   writes the local `state.db`. Any future GitHub write (issue edit/close) needs its own design.
-  The `gh_cli` key of `[bridge]` is now unused and can be dropped from the config schema.
-- A comment posted to Linear for an answer that is rejected in the final transaction (the spec or QA
+- A comment posted to Linear for a decision or answer that is rejected in the final transaction (the spec or QA
   head moved while publishing) stays in Linear; the CLI reports its id but nothing retracts it.
 - Retry after a refused decision file *after* a posted comment (not the symlink case, which is checked
   first) posts a second comment.
 
 ## B-pkg (paczka odbiorcza, skill orchestrate)
 
-10. **Źródło ticketów z mostu.** `ah package build` czyta tickety przez `PackageSource`; do czasu scalenia B-bridge
-    działa tylko `--source-file` (JSON). Po scaleniu: adapter w `ah/linear_bridge.py` zwracający `Ticket`
-    (PR, SHA scalenia, opis PR, katalog artefaktów QA, adres podglądu) i domyślne źródło w `qa_package._source`.
-11. **Nadzorca ponawia odroczone paczki.** Kontrakt: kod 75, `deferred_requests()`, `resume_when`
-    (`docs/CONTRACTS.md`, B-pkg). Do spięcia z kolejką `deferred` B-sup przy scalaniu (mapowanie powodów).
+10. **Źródło ticketów z mostu.** Rozwiązane w Bloku C przez `qa_package.BridgeSource`.
+    Lokalna tabela `tickets` nie zawiera ścieżek artefaktów QA. Do ustalenia pozostaje źródło zrzutów.
+11. **Odroczone paczki.** W Bloku C nadzorca sprawdza ekran, slot buildu i blokadę QA.
+    Po sygnale `READY` L0 ponawia polecenie (`docs/CONTRACTS.md`).
 12. **Numery migracji.** Rozwiązane przy scalaniu (2026-12-21): v5 = B-sup, v6 = B-bridge, v7 = B-pkg;
     `tests/test_migration_order.py` pilnuje kolejności.
 13. **Nieweryfikowane na żywo** (nie budowałem ani nie uruchamiałem aplikacji): kod wyjścia `Lintel-QA --qa
@@ -79,9 +77,16 @@ Przed włączeniem `--apply` trzeba zamknąć wszystkie punkty 1–6 poniżej.
 14. **Zrzuty w karcie.** Karta kopiuje zrzuty z artefaktów QA tak, jak leżą; `docs/qa.md` każe obejrzeć je przed
     publikacją (ścieżki domowe, nazwa konta, host). Paczka jest lokalna, ale zanim ktoś wklei kartę do Lineara,
     trzeba to sprawdzić. Automatyczne wykrywanie takich danych poza zakresem.
-15. **Worktree po odroczeniu lub błędzie.** Build tworzy worktree `pkg/<blok>-<UTC>-<hex>` (własność runa w `state.db`);
-    odroczenie po jego utworzeniu (zajęty slot, blokada QA) zostawia go do sprzątania (`ah reap` po włączeniu `--apply`).
-    Można go użyć ponownie zamiast tworzyć nowy.
+15. **Worktree paczki.** Od Bloku C zajęty slot nie tworzy worktree. Run `pkg/…` zamyka się po kompilacji,
+    również przy błędzie. Do czasu włączenia sprzątania katalogi i `.build/` zostają na dysku.
+    Do rozważenia ponowne użycie drzewa po odroczeniu QA.
 16. **Podgląd `lintel-web`.** Adres bierze się z `Ticket.preview_url` albo `pkg.preview_url`; w repo nie znalazłem
     udokumentowanego sposobu hostowania podglądu, więc bez źródła karta pisze „brak”.
 17. **Przyciski „Akceptuję / Zgłaszam problem”** w Linearze należą do mostu (B-bridge); karta tylko opisuje, co zrobić.
+
+## B-sup po Bloku C
+
+18. **Budzenie L0.** Sprawdzić na żywo, czy `READY` budzi bezczynną sesję w `hc` 0.1.23.
+    Testy z atrapą potwierdzają wysłanie wiadomości.
+19. **Identyfikatory odroczeń.** `supervisor.defer()` odrzuca `:` i `#` w `task_id`.
+    Ustalić zasady ręcznego odraczania paczek bez kolizji z automatycznymi wpisami `block:…` i `pr:…#…`.

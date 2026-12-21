@@ -230,8 +230,14 @@ def record(
     with state.transaction() as db:
         check_fresh(db, prep)  # a stale decision must not be confirmed in Linear first
     comment_id = post_comment(prep, reply_to=reply_to, post_linear=post_linear)
-    with state.transaction() as db:
-        result = insert(db, prep, question_id=question_id, reply_to=reply_to, comment_id=comment_id)
+    try:
+        with state.transaction() as db:
+            result = insert(db, prep, question_id=question_id, reply_to=reply_to, comment_id=comment_id)
+    except StaleDecision as exc:
+        if not post_linear:
+            raise
+        return {"ticket_id": prep["ticket_id"], "stale": True, "reason": str(exc),
+                "linear_comment_id": comment_id}
     closed_keys = result.pop("closed_question_keys")
     if closed_keys:
         notify.acknowledge(closed_keys)
@@ -365,7 +371,12 @@ def _handle(args):
         )
         if args.json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
-        else:
+        if res.get("stale"):
+            comment = res["linear_comment_id"] or "ID unavailable"
+            print(f"ah: {res['reason']}. Linear comment ({comment}) already posted. "
+                  "Decision not recorded.", file=sys.stderr)
+            return 1
+        if not args.json:
             print(res["file_path"])
         return 0
     if args.action == "valid":

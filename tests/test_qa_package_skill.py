@@ -8,8 +8,6 @@ from ah import cli, paths
 from support import IsolatedTest
 
 SKILL = paths.ROOT / "skills" / "orchestrate" / "SKILL.md"
-# Commands of the other Block B streams: documented in the skill, merged separately.
-PENDING = {"queue", "bridge", "decision", "question", "supervise", "retry"}
 
 
 class SkillTest(IsolatedTest):
@@ -30,12 +28,22 @@ class SkillTest(IsolatedTest):
         self.assertRegex(head, r"(?m)^description: .{40,}")
         self.assertIn("## Komendy", self.text)
 
-    def test_every_ah_command_it_names_exists_or_is_pending(self):
+    def test_every_ah_command_it_names_exists(self):
         named = set(re.findall(r"`ah ([a-z]+)\b", self.text)) | set(re.findall(r"\bah ([a-z]+) (?:--|[A-Z]|LIN|RUN|ATTEMPT|REPO|new|next|ls|show|send|check)", self.text))
         known = self.commands()
         self.assertTrue({"launch", "wait", "package", "commit", "worktree", "usage"} <= known)
-        self.assertEqual(sorted(named - known - PENDING), [])
-        self.assertTrue(PENDING & named)
+        self.assertEqual(sorted(named - known), [])
+
+    def test_owner_approval_before_sync_and_l0_recovery(self):
+        flow = self.text.split("## Od pomysłu do ticketu")[1].split("## Pętla pracy")[0]
+        steps = ["om-brainstorm", "om-ux-shape", "om-mockup-prototype", ".ai/prototypes/<funkcja>/",
+                 "przeglądarce", "om-prepare-issue", "om-backlog", "--dry-run", "„ok”", "DoR",
+                 "state:agent-ready", "state:needs-decision", "ah bridge sync --apply", "ah queue next"]
+        positions = [flow.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        for term in ("hc label <adres> role=l0", "migracji `state.db`", "ponownie działające `ah wait`",
+                     "assumed_reset", "budget check --fresh"):
+            self.assertIn(term, self.text)
 
     def test_the_owner_rules_are_in_it(self):
         for rule in ("ah wait", "run_in_background", "pkill", "ah worktree new", "ah commit", "3 rund",

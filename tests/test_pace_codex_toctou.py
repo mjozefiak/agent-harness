@@ -209,12 +209,37 @@ class CodexStaleTests(IsolatedTest):
         decision = self.check(old)
         self.assertTrue(decision.allowed, decision.reason)
         self.assertEqual(sorted(decision.meter_before["meta"]["assumed_reset"]), ["5h", "week"])
+        self.assertEqual(decision.meter_before["windows"]["week"]["used_percent"], 0)
 
     def test_a_fresh_reading_gets_no_margin(self):
         fresh = self.meter(20.0, 40.0, read_at="2026-12-20T19:59:00Z",
                            five_reset="2026-12-21T00:00:00Z", week_reset="2026-12-24T00:00:00Z")
         decision = self.check(fresh)
         self.assertEqual(decision.meter_before["windows"]["week"]["used_percent"], 40.0 + 5 * (60 / 86400))
+
+    def test_codex_reset_covers_only_releases_in_the_old_window(self):
+        aid = state.record_intent(task_id="T", repo="lintel", name="cx", role="impl", profile="worker-web",
+                                  provider="codex", account="codex-plus", client="codex",
+                                  model="gpt-6.2-sol", cwd="/tmp",
+                                  reservation=(state.Reservation("5h", 1.0, 50.0),))
+        with state.transaction() as db:
+            db.execute("UPDATE reservations SET released=? WHERE attempt_id=?", ("2026-12-20T19:00:00Z", aid))
+        sample = self.meter(100, 30, read_at="2026-12-20T18:00:00Z",
+                            five_reset="2026-12-20T19:30:00Z", week_reset="2026-12-24T00:00:00Z")
+        sample.meta["rate_limit_reached_type"] = "primary"
+        result = self.check(sample)
+        self.assertTrue(result.allowed, result.reason)
+        self.assertEqual(result.meter_before["windows"]["5h"]["used_percent"], 0)
+        self.assertGreater(result.meter_before["windows"]["week"]["used_percent"], 30)
+        sample.meta["has_credits"] = True
+        self.assertFalse(self.check(sample).allowed)
+        sample.meta["has_credits"] = False
+        with state.transaction() as db:
+            db.execute("UPDATE reservations SET released=? WHERE attempt_id=?", ("2026-12-20T19:40:00Z", aid))
+        self.assertIn("not newer", self.check(sample).reason)
+        fresh = self.meter(96, 31, read_at="2026-12-20T19:45:00Z",
+                           five_reset="2026-12-21T00:00:00Z", week_reset="2026-12-24T00:00:00Z")
+        self.assertFalse(self.check(fresh).allowed)
 
     def test_rollout_must_postdate_release_even_after_the_retry_time(self):
         created, released = "2026-12-20T19:00:00Z", "2026-12-20T19:59:50Z"

@@ -112,7 +112,7 @@ class ConfigTests(IsolatedTest):
             self.assertEqual(cfg["policy"].get(key), value)
         self.assertNotIn("pace_margin", cfg["policy"])  # replaced by the daily allowance
         self.assertTrue(all(p.startswith("/") for p in cfg["policy"]["agent_path"]))
-        self.assertEqual(set(cfg["clients"]), {"ah", "hc", "claude", "codex", "agy", "opencode"})
+        self.assertEqual(set(cfg["clients"]), {"ah", "hc", "claude", "codex", "agy", "opencode", "gh"})
         self.assertEqual(cfg["budget"]["default_reservation"], {
             "anthropic": {"5h": 5, "week": 1}, "codex": {"5h": 10, "week": 2},
             "google": {"5h": 15, "week": 4}, "go": {"5h": 5, "week": 2, "month": 1}})

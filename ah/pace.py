@@ -110,12 +110,9 @@ def effective_meter(meter: Meter, policy: dict, now_dt: datetime) -> Meter:
     for name, win in meter.windows.items():
         reset = parse_iso(win.resets_at)
         measured, widened = float(win.used_percent), float(win.used_percent)
-        if reset is not None and reset <= now_dt:
+        if reset is not None and read_dt < reset <= now_dt:
             assumed.append(name)
-            since = (now_dt - reset).total_seconds() / 86400.0
-            # The new cycle is taken to start at 0; the margin is what other clients may have used in it.
-            measured = 0.0
-            widened = 0.0 if name == "5h" else min(100.0, float(policy["codex_stale_margin"]) * max(1.0, since))
+            measured = widened = 0.0
         elif name == "week":
             widened = min(100.0, measured + margin)
         raw[name] = measured
@@ -128,7 +125,7 @@ def effective_meter(meter: Meter, policy: dict, now_dt: datetime) -> Meter:
         if limited in assumed:
             meta["rate_limit_reached_type"] = None
     meta["assumed_reset"] = assumed
-    meta["stale_margin_points"] = round(margin, 2)
+    meta["stale_margin_points"] = round(added.get("week", 0.0), 2)
     meta["raw_used"] = raw
     meta["stale_margin"] = added
     return Meter(windows=windows, source=meter.source, read_at=meter.read_at, ok=meter.ok,
@@ -148,7 +145,10 @@ def snapshot(account, meter, policy, now):
     return result
 
 
-def record_day_start(meters, policy, now: datetime) -> None:
-    for account, meter in meters.items():
+def record_day_start(meters, policy, now: datetime) -> dict[str, Meter]:
+    """Return the same effective readings used for the snapshots."""
+    readings = {name: effective_meter(m, policy, now) for name, m in meters.items()}
+    for account, meter in readings.items():
         if meter.ok:
-            snapshot(account, effective_meter(meter, policy, now), policy, now)
+            snapshot(account, meter, policy, now)
+    return readings

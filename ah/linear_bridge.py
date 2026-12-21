@@ -84,7 +84,6 @@ def bridge_config(cfg: dict | None = None) -> dict:
     raw = cfg.get("bridge") or {}
     return {
         "linear_cli": str(Path(raw.get("linear_cli", "/opt/homebrew/bin/linear")).expanduser()),
-        "gh_cli": str(Path(raw.get("gh_cli", "/opt/homebrew/bin/gh")).expanduser()),
         "linear_team": raw.get("linear_team", "LIN"),
         "default_repo": raw.get("default_repo", "lintel"),
         "repo_labels": dict(raw.get("repo_labels", {"area:web": "lintel-web"})),
@@ -271,6 +270,10 @@ def reapproval_tickets(db) -> set[str]:
                             AND n.superseded_at IS NULL AND n.invalid_reason IS NULL)""")}
 
 
+def _needs_decision(workflow, labels):
+    return (workflow or "").strip().lower() == "needs decision" or "state:needs-decision" in labels
+
+
 def reconcile_ticket(db, lin_id: str, now: str) -> None:
     """Recompute `waiting_decision` and the pre-build state from local facts (inside a txn).
 
@@ -287,7 +290,7 @@ def reconcile_ticket(db, lin_id: str, now: str) -> None:
         open_q = db.execute("SELECT 1 FROM ticket_questions WHERE ticket_id=? AND status='open' LIMIT 1",
                             (lin_id,)).fetchone() is not None
         waiting = (open_q or lin_id in reapproval_tickets(db)
-                   or (row["linear_state"] or "").strip().lower() == "needs decision")
+                   or _needs_decision(row["linear_state"], json.loads(row["labels_json"])))
     new_state = row["state"]
     if new_state in ("idea", "spec_waiting", "spec_approved"):
         if waiting:
@@ -474,7 +477,7 @@ def _plan(ctx: dict, snap: dict, cfg: dict, *, repo_filter: str | None = None) -
         # Waiting follows the facts of now: open questions, a pending re-approval, or Linear's own
         # `Needs decision`. A flag left over from an earlier sync must not outlive them.
         waiting = 1 if (lin_id in snap["open_q"] or lin_id in snap["reapproval"]
-                        or linear_state.strip().lower() == "needs decision") else 0
+                        or _needs_decision(linear_state, labels)) else 0
         if linear_state_type.lower() in ("completed", "canceled", "duplicate"):
             waiting = 0
         ticket_state = derive_state(
@@ -490,13 +493,15 @@ def _plan(ctx: dict, snap: dict, cfg: dict, *, repo_filter: str | None = None) -
         if gh_pr is None and prev is not None and prev["repo"] == target_repo:
             gh_pr = prev["gh_pr"]
 
+        labels_json = json.dumps(sorted(labels), ensure_ascii=False)
         changed = (
             prev is None or prev["repo"] != target_repo or prev["state"] != ticket_state
             or prev["content_hash"] != chash or prev["gh_issue"] != gh_issue
             or prev["gh_pr"] != gh_pr or prev["in_active_cycle"] != in_active_cycle
             or prev["priority"] != (raw.get("priority") or 0) or prev["parent_id"] != parent_id
             or prev["waiting_decision"] != waiting or prev["linear_state"] != linear_state
-            or prev["cycle_id"] != cycle_id
+            or prev["cycle_id"] != cycle_id or prev["labels_json"] != labels_json
+            or prev["is_block"] != is_block
         )
         item_actions = []
         if gh_issue is not None and (prev is None or prev["gh_issue"] is None):
@@ -517,7 +522,7 @@ def _plan(ctx: dict, snap: dict, cfg: dict, *, repo_filter: str | None = None) -
             "linear_state_type": linear_state_type, "cycle_id": cycle_id,
             "cycle_number": cycle.get("number"), "in_active_cycle": in_active_cycle,
             "parent_id": parent_id, "is_block": is_block, "priority": int(raw.get("priority") or 0),
-            "labels_json": json.dumps(sorted(labels), ensure_ascii=False),
+            "labels_json": labels_json,
             "waiting_decision": waiting, "content_hash": chash,
             "linear_updated_at": raw.get("updatedAt"), "blockers": blockers, "blocks": blocks,
             "actions": item_actions,
@@ -654,23 +659,30 @@ def list_tickets(*, state_filter: str | None = None, repo: str | None = None) ->
 
 
 def link_ticket(ticket_id: str, repo: str, gh_issue: int, *, gh_pr: int | None = None,
-                title: str = "", ticket_state: str = "idea",
+                title: str = "", ticket_state: str = "idea", clear_pr: bool = False,
                 cfg: dict | None = None) -> dict:
     lin_id = normalize_ticket_id(ticket_id)
     cfg = cfg if cfg is not None else config.load()
     _repo_settings(repo, cfg)
     if type(gh_issue) is not int or gh_issue <= 0:
         raise ValueError("gh_issue must be a positive integer")
+    if gh_pr is not None and (clear_pr or type(gh_pr) is not int or gh_pr <= 0):
+        raise ValueError("specify either a positive --pr number or --clear-pr")
     if ticket_state not in TICKET_STATES:
         raise ValueError(f"invalid ticket state: {ticket_state}")
     now = state.now()
     with state.transaction() as db:
+        old = db.execute("SELECT repo, gh_pr FROM tickets WHERE linear_id=?", (lin_id,)).fetchone()
+        if old and old["gh_pr"] is not None and gh_pr is None and not clear_pr:
+            if old["repo"] != repo:
+                raise BridgeError("changing repository requires --pr NUMBER or --clear-pr")
+            gh_pr = old["gh_pr"]
         db.execute("""INSERT INTO tickets (linear_id, repo, gh_issue, gh_pr, title, state, updated_at)
                       VALUES (?,?,?,?,?,?,?)
                       ON CONFLICT(linear_id) DO UPDATE SET
                         repo=excluded.repo,
                         gh_issue=excluded.gh_issue,
-                        gh_pr=coalesce(excluded.gh_pr, tickets.gh_pr),
+                        gh_pr=excluded.gh_pr,
                         title=CASE WHEN excluded.title != '' THEN excluded.title ELSE tickets.title END,
                         updated_at=excluded.updated_at""",
                    (lin_id, repo, gh_issue, gh_pr, title, ticket_state, now))
@@ -769,7 +781,7 @@ def _handle(args):
                 print(t["linear_id"], t["repo"], gh, t["state"], cyc, wait, t["title"], sep="\t")
         return 0
     if args.action == "link":
-        ticket = link_ticket(args.ticket, args.repo, args.gh, gh_pr=args.pr,
+        ticket = link_ticket(args.ticket, args.repo, args.gh, gh_pr=args.pr, clear_pr=args.clear_pr,
                              title=args.title or "", ticket_state=args.state)
         print(json.dumps(ticket, indent=2, ensure_ascii=False))
         return 0
@@ -814,7 +826,9 @@ def register(subparsers):
     p_link.add_argument("ticket", metavar="LIN_ID")
     p_link.add_argument("--repo", required=True)
     p_link.add_argument("--gh", type=int, required=True)
-    p_link.add_argument("--pr", type=int)
+    pr = p_link.add_mutually_exclusive_group()
+    pr.add_argument("--pr", type=int)
+    pr.add_argument("--clear-pr", action="store_true", help="drop the previous PR link")
     p_link.add_argument("--title")
     p_link.add_argument("--state", choices=TICKET_STATES, default="idea")
 

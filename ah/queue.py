@@ -122,8 +122,11 @@ def rank(*, repo: str | None = None, now: str | None = None,
         elif row["state"] == "build_ready":
             reasons.append("build_ready")
 
-        if not include_blocks and (row["is_block"] or tid in parent_ids_with_children):
-            reasons.append("block_parent")
+        if row["is_block"] or tid in parent_ids_with_children:
+            if not include_blocks:
+                reasons.append("block_parent")
+        elif "state:agent-ready" not in json.loads(row["labels_json"]):
+            reasons.append("not_agent_ready")
 
         if row["waiting_decision"] or row["state"] == "spec_waiting" or tid in open_questions:
             reasons.append("waiting_decision")

@@ -460,7 +460,12 @@ def check(
             (),
             meter_before=meter_dict,
         )
-    if last_released is not None and read_dt <= last_released:
+    # A reset covers earlier releases, never work released in the new window.
+    fresh_through = read_dt
+    if provider == "codex" and meter.source == "codex_rollout":
+        for name in meter.meta.get("assumed_reset", ()):
+            fresh_through = max(fresh_through, parse_iso(meter.windows[name].resets_at))
+    if last_released is not None and fresh_through <= last_released:
         resume = None
         if meter.source == "codex_rollout":
             retry_at = last_released + timedelta(seconds=CODEX_ROLLOUT_FLUSH_SECONDS)

@@ -99,14 +99,20 @@ def _head(path):
     return reap._git(path, "rev-parse", "--verify", "HEAD", options=[_NO_HOOKS]).stdout.strip()
 
 
-def _token(settings):
-    """The token of the repository's own gh account, or None. It is only ever put in the push env."""
+def gh_environment(settings):
+    """Select the repository account without inheriting a caller's token."""
     env = {**os.environ, "GH_CONFIG_DIR": str(Path(settings["gh_config_dir"]).expanduser()),
            "GH_PROMPT_DISABLED": "1"}
     for ambient in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"):
         env.pop(ambient, None)
+    return env
+
+
+def _token(settings, *, gh="gh"):
+    """Read the repository token for a single child process."""
     try:
-        token = reap._external(["gh", "auth", "token"], "gh auth token", env=env, mutating=True)
+        token = reap._external([gh, "auth", "token"], "gh auth token",
+                               env=gh_environment(settings), mutating=True)
     except ValueError:
         return None
     return token.stdout.strip() or None

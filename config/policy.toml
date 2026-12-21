@@ -93,7 +93,6 @@ routine-judge = [{ model = "sonnet", effort = "medium" }]
 
 [bridge]
 linear_cli = "/opt/homebrew/bin/linear"
-gh_cli = "/opt/homebrew/bin/gh"
 linear_team = "LIN"
 default_repo = "lintel"
 repo_labels = { "area:web" = "lintel-web" }

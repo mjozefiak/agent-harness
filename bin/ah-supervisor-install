@@ -4,6 +4,7 @@ import argparse
 import os
 import plistlib
 import shlex
+import sys
 import tempfile
 from pathlib import Path
 
@@ -13,12 +14,22 @@ def main():
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    if sys.version_info < (3, 11):
+        python = "/opt/homebrew/bin/python3"
+        if Path(python).is_file() and not Path(python).samefile(sys.executable):
+            os.execv(python, [python, *sys.argv])
+        parser.error("Python 3.11+ required")
+    sys.path.insert(0, str(root))
+    from ah import config
+
     state = Path(os.environ.get("AH_STATE_DIR") or "~/.lintel-agents").expanduser().resolve()
     logs = state / "logs"
     logs.mkdir(mode=0o700, parents=True, exist_ok=True)
     job = plistlib.loads((root / "launchd/ah-supervisor.plist.in").read_bytes())
     job["ProgramArguments"][0] = str(root / "bin/ah")
     job["EnvironmentVariables"]["AH_STATE_DIR"] = str(state)
+    gh_dir = str(Path(config.client_path("gh")).parent)
+    job["EnvironmentVariables"]["PATH"] += os.pathsep + gh_dir
     if os.environ.get("AH_CONFIG_DIR"):
         job["EnvironmentVariables"]["AH_CONFIG_DIR"] = str(Path(os.environ["AH_CONFIG_DIR"]).expanduser().resolve())
     for key in ("StandardOutPath", "StandardErrorPath"):

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import signal
+import stat
 import tempfile
 import tomllib
 from contextlib import contextmanager
@@ -91,16 +92,18 @@ def _has_table(db, name):
 
 
 def _package_waits(db):
-    """Mirror only screen waits from optional v7. A new request gets a new wakeup."""
+    """Mirror screen and resource waits from optional v7. A new request gets a new wakeup."""
     if not _has_table(db, "packages"):
         return
     db.execute("""DELETE FROM deferred WHERE package_id IS NOT NULL AND package_id NOT IN
                   (SELECT id FROM packages WHERE status='deferred')""")
-    for row in db.execute("""SELECT id, request, created FROM packages WHERE status='deferred'
-                             AND reason IN ('screen_locked','screen_unknown') ORDER BY created"""):
+    for row in db.execute("""SELECT id, request, created, reason FROM packages WHERE status='deferred'
+                             AND reason IN ('screen_locked','screen_unknown','build_slot_busy','qa_lock_busy')
+                             ORDER BY created"""):
         if re.fullmatch(r"(?:block:[A-Z][A-Z0-9]*-[0-9]+|pr:[\w.-]+#[0-9]+)", row["request"]):
+            reason = SCREEN_LOCKED if row["reason"] == "screen_unknown" else row["reason"]
             db.execute("""INSERT OR IGNORE INTO deferred(task_id,reason,created,package_id)
-                          VALUES (?,?,?,?)""", (row["request"], SCREEN_LOCKED, row["created"], row["id"]))
+                          VALUES (?,?,?,?)""", (row["request"], reason, row["created"], row["id"]))
 
 
 def _queue(at, parent):
@@ -109,10 +112,19 @@ def _queue(at, parent):
         rows = [dict(r) for r in db.execute("""SELECT * FROM deferred
                                                WHERE task_id NOT IN (SELECT task_id FROM retry_stops)
                                                ORDER BY id""")]
-    unlocked = any(r["reason"] == SCREEN_LOCKED for r in rows) and locks._screen_locked() is False
+    reasons = {r["reason"] for r in rows}
+    availability = {}
+    if reasons - {"resume_at"}:
+        unlocked = locks._screen_locked() is False
+        availability[SCREEN_LOCKED] = unlocked
+        repo = config.load().get("pkg", {}).get("app_repo", "lintel")
+        for reason, kind in (("build_slot_busy", "build"), ("qa_lock_busy", "qa")):
+            if reason in reasons:
+                availability[reason] = unlocked and locks.available(kind, repo)
     notices = {}
     for row in rows:
-        ready = unlocked if row["reason"] == SCREEN_LOCKED else _utc(row["resume_at"]) <= _utc(at)
+        ready = (_utc(row["resume_at"]) <= _utc(at) if row["reason"] == "resume_at"
+                 else availability[row["reason"]])
         if ready != bool(row["ready_at"]):
             row["ready_at"] = at if ready else None
             with state.transaction() as db:
@@ -282,6 +294,21 @@ def _pass():
     return result
 
 
+def _trim_log():
+    # Keep launchd's open descriptor on the same inode.
+    path = paths.state_dir() / "logs" / "supervisor.log"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > 5 * 1024 * 1024:
+                os.ftruncate(fd, 0)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass  # A missing or unwritable log must not interrupt supervision.
+
+
 def once(*, timeout=48) -> dict:
     # Leave headroom for SQLite's 10 s native busy handler before Python
     # can service a signal, and for CLI startup and output.
@@ -293,6 +320,7 @@ def once(*, timeout=48) -> dict:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return {"busy": True}
+            _trim_log()
             return _pass()
 
 

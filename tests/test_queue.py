@@ -8,15 +8,15 @@ from tests.support import IsolatedTest
 
 def _insert_ticket(linear_id, *, repo="lintel", ticket_state="in_progress",
                    in_active_cycle=0, priority=3, waiting=0, deferred_until=None,
-                   is_block=0, parent_id=None, gh_issue=None, title=""):
+                   is_block=0, parent_id=None, gh_issue=None, title="", labels=("state:agent-ready",)):
     with state.transaction() as db:
         db.execute("""INSERT INTO tickets (
             linear_id, repo, gh_issue, title, state, in_active_cycle,
-            priority, waiting_decision, deferred_until, is_block, parent_id, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            priority, waiting_decision, deferred_until, is_block, parent_id, labels_json, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
             linear_id, repo, gh_issue, title or linear_id, ticket_state,
             1 if in_active_cycle else 0, priority, 1 if waiting else 0,
-            deferred_until, 1 if is_block else 0, parent_id, state.now(),
+            deferred_until, 1 if is_block else 0, parent_id, json.dumps(labels), state.now(),
         ))
 
 
@@ -82,6 +82,17 @@ class QueueTests(IsolatedTest):
         # Once deferral expires, LIN-102 becomes eligible and beats backlog LIN-106.
         nxt = queue.next_ticket(now="2026-12-21T19:00:00Z")
         self.assertEqual(nxt["linear_id"], "LIN-102")
+
+    def test_only_agent_ready_stories_enter_the_queue(self):
+        _insert_ticket("LIN-1", labels=[])
+        _insert_ticket("LIN-2", labels=["state:agent-ready-later"])
+        _insert_ticket("LIN-3", is_block=1, labels=[])
+        _insert_ticket("LIN-4", parent_id="LIN-3")
+        ranked = queue.rank()
+        self.assertEqual([t["linear_id"] for t in ranked["eligible"]], ["LIN-4"])
+        self.assertEqual([t["skip_reasons"] for t in ranked["skipped"]],
+                         [["not_agent_ready"], ["not_agent_ready"], ["block_parent"]])
+        self.assertEqual(queue.next_ticket(include_blocks=True)["linear_id"], "LIN-3")
 
     def test_dependency_cycle_does_not_hang(self):
         _insert_ticket("LIN-301", in_active_cycle=1)

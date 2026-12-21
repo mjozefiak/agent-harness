@@ -36,7 +36,7 @@ ah config validate
 ```
 
 - `[clients]` in `providers.toml`: absolute path of each client (`claude`, `codex`,
-  `agy`, `opencode`, `hc`, `ah`). Agents are started by that path, with `PATH` set to the
+  `agy`, `opencode`, `hc`, `gh`, `ah`). Agents are started by that path, with `PATH` set to the
   harness bin directory, Node directory, hc and client directories, then
   the fixed `policy.agent_path` list. The launcher passes the absolute path
   to `ah` in `AH_BIN` and the prompt. `ah` itself runs `hc` and `agy` by the same
@@ -94,11 +94,12 @@ used plus held reservations. In the last `pace_relax_hours` before reset only th
 cap applies; 5h windows are cap-only. A denial carries `resume_at` (next local
 midnight, peak end, ...).
 
-**Codex.** Once the rollout's 5h window ends, it counts as 0 % (`assumed_reset`), and the week gains `codex_stale_margin`
-points per 24 h of age. A flag for an expired window clears with the reset.
-A rollout must always postdate the latest release. The two-minute retry
-hint gives Codex time to write a new sample. An older sample still blocks
-the next start after that time.
+**Codex.** A window that reset after the latest rollout counts as 0 % until the next sample.
+`ah usage` marks it `assumed_reset`. A still-open week gains `codex_stale_margin` points per
+24 h of age. Each limit flag clears only with its own window. A reset covers reservation releases
+before it. A release in the new window needs a newer reading even after the two-minute retry hint.
+To refresh a stalled rollout, send a short prompt in an existing Codex session and retry
+`ah budget check --fresh --profile worker-web`.
 
 **Go peak.** A model route marked `skip_peak` hands over to the next route during
 the peak; batch/routine work is deferred until the peak ends; other work is
@@ -261,14 +262,14 @@ time. The child does not inherit the descriptor.
 ## 7. Linear <-> GitHub bridge, queue, decisions and questions (B-bridge)
 
 Configure `[bridge]` in `config/policy.toml` (overridable in `local.toml`):
-`linear_cli`, `gh_cli`, `linear_team`, `default_repo`, `repo_labels` (e.g.
+`linear_cli`, `linear_team`, `default_repo`, `repo_labels` (e.g.
 `"area:web" = "lintel-web"`), and `digest_hours` (`[9, 17]` in `policy.pace_timezone`).
 
 ```sh
 ah bridge sync [--dry-run | --apply] [--repo REPO] [--team TEAM] [--json]
 ah bridge ls [--state STATE] [--repo REPO] [--json]
 ah bridge show LIN-124
-ah bridge link LIN-124 --repo lintel --gh 532 [--pr 518]
+ah bridge link LIN-124 --repo lintel --gh 532 [--pr 518 | --clear-pr]
 ah bridge defer LIN-124 --until 2026-12-22T08:00:00Z --reason "screen locked"
 ah bridge undefer LIN-124
 
@@ -295,8 +296,15 @@ ah question ls [LIN-42] [--all] [--json]
   directory and runs no migration; the copy of an active database without its `-shm` is read from
   a temporary copy). The repo of a ticket comes from its link, issue and PR alike; conflicting
   links (also a PR whose repo changed) skip the ticket and the plan says why. `unlinked` lists
-  tickets with no GitHub issue.
-- **Queue (`ah queue next`)**: orders eligible tickets by active cycle first, then critical path
+  tickets with no GitHub issue. When moving a ticket with a PR to another repository manually,
+  pass `--pr NUMBER` for the new repo or `--clear-pr` to discard the old link.
+- **OM readiness.** Show the owner the proposed story before writing it to Linear. Apply
+  `state:agent-ready` only after approval and the project’s Definition of Ready. Use
+  `state:needs-decision` for outstanding decisions. It has the same effect as the workflow state
+  `Needs decision`, including when both labels are present. Run `ah bridge sync --apply` after edits.
+- **Queue (`ah queue next`)** requires `state:agent-ready` on stories. `ah queue ls --all` explains
+  missing readiness with `not_agent_ready`. Parents remain excluded unless `--include-blocks` is set.
+  The queue orders eligible tickets by active cycle first, then critical path
   depth and downstream unblocked count, then priority. Skips blocked, waiting-for-decision,
   deferred, block-parent, `build_ready` and terminal (`accepted`, `canceled`) tickets, and tickets
   the supervisor holds (a deferral that is not ready yet, an exhausted retry budget).
@@ -306,6 +314,9 @@ ah question ls [LIN-42] [--all] [--json]
   checkouts and symlinks are refused before anything is posted). The decision is active only once
   the file was written. `ah decision spec-update` voids the previous approval (the ticket returns
   to `spec_waiting`). `ah decision valid` exits 0 only while the spec SHA and QA HEAD match.
+  A stale decision is refused before posting. If the version changes during posting, `record`
+  exits 1 and reports the existing Linear comment (`linear_comment_id` with `--json`).
+  Check that comment and the current version before retrying. No local approval was saved.
 - **Non-blocking questions (`ah question`)**: `ask` marks the ticket `spec_waiting` so the queue
   moves on immediately. Only `--blocking` questions send macOS notifications (deduplicated, capped
   at `notify_blocking_per_day = 3`; overflow moves to the digest). `digest` collects open
@@ -319,17 +330,23 @@ ah question ls [LIN-42] [--all] [--json]
 ## 8. Receiving package and the `orchestrate` skill
 
 ```sh
-ah package build --block LIN-124 [--dry-run] [--force] --source-file blocks.json
-ah package build --pr lintel#412 --source-file blocks.json
+ah bridge sync --apply
+ah package build --block LIN-124 [--dry-run] [--force]
+ah package build --pr lintel#412 [--dry-run]
 ah package ls [--status deferred|ready|failed] [--json]
 ```
 
 A package is what the owner tests once a Linear block is closed (or one feature, on request). The
-commits of the block's closed tickets come from a `PackageSource` (B-bridge will provide the real
-one; until it is merged `--source-file` reads a JSON file with `blocks` and `pulls`, see
-`tests/test_qa_package.py`). The newest commit that contains all the others is checked out in a
-worktree (`ah worktree new`) and built as `CONFIGURATION=debug scripts/make-app.sh` under `ah lock
-build`; the result is verified with `codesign --verify --deep --strict`, started once under `ah lock
+default source reads the local bridge database. A block must have `is_block` set. Only its direct
+`accepted` children contribute. For `--pr`, exactly one ticket must link to that repository and PR.
+The reader uses `clients.gh` and the repository’s `gh_config_dir` to read each PR with `gh pr view`.
+Both modes require a merged PR. Check `ah bridge show LIN-125` for missing links. Even `--dry-run`
+checks that the merge SHA of each app PR is available locally. For tests, `--source-file blocks.json`
+reads fixed `blocks` and `pulls` (see `tests/test_qa_package.py`).
+
+The build slot covers creating the worktree at the newest app commit containing all the others
+and running `CONFIGURATION=debug scripts/make-app.sh`. The worktree run closes on success or error.
+The result is verified with `codesign --verify --deep --strict`, started once under `ah lock
 qa` (`--qa-quit-after`, needs an unlocked screen) and written to
 `$AH_STATE_DIR/packages/<block>-<UTC>/`: `Lintel-QA.app`, `launch.command` (own profile in `profile/`),
 `card.md` (from `templates/test-card.md`: what changed, scenarios from the PR descriptions, light and
@@ -337,13 +354,16 @@ dark screenshots found in the tickets' QA artifacts, preview link, SHA), `packag
 Scenarios come only from a "Test plan"/"Scenariusze" heading of a PR; nothing is invented. The same
 commits are not built twice (`--force` builds again). A block with no app changes gets a card only.
 
-**Deferral.** With a locked or unknown screen, a busy build slot or a busy QA lock nothing is built:
+**Deferral.** A locked or unknown screen, busy build slot or busy QA lock defers delivery.
+If the QA lock is unavailable after compilation the unfinished package is discarded. In each case
 the command prints `{"status": "deferred", "reason": ..., "resume_when": ...}`, exits with **75** and
 keeps one `deferred` row per request in `state.db` (`ah package ls --status deferred`; Python:
 `qa_package.deferred_requests()`). Reasons: `screen_locked`, `screen_unknown`, `build_slot_busy`,
-`qa_lock_busy`. The supervisor retries by running the same command again after `resume_when`. Exit 1
-means the build, the signature or the first start failed; the folder stays with `FAILED.txt`.
-`--dry-run` only reads (tickets, commit order, screen) and prints what would happen.
+`qa_lock_busy`. The supervisor signals L0 when the screen is unlocked and the relevant slot is free.
+L0 rechecks and retries. Reusing an existing package clears the deferral too. Exit 1 indicates an
+error. A failed build, signature check or first start leaves only `FAILED.txt` and available logs
+(`build.log`, `codesign.txt`). The smoke process times out after `smoke_quit_after + 30` seconds.
+The profile directory exists even with smoke disabled. `--dry-run` only reads and prints the plan.
 
 Settings live in `[pkg]` of `config/policy.toml` (`app_repo`, `app_script`, `lock_timeout`, `smoke`,
 `smoke_quit_after`, `preview_url`).
@@ -380,9 +400,10 @@ loads the job. To unload it, run
 subsequent logins, the owner can select
 `--output "$HOME/Library/LaunchAgents/local.ah-supervisor.plist"` when generating.
 The plist pins the checkout, state directory and any explicit `AH_CONFIG_DIR`.
-It runs every 300 seconds with a system-only PATH. Use the Homebrew Python
+It runs every 300 seconds with the system PATH plus the directory of `clients.gh`.
+Regenerate the plist and reload the job after changing that path. Use the Homebrew Python
 at `/opt/homebrew/bin/python3`. Logs go to `$AH_STATE_DIR/logs/`, normally
-`~/.lintel-agents/logs/`.
+`~/.lintel-agents/logs/`. A pass truncates `supervisor.log` above 5 MiB.
 
 The default L0 label matches `ah launch --profile l0`. For an L0 started with
 `--role l0-orchestrator`, use the following override in

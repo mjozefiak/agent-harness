@@ -225,6 +225,19 @@ class UsageTests(IsolatedTest):
             usage.read_all(fresh=True)
             self.assertEqual(len(calls), 8)
 
+    def test_usage_shows_assumed_reset_without_mutating_the_rollout(self):
+        sample = Meter({"5h": Window(100, "2026-12-21T01:00:00Z"),
+                        "week": Window(30, "2026-12-26T05:00:00Z")},
+                       "codex_rollout", "2026-12-20T23:00:00Z", True, None)
+        with patch.object(usage, "read_all", return_value={"codex-plus": sample}), \
+                patch.object(usage, "utc_now", return_value=datetime(2026, 12, 21, 2, tzinfo=timezone.utc)), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(cli.main(["usage", "--json"]), 0)
+        meter = json.loads(out.getvalue())["codex-plus"]
+        self.assertEqual(meter["windows"]["5h"]["used_percent"], 0)
+        self.assertEqual(meter["meta"]["assumed_reset"], ["5h"])
+        self.assertEqual(sample.windows["5h"].used_percent, 100)
+
     def test_usage_cli_json_and_table(self):
         fake_meter = Meter(
             windows={
