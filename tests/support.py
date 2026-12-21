@@ -42,6 +42,10 @@ class _GuardedPopen(_popen):
         super().__init__(argv, *args, **kwargs)
 
 
+APPLY_DISABLED = "reap apply disabled until Block B (see docs/FOLLOWUPS.md)"
+apply_disabled = unittest.skip(APPLY_DISABLED)
+
+
 class IsolatedTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

@@ -38,8 +38,10 @@ Python callers receive exceptions or the explicit negative results below.
   finds `hc`, `agy`, an agent client or `ah`: the absolute `[clients]` path (merged with
   local.toml, `~` expanded, same validation). Without `cfg` it reads only `[clients]`.
   A legacy `<state dir>/ah-local.toml` is copied once to the new place (0600, never over an
-  existing file), renamed `ah-local.toml.migrated`, and the move is warned about on stderr;
-  when both exist the legacy file is ignored with a warning.
+  existing file), kept as `ah-local.toml.migrated`, and the move is warned about on stderr; an
+  earlier `.migrated` is never replaced: the next copy is `ah-local.toml.migrated.<UTC time>`
+  (`%Y%m%dT%H%M%SZ`, with `-<n>` on a collision); when both exist the legacy file is ignored
+  with a warning.
   Launch, wait, reap, disk, the agy meter and the adapters use it; none names a program literally.
   The optional `[commit.coauthors]` table maps a canonical model ID to a
   `Name <address>` trailer value.
@@ -113,7 +115,8 @@ Codex readings: `codex_stale_margin = 5` points per 24 h of reading age on the
 week window. Owner confirmations expire after `confirmation_valid_days = 30`.
 `peak_lookahead_minutes = 30` makes a peak that starts soon count already.
 `[clients]` (providers.toml) gives each client's absolute path and
-`agent_path` the fixed system part of the agents' `PATH`. Other defaults are `disk_min_free_gb = 25`,
+`agent_path` the fixed system part of the agents' `PATH`. `reports_root` is where the launcher
+creates the default report directory. Other defaults are `disk_min_free_gb = 25`,
 `notify_blocking_per_day = 3`, `review_rounds_max = 3` and
 `retry_budget_per_ticket = 3`. Local TOML overrides using `max_review_rounds`
 or `retries_per_ticket` map to the corresponding new names.
@@ -363,8 +366,15 @@ reporting. Pass the same executable path in the launch prompt.
    every mode. Codex gets `--add-dir` for the report directory and for
    `$AH_STATE_DIR/inbox/<attempt_id>/` **only**, never for the state directory, and
    `AH_SANDBOXED=1`; a writable directory (including `--cwd`, `--add-dir` and
-   `--report-dir`) that would contain `state.db`, the ledger, locks, `accounts.json`,
-   `private/`, `trash/` or any configuration file is refused (`paths.protected_files()`).
+   `--report-dir`) is refused when it overlaps, **in either direction** (neither ancestor nor
+   descendant), the worktree of any other registered attempt or its Git directory, a protected
+   checkout, `AH_STATE_DIR` as a whole (the only grants are the attempt's own `inbox/<id>`, which
+   the launcher creates, and the subtree `<state dir>/reports`), `AH_CONFIG_DIR` or the checkout
+   `ah` runs from; it may not be an ancestor of the attempt's own worktree or contain a configured
+   `worktree_base`. The report directory is `--report-dir` (must exist) or
+   `<policy.reports_root>/<YYYY-MM-DD>` (`reports_root` default `~/.lintel-agents/reports`, date in
+   `pace_timezone`), created by the launcher; it is never derived from the brief's path. The check
+   covers what a sandbox confines (Codex); other clients are not sandboxed by `ah`.
    The launcher pre-generates the attempt ID, creates the inbox for Codex, and before the
    agent exists writes the **launch manifest** `$AH_STATE_DIR/private/attempts/<id>.json`
    (0600, one per attempt, never replaced: ids, repo, name, model, client, cwd, worktree,
@@ -462,6 +472,10 @@ notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
   or empty selection raises ValueError. Positive timeouts share one deadline
   across hc probes and screen reads. Zero requests one poll with at most
   one second for hc. Raise TimeoutError on expiry.
+- **`ah reap --apply` and `ah disk --apply` are disabled** until Block B (`docs/FOLLOWUPS.md`):
+  the CLI exits 2 with `reap apply disabled until Block B (see docs/FOLLOWUPS.md)` /
+  `disk apply disabled ...` before reading or changing anything. The functions below stay and
+  describe the intended behaviour; their tests are skipped for the same reason.
 - plan is read-only. Each item carries action, path, run_id, reason and safe.
   apply rechecks ownership, protected roots, containment, git cleanliness,
   pushed commits, merge and terminal liveness. Skip on uncertainty. Return

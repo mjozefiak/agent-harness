@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ah import paths, reap, state, worktree
-from support import HcTest
+from support import APPLY_DISABLED, HcTest, apply_disabled
 
 GIT = shutil.which("git")
 
@@ -79,6 +79,7 @@ class RealGit(HcTest):
 
 
 class RealGitReapTests(RealGit):
+    @apply_disabled
     def test_a_clean_pushed_worktree_with_an_initialized_submodule_is_safe_and_removed(self):
         path = self.new_worktree()
         self.assertTrue((path / "libs/lib/lib.txt").is_file())
@@ -95,6 +96,7 @@ class RealGitReapTests(RealGit):
         self.assertTrue((trashed / "gitdir/modules/libs/lib/objects").is_dir())
         self.assertNotIn(str(path), git(self.checkout, "worktree", "list", "--porcelain"))
 
+    @apply_disabled
     def test_a_file_that_appears_in_the_submodule_after_the_checks_moves_with_it(self):
         path = self.new_worktree()
         moved = reap._to_trash
@@ -109,6 +111,7 @@ class RealGitReapTests(RealGit):
         trashed, = (paths.trash() / state.now()[:10]).iterdir()
         self.assertEqual((trashed / "tree/libs/lib/later.txt").read_text(), "written after the last check\n")
 
+    @apply_disabled
     def test_a_trashed_worktree_can_be_restored(self):
         path = self.new_worktree()
         git_dir = Path(git(path, "rev-parse", "--absolute-git-dir"))
@@ -120,6 +123,7 @@ class RealGitReapTests(RealGit):
         self.assertEqual(git(path, "status", "--porcelain"), "")
         self.assertEqual(git(path, "rev-parse", "--abbrev-ref", "HEAD"), "ticket")
 
+    @apply_disabled
     def test_a_deinitialized_submodule_is_checked_and_removed(self):
         path = self.new_worktree()
         git(path, "submodule", "deinit", "-q", "--all")
@@ -129,6 +133,7 @@ class RealGitReapTests(RealGit):
         self.assertEqual(reap.apply([item])[0]["result"], "applied")
         self.assertFalse(path.exists())
 
+    @apply_disabled
     def test_work_that_exists_only_in_the_submodule_repository_keeps_the_worktree(self):
         cases = {
             "side branch": lambda lib: (git(lib, "switch", "-q", "-c", "side"), self.commit(lib), git(lib, "switch", "-q", "--detach", "origin/main")),

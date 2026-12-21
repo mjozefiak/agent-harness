@@ -1,4 +1,6 @@
+import contextlib
 import fcntl
+import io
 import json
 import os
 import shutil
@@ -6,8 +8,8 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
-from ah import paths, reap, state
-from support import HcTest
+from ah import cli, disk, paths, reap, state
+from support import APPLY_DISABLED, HcTest, apply_disabled
 from test_done import attempt
 
 
@@ -141,8 +143,10 @@ class ReapTests(ReapFixture):
         self.registrations[self.path] = "different"
         self.assertIn("branch changed", reap.plan()[0]["reason"])
         forged = dict(action="remove-worktree", path=str(self.checkout), run_id=self.run_id, safe=True)
+        self.skipTest(APPLY_DISABLED)
         self.assertEqual(reap.apply([forged])[0]["result"], "skipped")
 
+    @apply_disabled
     def test_apply_rechecks_state_and_records_removal(self):
         plan = reap.plan()
         self.unpushed = "1234\n"
@@ -182,6 +186,7 @@ class ReapTests(ReapFixture):
         self.assertEqual(len(plan), 2)  # the failed one and the old report; the recent report is kept
         self.assertFalse(next(item for item in plan if item["attempt_id"] == ended)["safe"])
         self.assertTrue(next(item for item in plan if item["attempt_id"] == old_report)["safe"])
+        self.skipTest(APPLY_DISABLED)
         results = reap.apply(plan)
         self.assertEqual({item["result"] for item in results}, {"applied", "skipped"})
         self.assertEqual([c[:2] for c in self.hc.calls if c[0] in ("kill", "rm")],
@@ -220,6 +225,7 @@ class ReapTests(ReapFixture):
         (path / "HEAD").write_text("ref: refs/heads/main")
         return path
 
+    @apply_disabled
     def test_apply_reads_hc_afresh_for_every_worktree_after_its_slow_lookups(self):
         self.worktree("other")
         for i in range(3):
@@ -230,6 +236,7 @@ class ReapTests(ReapFixture):
         # Two snapshots per worktree, three terminals each; nothing is carried over to the next worktree.
         self.assertEqual(len(self.hc.called("get")) - before, 12)
 
+    @apply_disabled
     def test_every_worktree_gets_a_final_hc_read_after_the_pr_lookup_and_before_its_removal(self):
         self.worktree("other")
         with state.transaction() as db:
@@ -274,6 +281,7 @@ class ReapTests(ReapFixture):
         for repo in (other, nested):
             self.local_refs = {str(repo): "unpublished-tag-tip"}
             self.assertIn("unpushed", reap.plan()[0]["reason"])
+            self.skipTest(APPLY_DISABLED)
             self.assertEqual(reap.apply(plan)[0]["result"], "skipped")
             self.assertTrue((child / "Sources").exists())
             self.assertTrue(nested.exists())
@@ -301,6 +309,7 @@ class ReapTests(ReapFixture):
         self.module_repo(modules / "child")
         return child, modules
 
+    @apply_disabled
     def test_applying_moves_the_worktree_and_its_git_directory_with_the_modules_to_the_trash(self):
         child, modules = self.make_submodule()
         (self.path / "child" / "Sources" / "late.txt").write_text("arrived after the checks\n")
@@ -317,6 +326,7 @@ class ReapTests(ReapFixture):
         self.assertEqual((record["worktree"], record["gitdir"]), (str(self.path), str(self.git_dir)))
         self.assertEqual(reap.owned_worktrees(), [])
 
+    @apply_disabled
     def test_the_move_happens_under_the_dispatch_lock(self):
         held = []
         moved = reap._to_trash
@@ -334,6 +344,7 @@ class ReapTests(ReapFixture):
             self.assertEqual(reap.apply(reap.plan())[0]["result"], "applied")
         self.assertEqual(held, [True])
 
+    @apply_disabled
     def test_submodule_with_unpushed_commits_or_local_content_keeps_the_worktree(self):
         child, modules = self.make_submodule()
         self.unpushed_submodule = "deadbeef\n"
@@ -347,6 +358,7 @@ class ReapTests(ReapFixture):
         self.dirty = "?? scratch\n"
         self.assertIn("uncommitted", reap.plan()[0]["reason"])
 
+    @apply_disabled
     def test_a_failed_move_puts_everything_back_and_leaves_an_owned_worktree(self):
         child, modules = self.make_submodule()
         real = os.rename
@@ -376,6 +388,7 @@ class TrashTests(ReapFixture):
         (entry / "tree" / "work.txt").write_text("kept for a while\n")
         return entry
 
+    @apply_disabled
     def test_the_trash_is_kept_for_the_retention_and_only_then_purged(self):
         fresh, edge, old = self.trashed(0, "fresh"), self.trashed(6, "six"), self.trashed(7, "seven")
         stranger = paths.trash() / "not-a-date"
@@ -391,6 +404,7 @@ class TrashTests(ReapFixture):
         self.assertTrue(fresh.exists() and edge.exists() and stranger.exists())
         self.assertFalse(old.parent.exists())  # the emptied day folder goes with it
 
+    @apply_disabled
     def test_only_expired_trash_can_be_purged_whatever_the_plan_says(self):
         fresh = self.trashed(1)
         outside = self.root / "precious"
@@ -408,3 +422,47 @@ class TrashTests(ReapFixture):
         self.trashed(2)
         self.dirty = "?? scratch\n"
         self.assertEqual(len([i for i in reap.plan() if i["action"] == "purge-trash"]), 1)
+
+
+class ApplyDisabledTests(ReapFixture):
+    """Cleanup is a plan only until Block B (docs/FOLLOWUPS.md): the command line refuses `--apply`."""
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(list(argv))
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_reap_apply_is_refused_before_anything_is_read_or_changed(self):
+        before = sorted(p.name for p in self.root.rglob("*"))
+        with patch.object(reap, "apply", side_effect=AssertionError("apply ran")), \
+                patch.object(reap, "plan", side_effect=AssertionError("plan ran")), \
+                patch.object(reap, "_to_trash", side_effect=AssertionError("moved")), \
+                patch.object(reap, "_purge", side_effect=AssertionError("purged")):
+            rc, out, err = self.run_cli("reap", "--apply")
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("reap apply disabled until Block B (see docs/FOLLOWUPS.md)", err)
+        self.assertEqual(sorted(p.name for p in self.root.rglob("*")), before)
+        self.assertTrue(self.path.exists())
+
+    def test_reap_still_prints_its_plan(self):
+        rc, out, err = self.run_cli("reap")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([item["path"] for item in json.loads(out)], [str(self.path)])
+        self.assertTrue(self.path.exists())
+
+    def test_disk_apply_is_refused_and_removes_no_build_cache(self):
+        cache = self.path / ".build"
+        cache.mkdir()
+        (cache / "cache").write_bytes(b"x")
+        with patch.object(disk, "apply", side_effect=AssertionError("apply ran")), \
+                patch.object(disk, "_remove", side_effect=AssertionError("removed")):
+            rc, out, err = self.run_cli("disk", "--apply")
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("disk apply disabled until Block B (see docs/FOLLOWUPS.md)", err)
+        self.assertTrue((cache / "cache").exists())
+        rc, out, err = self.run_cli("disk")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue((cache / "cache").exists())

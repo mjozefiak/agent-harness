@@ -10,10 +10,12 @@ import sys
 import time
 from contextlib import redirect_stdout
 from dataclasses import dataclass, replace
+from datetime import datetime
 from io import StringIO
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from . import adapters, budget, config, ledger, manifest, models, paths, state, worktree
+from . import adapters, budget, config, ledger, manifest, models, paths, reap, state, worktree
 from .adapters import trust
 
 _OVERRIDES = {
@@ -101,14 +103,69 @@ def _validate(cfg, role, name, brief, cwd, overrides):
     return profile, parent or None, add_dirs, estimates
 
 
-def _check_writable(directories):
-    """No directory a sandboxed agent may write can contain what `ah` trusts: the database, the
-    ledger, the locks, launch manifests, the trash or any configuration file."""
-    for directory in directories:
-        for item in paths.protected_files():
-            if worktree.contains(directory, item):
-                raise LaunchError(f"writable directory {directory} would contain harness state or "
-                                  "configuration; choose a narrower --report-dir, --add-dir or --cwd")
+def _registered_worktrees(cwd):
+    """(worktrees that contain `cwd`, every other registered worktree): the attempt's own and the rest."""
+    try:
+        with reap._read_state() as db:
+            rows = [] if db is None else db.execute("SELECT path FROM worktrees WHERE removed IS NULL").fetchall()
+    except sqlite3.Error:
+        raise LaunchError("cannot read the registered worktrees to check the writable directories") from None
+    registered = [Path(row["path"]) for row in rows]
+    own = [path for path in registered if worktree.contains(path, cwd)]
+    return own, [path for path in registered if path not in own]
+
+
+def _linked_gitdir(path):
+    """The Git directory a linked worktree's `.git` file points to, if it is one."""
+    try:
+        text = (path / ".git").read_text(encoding="utf-8", errors="replace") if (path / ".git").is_file() else ""
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    target = Path(text[len("gitdir:"):].strip())
+    return (path / target if not target.is_absolute() else target).resolve()
+
+
+def _check_write_dirs(cfg, cwd, report_dir, add_dirs, *, cwd_writable):
+    """A sandboxed agent may write `--cwd` (if the sandbox is not read-only), `--add-dir`, the report
+    directory and its own inbox, which the launcher creates. None of them may contain or lie inside
+    (the test is made in both directions) another attempt's worktree or its Git directory, a
+    protected checkout, the state directory (the agent's own `inbox/<id>` is the only part of it
+    that is granted; `<state dir>/reports` is where the default report directory lives), the
+    configuration directory or the checkout `ah` itself runs from. Inside its own worktree an
+    agent may write, but not above it."""
+    own, others = _registered_worktrees(cwd)
+    state_dir = paths.state_dir()
+    reports = state_dir / "reports"
+    forbidden = [(f"the worktree of another attempt ({path})", path) for path in others]
+    forbidden += [(f"the Git directory of another attempt's worktree ({git})", git)
+                  for git in map(_linked_gitdir, others) if git is not None]
+    forbidden += [(f"the Git directory of the attempt's own worktree ({git})", git)
+                  for git in map(_linked_gitdir, own) if git is not None]
+    forbidden += [(f"the harness state directory ({state_dir})", state_dir),
+                  (f"the harness configuration directory ({paths.config_dir()})", paths.config_dir()),
+                  (f"the harness checkout ({paths.ROOT})", paths.ROOT)]
+    wanted = [("--report-dir", report_dir), *(("--add-dir", Path(path)) for path in add_dirs)]
+    if cwd_writable:
+        wanted.insert(0, ("--cwd", cwd))
+    for option, directory in wanted:
+        directory = Path(directory)
+        if worktree.protected(cfg, directory, include_parents=True):
+            raise LaunchError(f"writable directory {directory} ({option}) overlaps a protected checkout")
+        for what, item in forbidden:
+            if item == state_dir and worktree.contains(reports, directory):
+                continue
+            if worktree.overlaps(directory, item):
+                raise LaunchError(f"writable directory {directory} ({option}) overlaps {what}; "
+                                  "choose another --report-dir, --add-dir or --cwd")
+        for path in own:
+            if worktree.contains(directory, path) and not worktree.contains(path, directory):
+                raise LaunchError(f"writable directory {directory} ({option}) contains the attempt's "
+                                  f"worktree {path} and whatever else lies beside it")
+        for repo in cfg["repos"].values():
+            if worktree.contains(directory, Path(repo["worktree_base"]).expanduser().resolve()):
+                raise LaunchError(f"writable directory {directory} ({option}) contains a worktree base")
 
 
 def _check_stop():
@@ -189,13 +246,17 @@ def _routes(cfg, repo, role, profile, name, brief, cwd, overrides, add_dirs, est
         raise LaunchError(last_error)
 
 
-def _report_dir(brief, overrides):
-    """Where the agent writes its report: --report-dir, else `reports/` next to the
-    briefs directory (the ~/.lintel-agents/DATE layout), else the brief's own directory."""
+def _today(cfg):
+    return datetime.now(ZoneInfo(cfg["policy"]["pace_timezone"])).date().isoformat()
+
+
+def _report_dir(cfg, overrides):
+    """Where the agent writes its report: `--report-dir` (it must exist), else
+    `<policy.reports_root>/<YYYY-MM-DD>`, which the launcher creates. Nothing is derived from
+    the path of the brief: that would let a brief outside the reports tree pick the directory."""
     if overrides.get("report_dir"):
         return _directory(overrides["report_dir"])
-    sibling = brief.parent.parent / "reports"
-    return sibling.resolve() if sibling.is_dir() else brief.parent
+    return Path(cfg["policy"]["reports_root"]).expanduser().resolve() / _today(cfg)
 
 
 def _spec(cfg, client, model, effort, embedded_effort, profile, account, name, brief, cwd, overrides, add_dirs,
@@ -221,11 +282,9 @@ def _spec(cfg, client, model, effort, embedded_effort, profile, account, name, b
     if client == "codex":
         # The sandbox lets the agent write its report and its own inbox (where `ah done` leaves
         # the report), never the state directory: `ah` itself records what the inbox holds.
-        needed = (_report_dir(brief, overrides), paths.inbox() / attempt_id)
-        if any(worktree.protected(cfg, path, include_parents=True) for path in needed):
-            raise LaunchError("inbox or report directory overlaps a protected checkout")
-        add_dirs = tuple(dict.fromkeys((*add_dirs, *needed)))
-        _check_writable((cwd, *add_dirs) if sandbox != "read-only" else add_dirs)
+        report_dir = _report_dir(cfg, overrides)
+        _check_write_dirs(cfg, cwd, report_dir, add_dirs, cwd_writable=sandbox != "read-only")
+        add_dirs = tuple(dict.fromkeys((*add_dirs, report_dir, paths.inbox() / attempt_id)))
     if client == "agy" and embedded_effort:
         model, effort = f"{model}-{embedded_effort}", None
 
@@ -448,6 +507,10 @@ def _start(route, role, profile, name, brief, cwd, repo, owner, run_id, task_id,
                              (route.client, route.command.argv[0])):
         if not (os.path.isfile(executable) and os.access(executable, os.X_OK)):
             raise LaunchError(f"{tool} executable not found: {executable}")
+    try:
+        report_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError as exc:
+        raise LaunchError(f"cannot create the report directory {report_dir}: {exc.strerror}") from None
     base_sha = None
     root = Path(owner["path"]) if owner else next(
         (directory for directory in (cwd, *cwd.parents) if (directory / ".git").exists()), None)
@@ -522,7 +585,7 @@ def launch(role: str, name: str, brief: Path, cwd: Path, overrides: dict) -> str
         if profile == "qa":
             _probe_screen(settings)
         attempt_id = state.new_attempt_id()
-        report_dir = _report_dir(brief, overrides)
+        report_dir = _report_dir(cfg, overrides)
         routes = _routes(cfg, settings, role, profile, name, brief, cwd, overrides, add_dirs, estimates,
                          attempt_id)
         denial = None

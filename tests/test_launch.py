@@ -5,6 +5,7 @@ import os
 import shlex
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 from unittest.mock import patch
 
 from ah import cli, config, launch, ledger, manifest, paths, state
@@ -19,7 +20,7 @@ class Decision:
     meter_before: dict | None = None
 
 
-class LaunchTests(IsolatedTest):
+class LaunchFixture(IsolatedTest):
     def setUp(self):
         super().setUp()
         self.home = self.root / "home"
@@ -68,6 +69,8 @@ class LaunchTests(IsolatedTest):
         return launch.launch(role, name, self.brief, self.cwd,
                              {"model": "haiku", "effort": "low", "est_points": {"5h": 1}, **overrides})
 
+
+class LaunchTests(LaunchFixture):
     def test_budget_intent_spawn_state_and_ledger_in_order(self):
         attempt_id = self.start()
         attempt = state.find_attempt(attempt_id)
@@ -140,6 +143,7 @@ class LaunchTests(IsolatedTest):
             manifest.load(attempt_id)
 
     def test_codex_runs_sandboxed_with_only_its_report_and_inbox_directories_writable(self):
+        self.enterContext(patch.dict(os.environ, AH_STATE_DIR=str(self.root / "state")))
         reports = self.root / "briefs-root" / "reports"
         reports.mkdir(parents=True)
         brief = self.root / "briefs-root" / "briefs" / "b.md"
@@ -147,7 +151,8 @@ class LaunchTests(IsolatedTest):
         brief.write_text("x")
         self.hc.side_effect = lambda argv, timeout=30: self.response(argv, {"terminal": {"address": "t1b"}})
         attempt_id = launch.launch("review-extra", "cdx", brief, self.cwd,
-                                   {"model": "gpt-6.3-astra", "client": "codex", "est_points": {"5h": 1}})
+                                   {"model": "gpt-6.3-astra", "client": "codex", "est_points": {"5h": 1},
+                                    "report_dir": str(reports)})
         command = self.hc.call_args_list[0].args[0]
         dirs = [command[i + 1] for i, a in enumerate(command) if a == "--add-dir"]
         inbox = paths.inbox() / attempt_id
@@ -155,13 +160,6 @@ class LaunchTests(IsolatedTest):
         self.assertIn("AH_SANDBOXED=1", command)
         self.assertTrue(inbox.is_dir())
         self.assertEqual(manifest.load(attempt_id)["report_dir"], str(reports))
-
-    def test_a_writable_directory_may_not_contain_harness_state_or_configuration(self):
-        for bad in (paths.state_dir(), paths.config_dir().parent, self.root):
-            with self.subTest(bad=str(bad)):
-                with self.assertRaisesRegex(launch.LaunchError, "would contain harness state"):
-                    launch._check_writable((bad,))
-        launch._check_writable((self.cwd, paths.inbox() / "a_0000000000000001"))
 
     def test_the_full_model_id_and_its_alias_are_the_same_route(self):
         cfg = config.load()
@@ -309,7 +307,8 @@ class LaunchTests(IsolatedTest):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = cli.main(["launch", "--profile", "worker-web", "--name", "reader", "--brief", str(brief),
-                           "--cwd", str(self.cwd), "--model", "gpt-6.3-astra", "--client", "codex", "--dry-run"])
+                           "--cwd", str(self.cwd), "--model", "gpt-6.3-astra", "--client", "codex", "--dry-run",
+                           "--report-dir", str(reports)])
         self.assertEqual(rc, 0, err.getvalue())
         argv = shlex.split(out.getvalue())
         dirs = [argv[i + 1] for i, a in enumerate(argv) if a == "--add-dir"]
@@ -454,3 +453,143 @@ class LaunchTests(IsolatedTest):
             with self.assertRaisesRegex(launch.LaunchError, "QA slot"):
                 launch.launch("qa", "new", self.brief, tree, {})
         self.check_budget.assert_not_called()
+
+
+class WriteBoundaryTests(LaunchFixture):
+    """What a sandboxed agent may write: its report directory, its own inbox and, unless the sandbox is
+    read-only, its cwd, and nothing that overlaps (in either direction) what other attempts or `ah` own."""
+
+    def setUp(self):
+        super().setUp()
+        self.state_dir = self.root / "state"
+        self.state_dir.mkdir()
+        self.enterContext(patch.dict(os.environ, AH_STATE_DIR=str(self.state_dir)))
+        self.reports = self.root / "reports" / "2026-12-20"
+        self.reports.mkdir(parents=True)
+        self.wt = self.root / "wt"
+        self.worktrees = {}
+        run_id = state.create_run("T-1", "lintel")
+        for name in ("a", "b"):
+            path = self.wt / name
+            (path / "sub").mkdir(parents=True)
+            git = self.root / "checkout.git" / "worktrees" / name
+            git.mkdir(parents=True)
+            (path / ".git").write_text(f"gitdir: {git}\n")
+            with state.transaction() as db:
+                db.execute("INSERT INTO worktrees (path, repo, branch, run_id, created) VALUES (?, 'lintel', ?, ?, ?)",
+                           (str(path.resolve()), name, run_id, state.now()))
+            self.worktrees[name] = path.resolve()
+            self.worktrees[name + "-git"] = git.resolve()
+
+    def check(self, report=None, add=(), cwd=None, cwd_writable=True):
+        launch._check_write_dirs(config.load(), (cwd or self.cwd).resolve(), Path(report or self.reports),
+                                 tuple(add), cwd_writable=cwd_writable)
+
+    def refused(self, pattern="overlaps|contains", **kwargs):
+        with self.assertRaisesRegex(launch.LaunchError, pattern):
+            self.check(**kwargs)
+
+    def test_the_ordinary_case_passes_and_the_own_worktree_is_writable(self):
+        self.check()
+        self.check(cwd=self.worktrees["a"] / "sub", add=[self.worktrees["a"] / "sub"])
+        self.check(cwd=self.worktrees["a"], report=self.worktrees["a"] / "sub")
+
+    def test_another_attempts_worktree_is_refused_whatever_it_is_used_as_in_both_directions(self):
+        other, mine = self.worktrees["b"], self.worktrees["a"]
+        (self.worktrees["b-git"] / "modules").mkdir()
+        for what in (other, other / "sub", other.parent, self.root, self.worktrees["b-git"],
+                     self.worktrees["b-git"].parent, self.worktrees["b-git"] / "modules"):
+            for kind in ("report", "add"):
+                with self.subTest(what=str(what), kind=kind):
+                    self.refused(cwd=mine, **({"report": what} if kind == "report" else {"add": [what]}))
+
+    def test_a_cwd_that_lies_above_other_worktrees_is_refused(self):
+        self.refused(cwd=self.wt)
+        self.check(cwd=self.wt, cwd_writable=False)  # a read-only sandbox does not write its cwd
+
+    def test_an_own_worktree_may_not_be_widened_to_what_lies_beside_it(self):
+        with state.transaction() as db:  # nobody else is registered: only the attempt's own tree is left
+            db.execute("UPDATE worktrees SET removed=? WHERE branch='b'", (state.now(),))
+        self.refused("contains the attempt's worktree", cwd=self.worktrees["a"] / "sub", add=[self.wt])
+        self.refused("contains the attempt's worktree", cwd=self.worktrees["a"], add=[self.worktrees["a"].parent])
+        self.refused("Git directory of the attempt's own worktree", cwd=self.worktrees["a"],
+                     add=[self.worktrees["a-git"]])
+        self.refused("Git directory of the attempt's own worktree", cwd=self.worktrees["a"],
+                     add=[self.worktrees["a-git"].parent])
+
+    def test_the_brief_never_decides_the_default_directory_so_another_worktree_is_not_inherited(self):
+        brief = self.worktrees["b"] / "task.md"
+        brief.write_text("x")
+        self.hc.side_effect = lambda argv, timeout=30: self.response(argv, {"terminal": {"address": "t1b"}})
+        with patch.object(launch, "_today", return_value="2026-12-21"):
+            attempt_id = launch.launch("review-extra", "cdx", brief, self.cwd,
+                                       {"model": "gpt-6.3-astra", "client": "codex", "est_points": {"5h": 1}})
+        expected = Path.home() / ".lintel-agents" / "reports" / "2026-12-21"
+        command = self.hc.call_args_list[0].args[0]
+        dirs = [command[i + 1] for i, a in enumerate(command) if a == "--add-dir"]
+        self.assertEqual(sorted(dirs), sorted([str(expected.resolve()), str(paths.inbox() / attempt_id)]))
+        self.assertTrue(expected.is_dir())  # created by the launcher
+        self.assertEqual(manifest.load(attempt_id)["report_dir"], str(expected.resolve()))
+        self.assertFalse(any(str(self.worktrees["b"]) in d for d in dirs))
+
+    def test_the_reports_root_is_a_policy_setting(self):
+        self.local_toml.write_text(f'[policy]\nreports_root = "{self.root}/elsewhere"\n')
+        self.assertEqual(launch._report_dir(config.load(), {}),
+                         (self.root / "elsewhere" / launch._today(config.load())).resolve())
+        self.local_toml.write_text('[policy]\nreports_root = "relative/dir"\n')
+        with self.assertRaisesRegex(config.ConfigError, "reports_root"):
+            config.load()
+
+    def test_a_dry_run_creates_nothing(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(["launch", "--profile", "worker-web", "--name", "reader", "--brief", str(self.brief),
+                           "--cwd", str(self.cwd), "--model", "gpt-6.3-astra", "--client", "codex", "--dry-run"])
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertFalse((Path.home() / ".lintel-agents" / "reports").exists())
+
+    def test_the_state_directory_the_manifests_the_inbox_and_the_configuration_are_never_writable(self):
+        (paths.private() / "attempts").mkdir(parents=True)
+        (paths.inbox() / "a_00000000000000aa").mkdir(parents=True)
+        own = paths.inbox() / "a_00000000000000bb"
+        own.mkdir()
+        paths.config_dir().mkdir(parents=True, exist_ok=True)
+        for what in (self.state_dir, self.state_dir.parent, paths.private(), paths.private() / "attempts",
+                     paths.inbox(), paths.inbox() / "a_00000000000000aa", paths.trash(),
+                     paths.config_dir(), paths.config_dir().parent, paths.CONFIG, paths.CONFIG.parent,
+                     paths.ROOT, paths.ROOT.parent):
+            paths.trash().mkdir(exist_ok=True)
+            for kind in ("report", "add"):
+                with self.subTest(what=str(what), kind=kind):
+                    self.refused(**({"report": what} if kind == "report" else {"add": [what]}))
+        with self.subTest("cwd"):
+            self.refused(cwd=self.state_dir.parent)
+
+    def test_only_the_reports_directory_inside_the_state_directory_is_allowed(self):
+        inside = self.state_dir / "reports" / "2026-12-20"
+        inside.mkdir(parents=True)
+        self.check(report=inside)
+        self.check(report=self.state_dir / "reports")
+        (self.state_dir / "other").mkdir()
+        self.refused(report=self.state_dir / "other")
+
+    def test_a_protected_checkout_is_refused_in_both_directions(self):
+        cfg = config.load()
+        checkout = Path(cfg["repos"]["lintel"]["checkout"]).expanduser().resolve()
+        checkout.mkdir(parents=True)
+        for what in (checkout, checkout / "src", checkout.parent):
+            with self.subTest(what=str(what)):
+                (what).mkdir(exist_ok=True)
+                self.refused("protected checkout|contains", report=what)
+
+    def test_launch_refuses_before_recording_anything(self):
+        for option, value in (("report_dir", str(paths.private())), ("add_dirs", [str(paths.inbox())])):
+            with self.subTest(option=option):
+                paths.private().mkdir(parents=True, exist_ok=True)
+                paths.inbox().mkdir(parents=True, exist_ok=True)
+                with self.assertRaisesRegex(launch.LaunchError, "overlaps"):
+                    launch.launch("review-extra", "cdx", self.brief, self.cwd,
+                                  {"model": "gpt-6.3-astra", "client": "codex", "est_points": {"5h": 1},
+                                   option: value})
+                self.assertEqual(state.attempts(), [])
+                self.hc.assert_not_called()

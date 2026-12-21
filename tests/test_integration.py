@@ -174,9 +174,8 @@ class FullFlowTests(Integration):
         self.assertFalse(own_worktrees[0]["safe"])  # not a git checkout: left alone, with a reason
         close, = [item for item in plan if item["action"] == "close-terminal"]
         self.assertTrue(close["safe"])
-        reap.apply([close])
-        self.assertNotIn("t101", self.hc.terminals)
-        self.assertEqual(sorted(self.hc.terminals), ["t31p", "t900", "t901"])
+        # `reap --apply` is disabled until Block B (docs/FOLLOWUPS.md): the plan is all there is to check.
+        self.assertEqual(sorted(self.hc.terminals), ["t101", "t31p", "t900", "t901"])
 
 
 class BlockedStartTests(Integration):

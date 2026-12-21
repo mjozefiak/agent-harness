@@ -51,7 +51,8 @@ ah config validate
   `pace_timezone` (Europe/Warsaw), `codex_stale_margin` (5 points per 24 h),
   `confirmation_valid_days` (30), `peak_lookahead_minutes` (30),
   `disk_min_free_gb` (25), `notify_blocking_per_day` (3),
-  `reported_terminal_grace_seconds` (86400), `trash_retention_days` (7).
+  `reported_terminal_grace_seconds` (86400), `trash_retention_days` (7), `reports_root`
+  (`~/.lintel-agents/reports`; agent reports go to `<reports_root>/<YYYY-MM-DD>`).
 - A corrupt `accounts.json` stops every start with a readable message
   (`accounts.json is unreadable (...)`) until it is fixed or restored.
 
@@ -149,10 +150,16 @@ second launch of the same ticket is refused while the intent is live. Both
 commands can restore a missing start in the ledger without duplicating it. The
 guarded "trust this folder" answer happens after the dispatch lock is released.
 
-Every mode can report. Codex gets `--add-dir` for the report directory (by default the
-`reports/` sibling of the briefs directory) and for its own `$AH_STATE_DIR/inbox/<attempt>/`,
-and nothing else of the state directory; `ah launch` refuses a writable directory that would
-contain the database, locks, manifests or configuration. Claude
+Every mode can report. The report directory is `--report-dir` (it must exist) or else
+`<policy.reports_root>/<YYYY-MM-DD>` (default `~/.lintel-agents/reports/<date>`), which the launcher
+creates; the path of the brief is never used. Codex gets `--add-dir` for the report directory and
+for its own `$AH_STATE_DIR/inbox/<attempt>/`, and nothing else of the state directory. Every
+directory a sandboxed Codex may write (`--cwd` unless the sandbox is read-only, `--add-dir`,
+`--report-dir`) is checked in both directions (it may neither contain nor lie inside): the
+worktree of any other attempt and its Git directory, the protected checkouts, the whole state
+directory (only `<state dir>/reports` is allowed), the configuration directory and the checkout
+`ah` runs from; inside its own worktree it may write, but it may not be widened above it. A
+refusal happens before anything is recorded. Claude
 research gets Bash and Write, agy research skips prompts. `--model` accepts an alias
 (`sonnet`) or a full ID (`claude-sonnet-5-5`). "Read-only" for
 research is a brief rule, not a sandbox. `claude-go` and `anthropic-company`
@@ -193,7 +200,12 @@ terminal returns early with a screen excerpt (Gemini's startup auth block gets
 `hc events` stream per attempt, and rides out an `hc` restart until the timeout
 (exit 1 on timeout).
 
-`ah reap` and `ah disk` print plans; `--apply` rechecks and executes. Reap only
+**`ah reap --apply` and `ah disk --apply` are disabled** until Block B: they exit 2 with
+`reap apply disabled until Block B (see docs/FOLLOWUPS.md)` (or `disk apply ...`) and change nothing.
+The plans (`ah reap`, `ah disk`) work. The rest of this section describes what `--apply` will do once
+the open points in `docs/FOLLOWUPS.md` are closed.
+
+`ah reap` and `ah disk` print plans; `--apply` (when enabled) rechecks and executes. Reap only
 touches worktrees registered in `state.db` and terminals carrying its own label
 and attempt: pushed, clean, inactive, merged (ancestry or exact merged-PR tip).
 Foreign terminals that vanish during planning are not errors. Submodules: the

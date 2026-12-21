@@ -189,6 +189,29 @@ class LocalConfigLocationTests(IsolatedTest):
         self.assertIn("ignoring", err.getvalue())
         self.assertEqual(self.local_toml.read_text(), "[policy]\nreview_rounds_max = 1\n")
 
+    def test_an_earlier_migrated_copy_is_never_overwritten(self):
+        taken = self.root / "ah-local.toml.migrated"
+        taken.write_text("# the first copy\n")
+        self.local_toml.unlink(missing_ok=True)
+        legacy = self.legacy('[policy]\nreview_rounds_max = 3\n')
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(config.load()["policy"]["review_rounds_max"], 3)
+        self.assertEqual(taken.read_text(), "# the first copy\n")
+        self.assertFalse(legacy.exists())
+        extra = sorted(self.root.glob("ah-local.toml.migrated.*"))
+        self.assertEqual(len(extra), 1)
+        self.assertRegex(extra[0].name, r"^ah-local\.toml\.migrated\.\d{8}T\d{6}Z$")
+        self.assertEqual(extra[0].read_text(), '[policy]\nreview_rounds_max = 3\n')
+
+        # A second restore in the same second gets yet another name; nothing is lost.
+        self.local_toml.unlink()
+        self.legacy('[policy]\nreview_rounds_max = 2\n')
+        with contextlib.redirect_stderr(io.StringIO()):
+            config.load()
+        copies = {path.read_text() for path in self.root.glob("ah-local.toml.migrated*")}
+        self.assertEqual(copies, {"# the first copy\n", '[policy]\nreview_rounds_max = 3\n',
+                                  '[policy]\nreview_rounds_max = 2\n'})
+
     def test_the_trash_retention_must_be_a_positive_number_of_days(self):
         self.assertEqual(config.load()["policy"]["trash_retention_days"], 7)
         self.local_toml.write_text("[policy]\ntrash_retention_days = 0\n")

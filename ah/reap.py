@@ -5,6 +5,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -496,17 +497,23 @@ def apply(plan: list[dict]) -> list[dict]:
     return results
 
 
+APPLY_DISABLED = "reap apply disabled until Block B (see docs/FOLLOWUPS.md)"
+
+
 def _handle(args):
+    if args.apply:
+        # Cleanup stays a plan until its remaining holes are closed (docs/FOLLOWUPS.md). `apply()`
+        # and the helpers below are kept for that work; nothing on the command line reaches them.
+        print(f"ah reap: {APPLY_DISABLED}", file=sys.stderr)
+        return 2
     from . import inbox  # inbox -> manifest -> reap: imported late
     inbox.ingest_quietly()  # a sandboxed agent's report only exists in its inbox until now
     items = plan()
-    if args.apply:
-        items = apply(items)
     print(json.dumps(items, ensure_ascii=False))
     return int(any(item.get("result") == "error" for item in items))
 
 
 def register(subparsers):
     parser = subparsers.add_parser("reap", help="plan cleanup of owned worktrees and terminals")
-    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--apply", action="store_true", help="disabled until Block B")
     parser.set_defaults(func=_handle)

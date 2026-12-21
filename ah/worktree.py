@@ -37,6 +37,11 @@ def contains(root: Path, path: Path) -> bool:
     return False
 
 
+def overlaps(first: Path, second: Path) -> bool:
+    """One contains the other, in either direction."""
+    return contains(first, second) or contains(second, first)
+
+
 def protected(cfg, path, *, include_parents=False):
     for repo in cfg["repos"].values():
         if not repo["protected"]:

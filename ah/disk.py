@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 from pathlib import Path
 
 from . import config, locks, paths, reap, worktree
@@ -139,15 +140,20 @@ def apply(plan: dict) -> dict:
             "threshold_bytes": threshold, "items": results}
 
 
+APPLY_DISABLED = "disk apply disabled until Block B (see docs/FOLLOWUPS.md)"
+
+
 def _handle(args):
-    result = plan()
     if args.apply:
-        result = apply(result)
+        # Removing `.build` has no retention or trash yet: it stays a plan (docs/FOLLOWUPS.md).
+        print(f"ah disk: {APPLY_DISABLED}", file=sys.stderr)
+        return 2
+    result = plan()
     print(json.dumps(result, ensure_ascii=False))
     return int(any(item.get("result") == "error" for item in result["items"]))
 
 
 def register(subparsers):
     parser = subparsers.add_parser("disk", help="plan build-cache cleanup below the disk threshold")
-    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--apply", action="store_true", help="disabled until Block B")
     parser.set_defaults(func=_handle)

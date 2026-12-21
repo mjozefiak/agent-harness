@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ah import disk
+from support import APPLY_DISABLED, apply_disabled
 from test_reap import ReapFixture
 
 Space = namedtuple("Space", "free")
@@ -19,6 +20,7 @@ class DiskTests(ReapFixture):
         (cache / "cache").write_bytes(b"x" * size)
         return cache
 
+    @apply_disabled
     def test_plan_largest_first_and_apply_stops_at_target(self):
         smaller = self.cache(self.path)
         other, _ = self.worktree("bigger")
@@ -46,10 +48,12 @@ class DiskTests(ReapFixture):
         plan = disk.plan()
         self.disk_usage.return_value = Space(25 * 10**9)
         self.assertEqual(disk.plan()["items"], [])
+        self.skipTest(APPLY_DISABLED)
         self.assertEqual(disk.apply(plan)["items"][0]["result"], "skipped")
         self.assertTrue(cache.exists())
         self.assertTrue(target.exists())
 
+    @apply_disabled
     def test_every_item_is_checked_against_its_own_fresh_hc_snapshot(self):
         for index in range(3):
             self.hc.add(f"t{index}", cwd=str(self.root))
@@ -65,6 +69,7 @@ class DiskTests(ReapFixture):
         self.assertEqual(len(self.hc.called("ls")) - listings, 4)
         self.assertFalse(first.exists())
 
+    @apply_disabled
     def test_a_terminal_that_enters_a_later_worktree_stops_its_deletion(self):
         smaller = self.cache(self.path)
         other, _ = self.worktree("bigger")

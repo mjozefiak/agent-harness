@@ -5,7 +5,7 @@ import os
 import re
 import sys
 import tomllib
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -32,12 +32,33 @@ def _merge(base, patch):
             base[key] = value
 
 
+def _keep_legacy(legacy):
+    """Take the migrated file out of the way without ever replacing an earlier copy: the first goes
+    to `.migrated`, later ones to `.migrated.<UTC time>`. A file that cannot be moved stays."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    names = [legacy.name + ".migrated"]
+    names += [legacy.name + f".migrated.{stamp}" + (f"-{n}" if n else "") for n in range(1000)]
+    for name in names:
+        try:
+            os.link(legacy, legacy.with_name(name))  # fails, never replaces, if the name is taken
+        except FileExistsError:
+            continue
+        except OSError:
+            return
+        try:
+            legacy.unlink()
+        except OSError:
+            pass
+        return
+
+
 def _migrate_local():
     """Move a legacy `<state dir>/ah-local.toml` to the owner-only config directory.
 
     The state directory contains places a sandboxed agent may be allowed to write to, and
     everything `ah` reads as configuration must stay out of its reach. The legacy file is
-    copied once, never overwritten, and kept as `ah-local.toml.migrated` for reference."""
+    copied once, never overwritten, and kept as `ah-local.toml.migrated` for reference (an
+    earlier `.migrated` is never replaced: the next copy is `.migrated.<UTC time>`)."""
     legacy, current = paths.legacy_local_config(), paths.local_config()
     if not legacy.is_file() or legacy.is_symlink():
         return
@@ -58,10 +79,7 @@ def _migrate_local():
         raise ConfigError(f"cannot migrate {legacy} to {current}: {exc.strerror}") from exc
     finally:
         temporary.unlink(missing_ok=True)
-    try:
-        legacy.rename(legacy.with_name(legacy.name + ".migrated"))
-    except OSError:
-        pass
+    _keep_legacy(legacy)
     print(f"ah: warning: moved {legacy} to {current}; local overrides are no longer read from "
           "the state directory", file=sys.stderr)
 
@@ -340,7 +358,7 @@ def validate(cfg: dict) -> None:
     _fields(policy, "policy", dict.fromkeys(percentages, int) | dict(
         pace_burst=(int, float), pace_relax_hours=(int, float), pace_timezone=str,
         codex_stale_margin=(int, float), confirmation_valid_days=int, agent_path=list,
-        peak_lookahead_minutes=int, trash_retention_days=int,
+        peak_lookahead_minutes=int, trash_retention_days=int, reports_root=str,
         disk_min_free_gb=int, notify_blocking_per_day=int, reported_terminal_grace_seconds=int,
         review_rounds_max=int, retry_budget_per_ticket=int, anthropic_only=list,
         go_forbid_claude=bool, agy_only_gemini=bool))
@@ -350,6 +368,8 @@ def validate(cfg: dict) -> None:
     _check(0 <= policy["codex_stale_margin"] <= 100, "policy.codex_stale_margin")
     _check(policy["confirmation_valid_days"] > 0, "policy.confirmation_valid_days")
     _check(policy["trash_retention_days"] > 0, "policy.trash_retention_days")
+    _check(policy["reports_root"].startswith(("/", "~/")) and "\x00" not in policy["reports_root"],
+           "policy.reports_root")
     _check(0 <= policy["peak_lookahead_minutes"] <= 240, "policy.peak_lookahead_minutes")
     try:
         ZoneInfo(policy["pace_timezone"])

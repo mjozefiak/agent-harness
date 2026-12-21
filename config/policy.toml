@@ -20,6 +20,9 @@ disk_min_free_gb = 25
 # `ah reap --apply` moves a finished worktree to <state dir>/trash/<date>/ and only deletes
 # it from there after this many days.
 trash_retention_days = 7
+# Agent reports go to <reports_root>/<YYYY-MM-DD> (the day in pace_timezone), which the launcher
+# creates. `--report-dir` overrides it; the path of a brief never decides where an agent writes.
+reports_root = "~/.lintel-agents/reports"
 notify_blocking_per_day = 3
 reported_terminal_grace_seconds = 86400
 review_rounds_max = 3
