@@ -258,4 +258,51 @@ as read. Build slots and the QA lock use the legacy lock files in
 `$AH_STATE_DIR/locks`; the lock file records only the PID, program basename and UTC
 time. The child does not inherit the descriptor.
 
+## 7. Linear <-> GitHub bridge, queue, decisions and questions (B-bridge)
+
+Configure `[bridge]` in `config/policy.toml` (overridable in `local.toml`):
+`linear_cli`, `gh_cli`, `linear_team`, `default_repo`, `repo_labels` (e.g.
+`"area:web" = "lintel-web"`), and `digest_hours` (`[9, 17]` in `policy.pace_timezone`).
+
+```sh
+ah bridge sync [--dry-run | --apply] [--repo REPO] [--team TEAM] [--json]
+ah bridge ls [--state STATE] [--repo REPO] [--json]
+ah bridge show LIN-124
+ah bridge link LIN-124 --repo lintel --gh 532 [--pr 518]
+ah bridge defer LIN-124 --until 2026-12-22T08:00:00Z --reason "screen locked"
+ah bridge undefer LIN-124
+
+ah queue next [--repo REPO] [--json]
+ah queue ls [--repo REPO] [--all] [--json]
+
+ah decision record LIN-42 --text "Use native sheet" --spec-sha SHA [--head HEAD] [--worktree DIR] [--reply-to COMMENT_ID]
+ah decision qa-head LIN-42 --head HEAD
+ah decision valid LIN-42 --spec-sha SHA [--head HEAD] [--json]
+ah decision ls [LIN-42] [--json]
+
+ah question ask LIN-42 --text "Show badge?" --recommendation "Hide by default" [--blocking] [--spec-sha SHA]
+ah question digest [--ack] [--scheduled] [--json]
+ah question answer 1 --text "Hide by default" [--spec-sha SHA] [--head HEAD] [--worktree DIR]
+ah question ls [LIN-42] [--all] [--json]
+```
+
+- **Bridge (`ah bridge sync`)**: dry-run by default; pass `--apply` to mutate GitHub and
+  `state.db`. Reads Linear via `linear api` (checks GraphQL `errors` even when exit status is 0)
+  and GitHub via `gh` using the repository's `gh_config_dir` token. Persists durable `LIN <-> GH#`
+  links, syncs edits, cancellations, reopenings (an `accepted` ticket reopened enters `fixes`),
+  and `blocks` dependencies.
+- **Queue (`ah queue next`)**: orders eligible tickets by active cycle first, then critical path
+  depth and downstream unblocked count, then priority. Skips blocked, waiting-for-decision,
+  deferred, block-parent, `build_ready` and terminal (`accepted`, `canceled`) tickets.
+- **Decision registry (`ah decision`)**: records a Linear comment (`--reply-to` for replies),
+  persists spec SHA and timestamp in `state.db`, and writes `.ai/decisions/<LIN>.md` in the
+  project worktree (returning its path; committing stays with the orchestrator, and protected
+  checkouts are refused). `ah decision valid` exits 0 only while the spec SHA and QA HEAD match.
+- **Non-blocking questions (`ah question`)**: `ask` marks the ticket `spec_waiting` so the queue
+  moves on immediately. Only `--blocking` questions send macOS notifications (deduplicated, capped
+  at `notify_blocking_per_day = 3`; overflow moves to the digest). `digest` collects open
+  questions with recommendations (2x daily with `--scheduled`). `answer` records the decision via
+  the registry and rejects late answers (spec changed, new commit after QA, or superseded) with
+  exit 1 so stale approvals can never be used.
+
 See [CONTRACTS.md](CONTRACTS.md) for APIs and policies.

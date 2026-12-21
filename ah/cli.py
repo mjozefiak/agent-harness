@@ -6,8 +6,9 @@ import sqlite3
 import sys
 from collections import deque
 
-from . import (account, budget, commit, config, disk, done, launch, ledger, locks,
-               notify, paths, reap, state, usage, wait, worktree)
+from . import (account, budget, commit, config, decisions, disk, done, launch, ledger,
+               linear_bridge, locks, notify, paths, questions, queue, reap, state, usage,
+               wait, worktree)
 
 
 def _config(args):
@@ -69,7 +70,7 @@ def main(argv=None) -> int:
     log.add_parser("stats").add_argument("--since", metavar="ISO_DATE_OR_TIME")
 
     for module in (launch, usage, budget, account, done, commit, wait, reap, worktree,
-                   notify, disk, locks):
+                   notify, disk, locks, linear_bridge, queue, decisions, questions):
         module.register(commands)
     args, extra = parser.parse_known_args(argv)
     if extra and not getattr(args, "pending", False):

@@ -532,3 +532,50 @@ notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
   undelivered entries. `ah notify digest --ack` marks printed entries read;
   retries stop after 5 tries including desktop timeouts. Abandon missing
   parent addresses at once. Storage errors propagate. Never log secrets.
+
+## B-bridge — Linear <-> GitHub, queue, decisions, non-blocking questions (migration v6)
+
+Migration v6 (`state._MIGRATIONS[5]`) is independent and idempotent (`IF NOT EXISTS`),
+adding `tickets`, `ticket_dependencies`, `decision_records`, `ticket_questions`, and
+`bridge_digest_runs`. Optional `[bridge]` config in `policy.toml` defines `linear_cli`,
+`gh_cli`, `linear_team`, `default_repo`, `repo_labels`, and `digest_hours`.
+
+```python
+linear_bridge.linear_api(query: str, variables: dict | None = None, *, cfg=None) -> dict
+linear_bridge.linear_comment_add(issue_id: str, body: str, *, reply_to: str | None = None, cfg=None) -> dict
+linear_bridge.sync(apply: bool = False, *, repo: str | None = None, team: str | None = None, cfg=None) -> dict
+linear_bridge.get_ticket(ticket_id: str) -> dict | None
+queue.rank(*, repo: str | None = None, now: str | None = None, include_blocks: bool = False) -> dict
+queue.next_ticket(*, repo: str | None = None, now: str | None = None, include_blocks: bool = False) -> dict | None
+decisions.record(ticket_id: str, text: str, spec_sha: str, *, worktree=None, qa_head=None,
+                 question_id=None, reply_to=None, post_linear=True, repo=None, cfg=None) -> dict
+decisions.record_qa_head(ticket_id: str, head: str) -> dict
+decisions.update_spec(ticket_id: str, spec_sha: str, *, repo=None, cfg=None) -> dict
+decisions.validate(ticket_id: str, *, spec_sha: str, head: str | None = None) -> dict
+questions.ask(ticket_id: str, text: str, recommendation: str, *, blocking: bool = False,
+              spec_sha=None, qa_head=None, dedupe_key=None, repo=None, cfg=None) -> dict
+questions.digest(*, ack: bool = False, scheduled: bool = False, now_dt=None, cfg=None) -> dict
+questions.answer(question_id: int, text: str, *, spec_sha=None, head=None, worktree=None,
+                 reply_to=None, post_linear=True, cfg=None) -> dict
+```
+
+- `linear_api` inspects the JSON payload for top-level `errors` even when `linear api` exits 0
+  and raises `BridgeError(ValueError)`. `linear_comment_add` passes `--reply-to` whenever
+  replying to an existing comment.
+- GitHub calls obtain `GH_TOKEN` strictly via `gh auth token` under the repo's `gh_config_dir`
+  (ambient tokens stripped) and redact the token from any error output.
+- `sync(apply=False)` is read-only and returns planned actions; `sync(apply=True)` executes
+  GitHub create/edit/close/reopen calls and updates `tickets` and `ticket_dependencies` in
+  `state.db`. States: `idea`, `spec_waiting`, `spec_approved`, `in_progress`, `build_ready`,
+  `accepted`, `fixes`, `canceled`.
+- `decisions.record` writes `.ai/decisions/<LIN>.md` in the project worktree (refusing protected
+  checkouts and symlinks), never commits, posts to Linear, and supersedes prior active decisions
+  for that ticket. `decisions.validate` returns `valid=False` (CLI exit 1) on spec SHA change,
+  new commit after QA (`head != qa_head` or missing `head` when `qa_head` is recorded), canceled
+  ticket, or invalidated/superseded record.
+- `questions.ask` marks the ticket waiting (`spec_waiting`, `waiting_decision=1`) and delegates
+  notifications to `notify.send` (non-blocking -> digest; blocking -> macOS desktop up to
+  `notify_blocking_per_day`, deduped, overflow -> digest). `questions.answer` detects late
+  answers (spec changed, HEAD changed after QA, ticket canceled, or superseded by a newer
+  decision), marks them `stale` without producing a valid approval (CLI exit 1), and records
+  fresh answers through `decisions.record`.

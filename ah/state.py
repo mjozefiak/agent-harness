@@ -88,7 +88,91 @@ _STALE_MARGIN = (
     "ALTER TABLE pace_snapshots ADD COLUMN stale_margin REAL NOT NULL DEFAULT 0",
     "DELETE FROM pace_snapshots",
 )
-_MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY, _PACE_AND_NOTIFY, _STALE_MARGIN)
+# v5 is reserved for B-sup; v6 belongs to B-bridge (independent and idempotent).
+_V5_PLACEHOLDER = ()
+_BRIDGE = (
+    """CREATE TABLE IF NOT EXISTS tickets (
+        linear_id TEXT PRIMARY KEY,
+        linear_uuid TEXT,
+        repo TEXT NOT NULL,
+        gh_issue INTEGER,
+        gh_pr INTEGER,
+        title TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL DEFAULT 'idea'
+            CHECK(state IN (
+                'idea', 'spec_waiting', 'spec_approved',
+                'in_progress', 'build_ready', 'accepted', 'fixes', 'canceled'
+            )),
+        linear_state TEXT NOT NULL DEFAULT '',
+        linear_state_type TEXT NOT NULL DEFAULT '',
+        cycle_id TEXT,
+        cycle_number INTEGER,
+        in_active_cycle INTEGER NOT NULL DEFAULT 0,
+        parent_id TEXT,
+        is_block INTEGER NOT NULL DEFAULT 0,
+        priority INTEGER NOT NULL DEFAULT 0,
+        labels_json TEXT NOT NULL DEFAULT '[]',
+        waiting_decision INTEGER NOT NULL DEFAULT 0,
+        deferred_until TEXT,
+        defer_reason TEXT,
+        spec_sha TEXT,
+        qa_head TEXT,
+        content_hash TEXT,
+        linear_updated_at TEXT,
+        synced_at TEXT,
+        updated_at TEXT NOT NULL)""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS tickets_gh_issue
+       ON tickets(repo, gh_issue) WHERE gh_issue IS NOT NULL""",
+    "CREATE INDEX IF NOT EXISTS tickets_state ON tickets(state)",
+    "CREATE INDEX IF NOT EXISTS tickets_cycle ON tickets(in_active_cycle, priority)",
+    """CREATE TABLE IF NOT EXISTS ticket_dependencies (
+        blocker_id TEXT NOT NULL,
+        blocked_id TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'linear',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(blocker_id, blocked_id))""",
+    "CREATE INDEX IF NOT EXISTS ticket_deps_blocked ON ticket_dependencies(blocked_id)",
+    """CREATE TABLE IF NOT EXISTS decision_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ticket_id TEXT NOT NULL,
+        question_id INTEGER,
+        decision_text TEXT NOT NULL,
+        spec_sha TEXT NOT NULL,
+        qa_head TEXT,
+        recorded_at TEXT NOT NULL,
+        linear_comment_id TEXT,
+        reply_to_comment_id TEXT,
+        file_path TEXT,
+        superseded_at TEXT,
+        invalid_reason TEXT)""",
+    "CREATE INDEX IF NOT EXISTS decision_records_ticket ON decision_records(ticket_id, id DESC)",
+    """CREATE TABLE IF NOT EXISTS ticket_questions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ticket_id TEXT NOT NULL,
+        text TEXT NOT NULL,
+        recommendation TEXT NOT NULL DEFAULT '',
+        blocking INTEGER NOT NULL DEFAULT 0,
+        spec_sha TEXT,
+        qa_head TEXT,
+        asked_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open'
+            CHECK(status IN ('open', 'answered', 'stale', 'canceled')),
+        answer_text TEXT,
+        answered_at TEXT,
+        decision_id INTEGER,
+        digest_sent_at TEXT,
+        dedupe_key TEXT NOT NULL UNIQUE)""",
+    "CREATE INDEX IF NOT EXISTS ticket_questions_ticket ON ticket_questions(ticket_id, status)",
+    "CREATE INDEX IF NOT EXISTS ticket_questions_status ON ticket_questions(status, asked_at)",
+    """CREATE TABLE IF NOT EXISTS bridge_digest_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        slot TEXT NOT NULL UNIQUE,
+        sent_at TEXT NOT NULL,
+        question_count INTEGER NOT NULL DEFAULT 0,
+        notice_count INTEGER NOT NULL DEFAULT 0)""",
+)
+_MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY, _PACE_AND_NOTIFY, _STALE_MARGIN, _V5_PLACEHOLDER, _BRIDGE)
 
 
 class StateError(ValueError):

@@ -338,9 +338,31 @@ def _commit(cfg):
                f"commit.coauthors.{model} (use \"Name <address>\")")
 
 
+def _bridge(cfg):
+    section = cfg.get("bridge")
+    if section is None:
+        return
+    _fields(section, "bridge", {}, dict(
+        linear_cli=str, gh_cli=str, linear_team=str, default_repo=str,
+        repo_labels=dict, digest_hours=list))
+    for key in ("linear_cli", "gh_cli"):
+        if key in section:
+            _check(section[key].startswith(("/", "~/")) and ":" not in section[key],
+                   f"bridge.{key}")
+    if "default_repo" in section:
+        _check(section["default_repo"] in cfg["repos"], "bridge.default_repo")
+    for label, repo in section.get("repo_labels", {}).items():
+        _check(isinstance(label, str) and label.strip() and repo in cfg["repos"],
+               f"bridge.repo_labels.{label}")
+    if "digest_hours" in section:
+        hours = section["digest_hours"]
+        _check(bool(hours) and all(type(h) is int and 0 <= h <= 23 for h in hours)
+               and len(hours) == len(set(hours)), "bridge.digest_hours")
+
+
 def validate(cfg: dict) -> None:
     keys = "accounts clients models aliases policy budget profiles roles role_routes repos".split()
-    _fields(cfg, "config", dict.fromkeys(keys, dict), dict(commit=dict))
+    _fields(cfg, "config", dict.fromkeys(keys, dict), dict(commit=dict, bridge=dict))
     for key in keys:
         _check(cfg[key] or key == "role_routes", key)
     for name, a in cfg["accounts"].items():
@@ -350,6 +372,7 @@ def validate(cfg: dict) -> None:
     for name, m in cfg["models"].items():
         _model(cfg, name, m)
     _commit(cfg)
+    _bridge(cfg)
     for alias, name in cfg["aliases"].items():
         _check(isinstance(name, str) and name in cfg["models"] and alias not in cfg["models"],
                f"aliases.{alias}")
