@@ -1,10 +1,12 @@
 """Validate, reserve quota and start an interactive agent under hc."""
 import argparse
 import json
+import errno
 import os
 import re
 import shlex
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -138,6 +140,10 @@ def _check_write_dirs(cfg, cwd, report_dir, add_dirs, *, cwd_writable):
     own, others = _registered_worktrees(cwd)
     state_dir = paths.state_dir()
     reports = state_dir / "reports"
+    # The one granted part of the state directory is a real `reports` directory: when it is a link
+    # (to the state directory, say) nothing inside it counts as reports.
+    reports_real = (not reports.is_symlink() and reports.is_dir()
+                    and Path(os.path.realpath(reports)) == reports)
     forbidden = [(f"the worktree of another attempt ({path})", path) for path in others]
     forbidden += [(f"the Git directory of another attempt's worktree ({git})", git)
                   for git in map(_linked_gitdir, others) if git is not None]
@@ -154,7 +160,8 @@ def _check_write_dirs(cfg, cwd, report_dir, add_dirs, *, cwd_writable):
         if worktree.protected(cfg, directory, include_parents=True):
             raise LaunchError(f"writable directory {directory} ({option}) overlaps a protected checkout")
         for what, item in forbidden:
-            if item == state_dir and worktree.contains(reports, directory):
+            if (item == state_dir and reports_real and directory.is_relative_to(reports)
+                    and Path(os.path.realpath(directory)) == directory):
                 continue
             if worktree.overlaps(directory, item):
                 raise LaunchError(f"writable directory {directory} ({option}) overlaps {what}; "
@@ -182,7 +189,8 @@ def _agent_path(cfg, repo):
     return os.pathsep.join(dict.fromkeys(map(str, directories)))
 
 
-def _routes(cfg, repo, role, profile, name, brief, cwd, overrides, add_dirs, estimates, attempt_id):
+def _routes(cfg, repo, role, profile, name, brief, cwd, overrides, add_dirs, estimates, attempt_id,
+            report_dir=None):
     explicit_model = overrides.get("model")
     override_effort = overrides.get("effort")
     choices = models.routes(cfg, role)
@@ -231,7 +239,7 @@ def _routes(cfg, repo, role, profile, name, brief, cwd, overrides, add_dirs, est
                     continue
                 try:
                     spec = _spec(cfg, client, model, effort, embedded_effort, profile, account,
-                                 name, brief, cwd, overrides, add_dirs, attempt_id)
+                                 name, brief, cwd, overrides, add_dirs, attempt_id, report_dir)
                     command = adapters.get(client, cfg=cfg).build(spec)
                 except ValueError as exc:
                     last_error = str(exc)
@@ -250,17 +258,75 @@ def _today(cfg):
     return datetime.now(ZoneInfo(cfg["policy"]["pace_timezone"])).date().isoformat()
 
 
+def _link_free(anchor, path, *, include_anchor):
+    """Refuse `path` when an existing component of it, from `anchor` down, is a symbolic link."""
+    parts = path.relative_to(anchor).parts
+    current = anchor
+    for part in (None, *parts):
+        if part is not None:
+            current = current / part
+        elif not include_anchor:
+            continue
+        try:
+            mode = os.lstat(current).st_mode
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise LaunchError(f"cannot inspect the report directory {path}: {exc.strerror}") from None
+        if stat.S_ISLNK(mode):
+            raise LaunchError(f"report directory {path} goes through the symbolic link {current}; "
+                              "use a real directory")
+
+
 def _report_dir(cfg, overrides):
-    """Where the agent writes its report: `--report-dir` (it must exist), else
-    `<policy.reports_root>/<YYYY-MM-DD>`, which the launcher creates. Nothing is derived from
-    the path of the brief: that would let a brief outside the reports tree pick the directory."""
-    if overrides.get("report_dir"):
-        return _directory(overrides["report_dir"])
-    return Path(cfg["policy"]["reports_root"]).expanduser().resolve() / _today(cfg)
+    """Where the agent writes its report, as one resolved path used for the sandbox, the launch
+    manifest and the directory itself: `--report-dir` (it must exist), else
+    `<policy.reports_root>/<YYYY-MM-DD>`, which `_start` creates. Nothing is derived from the
+    path of the brief: that would let a brief outside the reports tree pick the directory.
+
+    The whole path, date included, is built first and refused when any existing component from
+    `policy.reports_root` (or from the state directory) down is a symbolic link; only then is it
+    resolved. `_check_write_dirs` tests the resolved path in both directions."""
+    explicit = overrides.get("report_dir")
+    root = Path(cfg["policy"]["reports_root"]).expanduser()
+    full = Path(explicit).expanduser() if explicit else root / _today(cfg)
+    if not full.is_absolute():
+        full = Path.cwd() / full
+    if ".." in full.parts:
+        raise LaunchError(f"report directory must not contain '..': {full}")
+    state_dir = paths.state_dir()
+    raw_state = Path(os.environ.get("AH_STATE_DIR") or "~/.lintel-agents").expanduser()
+    for anchor, include_anchor in ((root, True), (state_dir, False), (raw_state, False)):
+        if anchor.is_absolute() and full.is_relative_to(anchor):
+            _link_free(anchor, full, include_anchor=include_anchor)
+    resolved = Path(os.path.realpath(full))
+    if explicit and not resolved.is_dir():
+        raise LaunchError(f"directory does not exist: {resolved}")
+    return resolved
+
+
+def _make_directory(path):
+    """Create the resolved `path` (and the missing parents) without ever accepting a link in its place."""
+    missing = []
+    current = path
+    while not os.path.lexists(current):
+        missing.append(current)
+        current = current.parent
+    if missing and Path(os.path.realpath(current)) != current:  # nothing is created beneath a link
+        raise OSError(errno.ENOTDIR, "not a real directory", str(current))
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
+        if not stat.S_ISDIR(os.lstat(directory).st_mode):  # lstat: a link is not a directory here
+            raise OSError(errno.ENOTDIR, "not a real directory", str(directory))
+    if not stat.S_ISDIR(os.lstat(path).st_mode) or Path(os.path.realpath(path)) != path:
+        raise OSError(errno.ENOTDIR, "not a real directory", str(path))
 
 
 def _spec(cfg, client, model, effort, embedded_effort, profile, account, name, brief, cwd, overrides, add_dirs,
-          attempt_id):
+          attempt_id, report_dir=None):
     sandbox = overrides.get("sandbox")
     permission = overrides.get("permission")
     if profile == "research":
@@ -282,7 +348,7 @@ def _spec(cfg, client, model, effort, embedded_effort, profile, account, name, b
     if client == "codex":
         # The sandbox lets the agent write its report and its own inbox (where `ah done` leaves
         # the report), never the state directory: `ah` itself records what the inbox holds.
-        report_dir = _report_dir(cfg, overrides)
+        report_dir = report_dir or _report_dir(cfg, overrides)  # the launcher's own, verified path
         _check_write_dirs(cfg, cwd, report_dir, add_dirs, cwd_writable=sandbox != "read-only")
         add_dirs = tuple(dict.fromkeys((*add_dirs, report_dir, paths.inbox() / attempt_id)))
     if client == "agy" and embedded_effort:
@@ -508,7 +574,7 @@ def _start(route, role, profile, name, brief, cwd, repo, owner, run_id, task_id,
         if not (os.path.isfile(executable) and os.access(executable, os.X_OK)):
             raise LaunchError(f"{tool} executable not found: {executable}")
     try:
-        report_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _make_directory(report_dir)
     except OSError as exc:
         raise LaunchError(f"cannot create the report directory {report_dir}: {exc.strerror}") from None
     base_sha = None
@@ -545,7 +611,7 @@ def _start(route, role, profile, name, brief, cwd, repo, owner, run_id, task_id,
                        gitdir=identity.get("gitdir"), head=identity.get("head"),
                        checkout=Path(settings["checkout"]).expanduser().resolve(), report_dir=report_dir)
         if route.client == "codex":
-            (paths.inbox() / attempt_id).mkdir(mode=0o700, parents=True)
+            _make_directory(paths.inbox() / attempt_id)
     except (ValueError, OSError, sqlite3.Error):
         state.mark_status(attempt_id, "failed", outcome="failed")
         raise LaunchError(f"could not prepare the launch manifest or inbox for {attempt_id}") from None
@@ -587,7 +653,7 @@ def launch(role: str, name: str, brief: Path, cwd: Path, overrides: dict) -> str
         attempt_id = state.new_attempt_id()
         report_dir = _report_dir(cfg, overrides)
         routes = _routes(cfg, settings, role, profile, name, brief, cwd, overrides, add_dirs, estimates,
-                         attempt_id)
+                         attempt_id, report_dir)
         denial = None
         for route in routes:
             try:

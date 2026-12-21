@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 from ah import cli, disk, paths, reap, state
@@ -466,3 +467,55 @@ class ApplyDisabledTests(ReapFixture):
         rc, out, err = self.run_cli("disk")
         self.assertEqual(rc, 0, err)
         self.assertTrue((cache / "cache").exists())
+
+
+class CleanupDisabledTests(ReapFixture):
+    """Importing a cleanup function does not make it usable: each one refuses before it touches anything."""
+
+    MESSAGE = r"disabled until Block B \(see docs/FOLLOWUPS\.md\)"
+
+    def mocks(self):
+        names = [(os, "rename"), (os, "replace"), (os, "remove"), (os, "unlink"), (os, "rmdir"),
+                 (shutil, "rmtree"), (shutil, "move"), (Path, "rename"), (Path, "replace"),
+                 (Path, "unlink"), (Path, "rmdir")]
+        return [self.enterContext(patch.object(owner, name)) for owner, name in names]
+
+    def assertRefused(self, function, *args):
+        mocks = self.mocks()
+        with self.assertRaisesRegex(reap.CleanupDisabled, self.MESSAGE):
+            function(*args)
+        for mock in mocks:
+            mock.assert_not_called()
+
+    def test_every_function_that_moves_or_deletes_refuses_first(self):
+        item = dict(action="remove-worktree", path=str(self.path), run_id=self.run_id, safe=True)
+        purge = dict(action="purge-trash", path=str(paths.trash() / "2000-01-01" / "x"), safe=True, run_id=None)
+        for name, function, args in (
+                ("reap.apply", reap.apply, ([item],)),
+                ("reap._purge", reap._purge, (purge, 7)),
+                ("reap._to_trash", reap._to_trash, (self.path, self.git_dir, self.checkout, {}, {})),
+                ("reap._remove", reap._remove, (item, {})),
+                ("disk.apply", disk.apply, (dict(items=[]),)),
+                ("disk._remove", disk._remove, (dict(path=str(self.path / ".build"), action="remove-build-cache",
+                                                     run_id=self.run_id), {}, 0))):
+            with self.subTest(name):
+                self.assertRefused(function, *args)
+
+    def test_a_real_plan_applied_from_python_leaves_the_worktree_and_the_state_alone(self):
+        (self.path / "restoring").mkdir()
+        (self.path / "restoring" / "work.txt").write_text("keep")
+        plan = reap.plan()
+        self.assertRefused(reap.apply, plan)
+        self.assertEqual((self.path / "restoring" / "work.txt").read_text(), "keep")
+        self.assertEqual(len(reap.owned_worktrees()), 1)
+        self.assertFalse(paths.trash().exists())
+
+    def test_an_expired_trash_entry_survives_apply_and_purge(self):
+        entry = paths.trash() / "2000-01-01" / "old"
+        entry.mkdir(parents=True)
+        (entry / "file").write_text("x")
+        item = dict(action="purge-trash", path=str(entry), safe=True, run_id=None)
+        for function, args in ((reap.apply, ([item],)), (reap._purge, (item, 7))):
+            with self.subTest(function.__name__), self.assertRaises(reap.CleanupDisabled):
+                function(*args)
+        self.assertEqual((entry / "file").read_text(), "x")

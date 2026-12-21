@@ -159,6 +159,8 @@ directory a sandboxed Codex may write (`--cwd` unless the sandbox is read-only, 
 worktree of any other attempt and its Git directory, the protected checkouts, the whole state
 directory (only `<state dir>/reports` is allowed), the configuration directory and the checkout
 `ah` runs from; inside its own worktree it may write, but it may not be widened above it. A
+report path that goes through a symbolic link (below `reports_root` or the state directory) is
+refused, and `<state dir>/reports` is allowed only as a real directory. A
 refusal happens before anything is recorded. Claude
 research gets Bash and Write, agy research skips prompts. `--model` accepts an alias
 (`sonnet`) or a full ID (`claude-sonnet-5-5`). "Read-only" for
@@ -202,6 +204,7 @@ terminal returns early with a screen excerpt (Gemini's startup auth block gets
 
 **`ah reap --apply` and `ah disk --apply` are disabled** until Block B: they exit 2 with
 `reap apply disabled until Block B (see docs/FOLLOWUPS.md)` (or `disk apply ...`) and change nothing.
+The Python functions that move or delete raise `CleanupDisabled` the same way.
 The plans (`ah reap`, `ah disk`) work. The rest of this section describes what `--apply` will do once
 the open points in `docs/FOLLOWUPS.md` are closed.
 

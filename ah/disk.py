@@ -91,6 +91,7 @@ def plan() -> dict:
 
 
 def _remove(item, cfg, device):
+    reap.disabled("disk _remove")
     path = Path(item["path"])
     if path.name != ".build" or item["action"] != "remove-build-cache":
         raise reap.Unsafe("not a build cache")
@@ -115,6 +116,7 @@ def _remove(item, cfg, device):
 
 
 def apply(plan: dict) -> dict:
+    reap.disabled("disk apply")
     cfg = config.load()
     volume = _volume()
     threshold = _threshold(cfg)

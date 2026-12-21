@@ -23,6 +23,15 @@ class Unsafe(ValueError):
     """A check could not establish that the operation was safe."""
 
 
+class CleanupDisabled(RuntimeError):
+    """Moving or deleting is switched off until Block B closes docs/FOLLOWUPS.md."""
+
+
+def disabled(what):
+    """First statement of every function that moves or deletes: importing it does not make it usable."""
+    raise CleanupDisabled(f"{what} disabled until Block B (see docs/FOLLOWUPS.md)")
+
+
 @contextmanager
 def _read_state():
     # A dry run must not initialize/migrate or take a SQLite write transaction.
@@ -386,6 +395,7 @@ def _to_trash(path, git_dir, checkout, row, settings):
     checkout no longer lists the worktree, so no `git worktree prune` is needed (and none is
     run: it would also drop the registrations of unrelated worktrees that are merely unmounted).
     Putting `gitdir` back where `trash.json` says and running `git worktree repair` restores it."""
+    disabled("reap _to_trash")
     day = state.now()[:10]
     target = paths.trash() / day / _trash_name(path, settings)
     suffix = 1
@@ -420,6 +430,7 @@ def _remove(item, repos):
     """Each worktree gets its own hc snapshots, both taken after the slow lookups: a snapshot
     kept from an earlier worktree or from before a network call would not show a terminal
     that entered this one since. Whatever appears in the worktree meanwhile is moved with it."""
+    disabled("reap _remove")
     rows = owned_worktrees(item["path"], item["run_id"])
     if len(rows) != 1:
         raise Unsafe("worktree ownership changed")
@@ -456,6 +467,7 @@ def _expired_trash(days):
 
 def _purge(item, days):
     """The only place anything is deleted: trash older than the retention, nothing else."""
+    disabled("reap _purge")
     entry = Path(item["path"])
     root = paths.trash().resolve()
     if entry.parent.parent != root or entry not in _expired_trash(days):
@@ -472,6 +484,7 @@ def _purge(item, days):
 
 
 def apply(plan: list[dict]) -> list[dict]:
+    disabled("reap apply")
     cfg = config.load()
     results = []
     with locks.state_lock("cleanup"):

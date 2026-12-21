@@ -375,6 +375,11 @@ reporting. Pass the same executable path in the launch prompt.
    `<policy.reports_root>/<YYYY-MM-DD>` (`reports_root` default `~/.lintel-agents/reports`, date in
    `pace_timezone`), created by the launcher; it is never derived from the brief's path. The check
    covers what a sandbox confines (Codex); other clients are not sandboxed by `ah`.
+   The full path, date included, is built first and refused when any existing component from
+   `reports_root` (itself included) or from `AH_STATE_DIR` down is a symbolic link (`lstat`); only then
+   is it resolved (`realpath`) and tested in both directions. That one resolved path goes to argv
+   and to the manifest. The `<state dir>/reports` exception holds only for a real directory, never
+   a link. Directories are created component by component, never through a link.
    The launcher pre-generates the attempt ID, creates the inbox for Codex, and before the
    agent exists writes the **launch manifest** `$AH_STATE_DIR/private/attempts/<id>.json`
    (0600, one per attempt, never replaced: ids, repo, name, model, client, cwd, worktree,
@@ -475,7 +480,10 @@ notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
 - **`ah reap --apply` and `ah disk --apply` are disabled** until Block B (`docs/FOLLOWUPS.md`):
   the CLI exits 2 with `reap apply disabled until Block B (see docs/FOLLOWUPS.md)` /
   `disk apply disabled ...` before reading or changing anything. The functions below stay and
-  describe the intended behaviour; their tests are skipped for the same reason.
+  describe the intended behaviour; their tests are skipped for the same reason. Calling them from
+  Python is refused too: `reap.apply`, `reap._remove`, `reap._to_trash`, `reap._purge`, `disk.apply`
+  and `disk._remove` raise `reap.CleanupDisabled("... disabled until Block B (see docs/FOLLOWUPS.md)")`
+  as their first statement, before any rename, move or delete.
 - plan is read-only. Each item carries action, path, run_id, reason and safe.
   apply rechecks ownership, protected roots, containment, git cleanliness,
   pushed commits, merge and terminal liveness. Skip on uncertainty. Return

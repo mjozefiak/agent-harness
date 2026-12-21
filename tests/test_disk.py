@@ -2,7 +2,7 @@ from collections import namedtuple
 from pathlib import Path
 from unittest.mock import patch
 
-from ah import disk
+from ah import disk, reap
 from support import APPLY_DISABLED, apply_disabled
 from test_reap import ReapFixture
 
@@ -93,3 +93,20 @@ class DiskTests(ReapFixture):
         self.assertIn("live hc terminal", result["items"][1]["reason"])
         self.assertFalse(bigger.exists())
         self.assertTrue(smaller.exists())
+
+
+class DiskCleanupDisabledTests(ReapFixture):
+    def test_apply_refuses_after_import_and_removes_nothing(self):
+        cache = self.path / ".build"
+        cache.mkdir()
+        (cache / "cache").write_bytes(b"x" * 4096)
+        plan = disk.plan()
+        with patch("ah.disk.shutil.rmtree") as rmtree, patch("ah.disk.shutil.disk_usage", return_value=Space(1)), \
+                patch("os.rename") as rename, patch("shutil.move") as move:
+            with self.assertRaisesRegex(reap.CleanupDisabled, r"disk apply disabled until Block B"):
+                disk.apply(plan)
+            with self.assertRaisesRegex(reap.CleanupDisabled, r"disabled until Block B"):
+                disk._remove(dict(path=str(cache), action="remove-build-cache", run_id=self.run_id), {}, 0)
+        for mock in (rmtree, rename, move):
+            mock.assert_not_called()
+        self.assertTrue((cache / "cache").exists())

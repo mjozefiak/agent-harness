@@ -573,6 +573,114 @@ class WriteBoundaryTests(LaunchFixture):
         (self.state_dir / "other").mkdir()
         self.refused(report=self.state_dir / "other")
 
+    # -- the report directory is verified as a whole path, date included, and used as resolved ----------
+
+    def launch_codex(self, **overrides):
+        self.hc.side_effect = lambda argv, timeout=30: self.response(argv, {"terminal": {"address": "t1b"}})
+        with patch.object(launch, "_today", return_value="2026-12-21"):
+            return launch.launch("review-extra", "cdx", self.brief, self.cwd,
+                                 {"model": "gpt-6.3-astra", "client": "codex", "est_points": {"5h": 1}, **overrides})
+
+    def assertNothingStarted(self):
+        self.assertEqual(state.attempts(), [])
+        self.hc.assert_not_called()
+
+    def reports_root(self, path):
+        self.local_toml.write_text(f'[policy]\nreports_root = "{path}"\n')
+
+    def test_a_reports_link_to_the_state_directory_is_not_the_reports_exception(self):
+        (self.state_dir / "reports").symlink_to(self.state_dir, target_is_directory=True)
+        for overrides in ({"report_dir": str(self.state_dir / "reports")}, {}):
+            with self.subTest(overrides=overrides):
+                self.reports_root(self.state_dir / "reports")
+                with self.assertRaisesRegex(launch.LaunchError, "symbolic link|overlaps"):
+                    self.launch_codex(**overrides)
+                self.assertNothingStarted()
+        with self.assertRaisesRegex(launch.LaunchError, "overlaps"):
+            self.check(report=self.state_dir / "reports")  # resolved: the state directory itself
+
+    def test_a_dated_link_to_something_private_is_refused_before_anything_exists(self):
+        (paths.private() / "attempts").mkdir(parents=True)
+        other_inbox = paths.inbox() / "a_00000000000000aa"
+        other_inbox.mkdir(parents=True)
+        paths.config_dir().mkdir(parents=True, exist_ok=True)
+        (paths.config_dir() / "sub").mkdir()
+        (self.worktrees["b-git"] / "modules").mkdir()
+        targets = {"attempts": paths.private() / "attempts", "inbox": other_inbox,
+                   "configuration": paths.config_dir() / "sub", "worktree": self.worktrees["b"] / "sub",
+                   "gitdir-modules": self.worktrees["b-git"] / "modules"}
+        reports = self.state_dir / "reports"
+        reports.mkdir()
+        self.reports_root(reports)
+        for label, target in targets.items():
+            with self.subTest(label):
+                dated = reports / "2026-12-21"
+                dated.symlink_to(target, target_is_directory=True)
+                try:
+                    with self.assertRaisesRegex(launch.LaunchError, "symbolic link"):
+                        self.launch_codex()
+                    self.assertNothingStarted()
+                    self.assertEqual(list(target.iterdir()), [])  # nothing was created inside it
+                finally:
+                    dated.unlink()
+
+    def test_a_link_anywhere_below_the_reports_root_or_the_state_directory_is_refused(self):
+        real = self.root / "elsewhere"
+        real.mkdir()
+        (self.root / "root-link").symlink_to(real, target_is_directory=True)
+        self.reports_root(self.root / "root-link")
+        with self.assertRaisesRegex(launch.LaunchError, "symbolic link"):
+            self.launch_codex()
+        self.assertNothingStarted()
+        (self.state_dir / "via").symlink_to(real, target_is_directory=True)
+        with self.assertRaisesRegex(launch.LaunchError, "symbolic link"):
+            self.launch_codex(report_dir=str(self.state_dir / "via"))
+        self.assertNothingStarted()
+
+    def test_an_explicit_link_from_outside_is_judged_where_it_leads(self):
+        link = self.root / "innocent"
+        link.symlink_to(paths.private(), target_is_directory=True)
+        paths.private().mkdir(parents=True)
+        with self.assertRaisesRegex(launch.LaunchError, "overlaps"):
+            self.launch_codex(report_dir=str(link))
+        self.assertNothingStarted()
+
+    def test_the_resolved_report_directory_is_what_argv_and_the_manifest_get(self):
+        real = self.root / "real-reports"
+        real.mkdir()
+        self.reports_root(real)
+        attempt_id = self.launch_codex()
+        expected = real / "2026-12-21"
+        command = self.hc.call_args_list[0].args[0]
+        dirs = [command[i + 1] for i, a in enumerate(command) if a == "--add-dir"]
+        self.assertEqual(sorted(dirs), sorted([str(expected), str(paths.inbox() / attempt_id)]))
+        self.assertEqual(manifest.load(attempt_id)["report_dir"], str(expected))
+        self.assertTrue(expected.is_dir() and not expected.is_symlink())
+        self.assertEqual(oct(expected.stat().st_mode & 0o777), "0o700")
+
+    def test_the_real_reports_directory_of_the_state_directory_still_works(self):
+        reports = self.state_dir / "reports"
+        reports.mkdir()
+        self.reports_root(reports)
+        attempt_id = self.launch_codex()
+        self.assertEqual(manifest.load(attempt_id)["report_dir"], str(reports / "2026-12-21"))
+        self.assertTrue((reports / "2026-12-21").is_dir())
+
+    def test_directories_are_never_created_through_a_link_that_appears_late(self):
+        real = self.root / "real"
+        real.mkdir()
+        link = self.root / "late"
+        link.symlink_to(real, target_is_directory=True)
+        with self.assertRaises(OSError):
+            launch._make_directory(link)
+        with self.assertRaises(OSError):
+            launch._make_directory(link / "child")
+        self.assertEqual(list(real.iterdir()), [])
+        fresh = self.root / "fresh" / "a" / "b"
+        launch._make_directory(fresh)
+        launch._make_directory(fresh)  # an existing real directory is fine
+        self.assertTrue(fresh.is_dir())
+
     def test_a_protected_checkout_is_refused_in_both_directions(self):
         cfg = config.load()
         checkout = Path(cfg["repos"]["lintel"]["checkout"]).expanduser().resolve()
