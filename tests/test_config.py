@@ -144,6 +144,8 @@ class ConfigTests(IsolatedTest):
             '[budget.default_reservation.go]\nweek=0', '[budget.default_reservation.go]\nmonth=true',
             '[budget.default_reservation.google]\nmonth=1', '[budget.default_reservation.typo]\nweek=1',
             '[budget.profile_factor]\nreview=nan', '[budget.profile_factor]\ntypo=1',
+            '[budget.model_reservation.typo]\nweek=1', '[budget.model_reservation."gemini-4-carbon"]\nmonth=1',
+            '[budget.model_reservation."gemini-4-carbon"]\nweek=0', '[budget.model_reservation."gemini-4-carbon"]\nweek=true',
             '[profiles]\nroutine=[{model="hy4-flash",effort="low"}]',
             '[profiles]\nresearch=[{model="gemini-4-neon-high",effort="low"}]',
             '[profiles]\nworker-web=[{model="gpt-6-astra"}]',

@@ -58,12 +58,16 @@ PR-y spoza repo czekają na właściciela. Etykiet `automerge` nie dokładasz po
 2. Przy UI przejdź przez `om-ux-shape` i `om-mockup-prototype`. Pokaż makietę HTML z
    `.ai/prototypes/<funkcja>/` w przeglądarce, zbierz uwagi i pokaż poprawki.
 3. Przygotuj jedną story przez `om-prepare-issue` albo blok (epic i story) przez `om-backlog`,
-   najpierw z `--dry-run`. Pokaż treść każdego ticketu wraz z etykietami. **Zapis do Lineara
+   najpierw z `--dry-run`. `om-prepare-issue` nie ma `--dry-run` ani własnej bramki zgody, a w kroku 3
+   potrafi uruchomić `om-auto-write-spec` i otworzyć PR specyfikacji. Dla pojedynczej story pokaż więc
+   właścicielowi szkic (tytuł, treść, kryteria, etykiety) i **poczekaj na „ok” przed wywołaniem
+   `om-prepare-issue`**. Pokaż treść każdego ticketu wraz z etykietami. **Zapis do Lineara
    dopiero po „ok” właściciela dla pokazanej treści.** Użyj `.ai/trackers/linear.md`,
    dla PR i CI `.ai/trackers/github.md`. Zostaw istniejące kopie issue na GitHubie bez zmian.
 4. Tylko zaakceptowana story spełniająca DoR z `SDLC.md` dostaje `state:agent-ready`.
    Jeśli czegoś brakuje, oznacz zatwierdzony do zapisu ticket `state:needs-decision`.
-   Po rozstrzygnięciu zmień etykietę i sprawdź wynik w Linearze.
+   Po rozstrzygnięciu zmień etykietę (`state:needs-decision` → `state:agent-ready`) dopiero po akceptacji
+   właściciela i sprawdź wynik w Linearze.
 5. Uruchom `ah bridge sync --apply`, potem `ah queue next`. Przyczynę pominięcia pokaże `ah queue ls --all`.
 
 ## Pętla pracy

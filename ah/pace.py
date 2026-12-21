@@ -14,6 +14,8 @@ from .meters.common import Meter, Window, format_iso, parse_iso
 
 PACED_WINDOWS = ("week", "fable", "month")
 DEFAULT_ZONE = "Europe/Warsaw"
+# Windows whose length is known, so an assumed reset can be rolled forward to the window now running.
+WINDOW_PERIODS = {"5h": timedelta(hours=5), "week": timedelta(days=7)}
 
 
 def _zone(policy):
@@ -87,7 +89,11 @@ def evaluate(*, cap, used_now, used_start, held, est, resets_at, now, policy, st
 def effective_meter(meter: Meter, policy: dict, now_dt: datetime) -> Meter:
     """Adjust an old Codex sample instead of refusing it (Amendments 2, point 2).
 
-    A window whose reset time has passed is assumed to have reset (0%, `assumed_reset`).
+    A window whose reset time has passed is assumed to have reset (0%, `assumed_reset`). Its
+    `resets_at` moves to the first reset after `now` (the old one plus whole periods), so the
+    daily pace and `pace_snapshots` work in the window that is running; the reset that was
+    sampled stays in `meta["assumed_reset_from"]`, because a reservation released before it
+    belongs to the old window.
     The week window keeps the sampled value plus `codex_stale_margin` points per 24 h of
     reading age, because other clients may have used the plan since.
 
@@ -107,17 +113,26 @@ def effective_meter(meter: Meter, policy: dict, now_dt: datetime) -> Meter:
     raw: dict[str, float] = {}
     added: dict[str, float] = {}
     assumed: list[str] = []
+    assumed_from: dict[str, str] = {}
     for name, win in meter.windows.items():
         reset = parse_iso(win.resets_at)
         measured, widened = float(win.used_percent), float(win.used_percent)
+        resets_at = win.resets_at
         if reset is not None and read_dt < reset <= now_dt:
             assumed.append(name)
+            assumed_from[name] = win.resets_at
             measured = widened = 0.0
+            period = WINDOW_PERIODS.get(name)
+            if period is not None:
+                resets_at = format_iso(reset + ((now_dt - reset) // period + 1) * period)
         elif name == "week":
             widened = min(100.0, measured + margin)
         raw[name] = measured
         added[name] = round(widened - measured, 6)
-        windows[name] = Window(used_percent=widened, resets_at=win.resets_at) if widened != win.used_percent else win
+        if widened != win.used_percent or resets_at != win.resets_at:
+            windows[name] = Window(used_percent=widened, resets_at=resets_at)
+        else:
+            windows[name] = win
     meta = dict(meter.meta)
     reached = meta.get("rate_limit_reached_type")
     if reached in ("primary", "secondary"):
@@ -125,6 +140,7 @@ def effective_meter(meter: Meter, policy: dict, now_dt: datetime) -> Meter:
         if limited in assumed:
             meta["rate_limit_reached_type"] = None
     meta["assumed_reset"] = assumed
+    meta["assumed_reset_from"] = assumed_from
     meta["stale_margin_points"] = round(added.get("week", 0.0), 2)
     meta["raw_used"] = raw
     meta["stale_margin"] = added

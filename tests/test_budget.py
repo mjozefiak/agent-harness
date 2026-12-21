@@ -427,6 +427,8 @@ class BudgetTests(IsolatedTest):
         self.assertEqual(budget.estimate_points(cfg, "codex-plus", "gpt-6-luna", "routine"), {"5h": 10.0, "week": 2.0})
         self.assertEqual(budget.estimate_points(cfg, "google-ai-pro", "gemini-4-neon", "research"), {"5h": 15.0, "week": 4.0})
         self.assertEqual(budget.estimate_points(cfg, "go", "deepseek-v4.1-flash", "worker-app"), {"5h": 5.0, "week": 2.0, "month": 1.0})
+        # gemini-4-carbon reviews were measured at 25-30% of the 5h window and 6-7% of the week.
+        self.assertEqual(budget.estimate_points(cfg, "google-ai-pro", "gemini-4-carbon", "review-extra"), {"5h": 28.0, "week": 7.0})
 
         # Honor [budget.default_reservation.<provider>] and [budget.profile_factor] from policy.toml.
         custom_cfg = {

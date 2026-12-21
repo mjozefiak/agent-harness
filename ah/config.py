@@ -307,7 +307,7 @@ def _choices(cfg, key, profile, choices):
 
 def _budget(cfg):
     budget = cfg["budget"]
-    _fields(budget, "budget", dict(default_reservation=dict, profile_factor=dict))
+    _fields(budget, "budget", dict(default_reservation=dict, profile_factor=dict), dict(model_reservation=dict))
     defaults = budget["default_reservation"]
     _fields(defaults, "budget.default_reservation", dict.fromkeys(_CLIENTS, dict))
     for provider, points in defaults.items():
@@ -317,6 +317,12 @@ def _budget(cfg):
             _check(_positive(value) and value <= 100, f"{where}.{window}")
     for profile, factor in budget["profile_factor"].items():
         _check(profile in cfg["profiles"] and _positive(factor), f"budget.profile_factor.{profile}")
+    for model, points in budget.get("model_reservation", {}).items():
+        where = "budget.model_reservation." + model
+        _check(model in cfg["models"] and isinstance(points, dict) and points, where)
+        _check(points.keys() <= _windows(cfg["models"][model].get("provider")), where)
+        for window, value in points.items():
+            _check(_positive(value) and value <= 100, f"{where}.{window}")
 
 
 def _clients(clients):
