@@ -181,7 +181,7 @@ class BridgeTests(BridgeTestBase):
             con.execute("PRAGMA user_version = 4")
         state.init()
         with state.transaction() as con:
-            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], len(state._MIGRATIONS))
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({"tickets", "ticket_dependencies", "decision_records",
                              "ticket_questions", "bridge_digest_runs"} <= tables)

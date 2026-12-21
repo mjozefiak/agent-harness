@@ -176,6 +176,16 @@ _BRIDGE = (
 )
 _MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY, _PACE_AND_NOTIFY, _STALE_MARGIN)
 
+# v7 (B-pkg): receiving packages, idempotent.
+_PACKAGES = (
+    """CREATE TABLE IF NOT EXISTS packages (
+        id TEXT PRIMARY KEY, request TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('deferred','ready','failed')),
+        reason TEXT, fingerprint TEXT, build_sha TEXT, path TEXT,
+        created TEXT NOT NULL, updated TEXT NOT NULL, detail TEXT)""",
+    "CREATE INDEX IF NOT EXISTS packages_request ON packages(request, status)",
+)
+
 # v5. SQLite cannot widen a CHECK in place. Keep the v1 definitions frozen,
 # including column order, and rebuild the referencing table with foreign keys on.
 # Preserve row order: find_attempt orders name reuse by rowid.
@@ -210,6 +220,7 @@ _SUPERVISOR = (
 )
 _MIGRATIONS += (_SUPERVISOR,)  # v5
 _MIGRATIONS += (_BRIDGE,)  # v6
+_MIGRATIONS += (_PACKAGES,)  # v7
 FINAL += ("lost",)
 _TRANSITIONS["launched"].add("lost")
 _TRANSITIONS["running"].add("lost")

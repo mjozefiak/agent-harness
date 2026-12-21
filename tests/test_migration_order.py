@@ -18,3 +18,9 @@ class MigrationOrderTests(IsolatedTest):
         self.assertTrue(any("tickets" in s for s in state._MIGRATIONS[5]))
         tables = self._tables_at(len(state._MIGRATIONS))
         self.assertTrue({"retry_events", "deferred", "tickets", "decision_records"} <= tables)
+
+    def test_v7_is_packages_and_follows_bridge(self):
+        self.assertEqual(len(state._MIGRATIONS), 7)
+        self.assertTrue(any("packages" in s for s in state._MIGRATIONS[6]))
+        self.assertFalse(any(m == () for m in state._MIGRATIONS), "no empty reserved migration")
+        self.assertIn("packages", self._tables_at(7))

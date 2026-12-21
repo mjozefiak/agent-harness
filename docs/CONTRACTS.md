@@ -533,6 +533,31 @@ notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
   retries stop after 5 tries including desktop timeouts. Abandon missing
   parent addresses at once. Storage errors propagate. Never log secrets.
 
+## B-pkg: receiving package (`ah/qa_package.py`, migration v7)
+
+- `PackageSource` (Protocol): `block(key) -> list[Ticket]` (closed tickets of a Linear block) and
+  `pull_request(repo, number) -> Ticket`. `Ticket(key, title, repo, sha, pr=None, body="", artifacts=None,
+  preview_url=None)`: `repo` is a `config/repos` key, `sha` a 40-digit commit (merge commit of a closed
+  ticket; head of a `--pr` request), `body` the PR description (untrusted text), `artifacts` a directory
+  of QA evidence. `StaticSource` is the stand-in (and `--source-file`). Errors: `PackageError(ValueError)`.
+- `parse_request(block=None, pr=None) -> Request(kind, key)`; `plan(request, source, tools=None) -> dict`
+  reads only; `build(request, source, tools=None, force=False) -> dict` returns
+  `{"status": "ready", "path", "card", "build_sha", "reused"}` or
+  `{"status": "deferred", "reason", "resume_when", "request"}`. `Tools` injects `run`, `locked`,
+  `screen`, `new_worktree`, `clock`; the defaults are `subprocess`, `locks.run`, `locks._screen_locked`,
+  `worktree.new`, UTC now.
+- Deferral contract for the supervisor (B-sup): exit code `qa_package.EXIT_DEFERRED == 75`;
+  `REASONS`/`RESUME` map a reason to its `resume_when` (`screen_unlocked`, `build_slot_free`,
+  `qa_lock_free`); `deferred_requests()` lists open deferrals; re-running the same request replaces its
+  row (at most one `deferred` row per request) and a success or failure removes it.
+- `packages` table (v7, `CREATE ... IF NOT EXISTS`, independent of v5/v6): `id`, `request`
+  (`block:LIN-124` | `pr:lintel#412`), `status` (`deferred|ready|failed`), `reason`, `fingerprint`
+  (hash of the tickets' commits; the same fingerprint reuses a `ready` package), `build_sha`, `path`,
+  `created`, `updated`, `detail`. v7 follows v5 (B-sup) and v6 (B-bridge) in `_MIGRATIONS`.
+- Package folder: `$AH_STATE_DIR/packages/<label>-<UTC>[-n]/` (`label` is `LIN-124` or `pr-lintel-412`).
+  `card.md` is rendered in one pass from `templates/test-card.md`; a placeholder the card does not
+  provide is an error. `[pkg]` in `policy.toml` is validated by `config._pkg`.
+
 ## B-bridge — Linear <-> GitHub, queue, decisions, non-blocking questions (migration v6)
 
 Migration v6 (`state._MIGRATIONS[5]`) is independent and idempotent (`IF NOT EXISTS`),

@@ -316,6 +316,42 @@ ah question ls [LIN-42] [--all] [--json]
   closes the ticket's open questions of that version. Identical wording for a newer spec is a new
   question, and so is asking again after a question was closed.
 
+## 8. Receiving package and the `orchestrate` skill
+
+```sh
+ah package build --block LIN-124 [--dry-run] [--force] --source-file blocks.json
+ah package build --pr lintel#412 --source-file blocks.json
+ah package ls [--status deferred|ready|failed] [--json]
+```
+
+A package is what the owner tests once a Linear block is closed (or one feature, on request). The
+commits of the block's closed tickets come from a `PackageSource` (B-bridge will provide the real
+one; until it is merged `--source-file` reads a JSON file with `blocks` and `pulls`, see
+`tests/test_qa_package.py`). The newest commit that contains all the others is checked out in a
+worktree (`ah worktree new`) and built as `CONFIGURATION=debug scripts/make-app.sh` under `ah lock
+build`; the result is verified with `codesign --verify --deep --strict`, started once under `ah lock
+qa` (`--qa-quit-after`, needs an unlocked screen) and written to
+`$AH_STATE_DIR/packages/<block>-<UTC>/`: `Lintel-QA.app`, `launch.command` (own profile in `profile/`),
+`card.md` (from `templates/test-card.md`: what changed, scenarios from the PR descriptions, light and
+dark screenshots found in the tickets' QA artifacts, preview link, SHA), `package.json`, logs.
+Scenarios come only from a "Test plan"/"Scenariusze" heading of a PR; nothing is invented. The same
+commits are not built twice (`--force` builds again). A block with no app changes gets a card only.
+
+**Deferral.** With a locked or unknown screen, a busy build slot or a busy QA lock nothing is built:
+the command prints `{"status": "deferred", "reason": ..., "resume_when": ...}`, exits with **75** and
+keeps one `deferred` row per request in `state.db` (`ah package ls --status deferred`; Python:
+`qa_package.deferred_requests()`). Reasons: `screen_locked`, `screen_unknown`, `build_slot_busy`,
+`qa_lock_busy`. The supervisor retries by running the same command again after `resume_when`. Exit 1
+means the build, the signature or the first start failed; the folder stays with `FAILED.txt`.
+`--dry-run` only reads (tickets, commit order, screen) and prints what would happen.
+
+Settings live in `[pkg]` of `config/policy.toml` (`app_repo`, `app_script`, `lock_timeout`, `smoke`,
+`smoke_quit_after`, `preview_url`).
+
+**Skill.** `skills/orchestrate/SKILL.md` is the L0 orchestrator's instruction (it replaces
+`ORCHESTRATOR-PROMPT.md`). The orchestrator installs it: `ln -s "$PWD/skills/orchestrate"
+"$HOME/.claude/skills/orchestrate"`.
+
 See [CONTRACTS.md](CONTRACTS.md) for APIs and policies.
 
 ## Supervisor and ticket retries (Block B)
