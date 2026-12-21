@@ -451,12 +451,8 @@ def _start(route, role, profile, name, brief, cwd, repo, owner, run_id, task_id,
             state.mark_status(attempt_id, "failed", outcome="failed")
             ledger.append("end", **ids, status="failed")
             raise LaunchError(f"hc launch failed for {attempt_id}")
-        started = state.now()
         state.mark_launched(attempt_id, terminal)
-        ledger.append("start", **ids, t=started, name=name, role=role, profile=profile, provider=route.provider,
-                      account=route.account, client=route.client, model=route.model, effort=route.effort,
-                      terminal=terminal, harness="ah", cli_version=_client_version(route.command),
-                      meter_before=decision.meter_before)
+        ledger.ensure_start(state.find_attempt(attempt_id), cli_version=_client_version(route.command))
     except (ValueError, OSError, sqlite3.Error) as exc:
         if isinstance(exc, LaunchError):
             raise

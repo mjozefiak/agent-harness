@@ -38,7 +38,8 @@ class DoneTests(HcTest):
         self.assertEqual(state.find_attempt(new)["status"], "reported")
         self.assertEqual(state.active_reservations("go", "go"), [])
         self.assertEqual(self.hc.sent, [["t31p", f"DONE {new} completed {self.report}"]])
-        end, = ledger.read()
+        start, end = ledger.read()
+        self.assertEqual(start["ev"], "start")
         self.assertEqual((end["ev"], end["attempt_id"], end["report_path"]),
                          ("end", new, str(self.report)))
 
@@ -77,7 +78,7 @@ class DoneTests(HcTest):
         done.report(identifier, "completed", self.report)
         done.adjudicate(identifier, "accepted", review_rounds=2)
         done.adjudicate(identifier, "accepted")
-        self.assertEqual([event["ev"] for event in ledger.read()], ["end", "outcome"])
+        self.assertEqual([event["ev"] for event in ledger.read()], ["start", "end", "outcome"])
         with self.assertRaises(ValueError):
             done.adjudicate(identifier, "rejected")
 

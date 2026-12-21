@@ -66,6 +66,21 @@ class WaitTests(HcTest):
         self.assertEqual(len(wakes), 1)
         self.assertEqual(row["status"], "reported")
 
+    def test_hung_hc_reads_share_one_deadline(self):
+        ids = [attempt(self.root, terminal=f"t{i}") for i in range(3)]
+        clock = [10.0]
+
+        def hung(*args, timeout):
+            clock[0] += timeout
+            raise wait.HcError("timeout")
+
+        with patch.object(wait.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(wait, "hc_json", side_effect=hung) as get:
+            with self.assertRaises(TimeoutError):
+                wait.wait(ids, "all", 1)
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(clock[0], 11.0)
+
     def test_timeout_unknown_and_absence_is_not_completion(self):
         identifier = attempt(self.root)
         with self.assertRaises(TimeoutError):

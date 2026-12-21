@@ -89,6 +89,7 @@ def report(attempt_id: str, status: str, report_path: Path) -> None:
             expected = row["outcome"] or "completed"
             if row["status"] != target or expected != status or row["report_path"] != str(path):
                 raise ValueError("attempt already ended with a different result")
+            ledger.ensure_start(row)
             ledger.append("end", **fields, t=row["t_end"], status=status, report_path=str(path),
                           meter_after=row["meter_after"], review_rounds=row["review_rounds"])
         single_line_path = " ".join(str(path).splitlines())

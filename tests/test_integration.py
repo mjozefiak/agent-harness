@@ -238,6 +238,9 @@ class CrashAndDoublePickupTests(Integration):
         recovered = state.find_attempt(row["attempt_id"])
         self.assertEqual((recovered["status"], recovered["terminal"]), ("launched", "t101"))
 
+        start, = ledger.read()
+        self.assertEqual((start["ev"], start["terminal"], start["meter_before"]),
+                         ("start", "t101", row["meter_before"]))
         # The agent's own report still lands, closes the reservation, and nothing was started twice.
         with patch.dict(os.environ, AH_ATTEMPT_ID=row["attempt_id"]):
             rc, _, err = self.cli("done", "--status", "completed", "--report", str(self.report))
@@ -245,6 +248,21 @@ class CrashAndDoublePickupTests(Integration):
         self.assertEqual(state.find_attempt(row["attempt_id"])["status"], "reported")
         self.assertEqual(state.active_reservations("anthropic", "anthropic-private"), [])
         self.assertEqual(len(self.hc.called("run")), 1)
+
+        self.assertEqual([event["ev"] for event in ledger.read()], ["start", "end"])
+        self.assertEqual(ledger.stats()[0]["timed"], 1)
+
+    def test_crash_after_recording_the_address_recovers_one_start(self):
+        with patch.object(ledger, "append", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.start()
+        row, = state.attempts()
+        self.assertEqual(row["status"], "launched")
+        for _ in range(2):
+            with self.assertRaises(TimeoutError):
+                wait.wait(row["attempt_id"], "all", 0)
+        done.report(row["attempt_id"], "completed", self.report)
+        self.assertEqual([event["ev"] for event in ledger.read()], ["start", "end"])
 
     def test_an_agent_that_reports_before_the_address_is_recorded_is_accepted(self):
         with patch.object(launch.state, "mark_launched", side_effect=Crash):
@@ -256,6 +274,7 @@ class CrashAndDoublePickupTests(Integration):
         self.assertEqual(rc, 0, err)
         row = state.find_attempt(attempt_id)
         self.assertEqual((row["status"], row["terminal"]), ("reported", "t101"))
+        self.assertEqual([event["ev"] for event in ledger.read()], ["start", "end"])
 
     def test_picking_the_same_ticket_up_twice_gives_one_process_and_one_attempt(self):
         first = self.start("pickup-a", task_id="SAME-TICKET")

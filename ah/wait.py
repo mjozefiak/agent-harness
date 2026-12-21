@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timezone
 from typing import Literal
 
-from . import state
+from . import ledger, state
 
 ATTEMPT_LABEL = "ah.attempt"
 ENDED = ("reported", *state.FINAL)
@@ -65,6 +65,15 @@ def terminals(timeout=10):
     return _rows(hc_json("ls", "--all", "--json", timeout=timeout), "terminal inventory")
 
 
+def _bounded_timeout(timeout, deadline):
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise HcError("hc deadline reached")
+    return min(timeout, remaining)
+
+
 class Terminals:
     """Reads hc once per operation. `hc ls` has neither labels nor structured status.
 
@@ -74,19 +83,20 @@ class Terminals:
     A terminal that disappears meanwhile is "absent", never an error.
     """
 
-    def __init__(self):
+    def __init__(self, deadline=None):
+        self.deadline = deadline
         self._inventory = None
         self._detail = {}
 
     def inventory(self, timeout=10):
         if self._inventory is None:
-            self._inventory = terminals(timeout=timeout)
+            self._inventory = terminals(timeout=_bounded_timeout(timeout, self.deadline))
         return self._inventory
 
     def detail(self, address, timeout=10):
         if address not in self._detail:
             try:
-                data = hc_json("get", "--json", address, timeout=timeout)
+                data = hc_json("get", "--json", address, timeout=_bounded_timeout(timeout, self.deadline))
             except NotFound:
                 data = None
             else:
@@ -102,7 +112,8 @@ class Terminals:
         address = row.get("terminal")
         if not address:
             found = _rows(hc_json("ls", "--all", "--json", "--label",
-                                  f"{ATTEMPT_LABEL}={attempt_id}", timeout=timeout), "terminal lookup")
+                                  f"{ATTEMPT_LABEL}={attempt_id}",
+                                  timeout=_bounded_timeout(timeout, self.deadline)), "terminal lookup")
             if len(found) > 1:
                 raise HcError(f"ambiguous hc ownership for {attempt_id}")
             if found:
@@ -160,7 +171,7 @@ def _resolve(target):
     return list(dict.fromkeys(ids))
 
 
-def _snapshot(ids, view):
+def _snapshot(ids, view, reconciled):
     result = []
     for attempt_id in ids:
         row = state.find_attempt(attempt_id)
@@ -179,6 +190,9 @@ def _snapshot(ids, view):
                     raise
             else:
                 row = state.find_attempt(attempt_id)
+        if row["status"] in ("launched", "running") and attempt_id not in reconciled:
+            ledger.ensure_start(row)
+            reconciled.add(attempt_id)
         fields = ("attempt_id", "run_id", "task_id", "name", "status", "outcome", "report_path")
         entry = {**{key: row[key] for key in fields},
                  "terminal": terminal["address"] if terminal else row["terminal"],
@@ -189,12 +203,12 @@ def _snapshot(ids, view):
     return result
 
 
-def _result(rows, mode):
+def _result(rows, mode, deadline):
     # A stalled or vanished process needs attention even in all mode.
     blocked = [row for row in rows if row["hc_status"] == "blocked" and not row.get("hc_starting")]
     for row in blocked:
         try:
-            screen = hc("read", "--lines", "20", row["terminal"], timeout=3)
+            screen = hc("read", "--lines", "20", row["terminal"], timeout=_bounded_timeout(3, deadline))
             row["screen"] = "\n".join(screen.splitlines()[-20:])[-8192:]
         except HcError:
             row["screen"] = None
@@ -250,9 +264,11 @@ class _Events:
 
     def wake(self, seconds):
         """Wait for an event, or `seconds`. Return True if the streams are healthy."""
+        until = time.monotonic() + seconds
         if time.monotonic() >= self.retry_at and len(self.processes) < len(self.ids):
             self._open()
             self.retry_at = time.monotonic() + self._RETRY
+        seconds = max(0, until - time.monotonic())
         if not self.processes:
             time.sleep(min(seconds, self._RETRY))
             return False
@@ -281,9 +297,13 @@ def wait(target: list[str] | str, mode: Literal["any", "all"],
     def remaining():
         return _CHECKPOINT if deadline is None else deadline - time.monotonic()
 
+    reconciled = set()
+    # Zero means one poll, including hc status, without waiting for events.
+    probe_deadline = time.monotonic() + 1 if timeout == 0 else deadline
+
     def snapshot():
         # hc being down is not fatal: SQLite still learns of reports from `ah done`.
-        return _result(_snapshot(ids, Terminals()), mode)
+        return _result(_snapshot(ids, Terminals(probe_deadline), reconciled), mode, probe_deadline)
 
     result = snapshot()
     if result is not None:
