@@ -89,7 +89,6 @@ _STALE_MARGIN = (
     "DELETE FROM pace_snapshots",
 )
 # v5 is reserved for B-sup; v6 belongs to B-bridge (independent and idempotent).
-_V5_PLACEHOLDER = ()
 _BRIDGE = (
     """CREATE TABLE IF NOT EXISTS tickets (
         linear_id TEXT PRIMARY KEY,
@@ -172,7 +171,45 @@ _BRIDGE = (
         question_count INTEGER NOT NULL DEFAULT 0,
         notice_count INTEGER NOT NULL DEFAULT 0)""",
 )
-_MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY, _PACE_AND_NOTIFY, _STALE_MARGIN, _V5_PLACEHOLDER, _BRIDGE)
+_MIGRATIONS = (_SCHEMA, _WORKTREE_HISTORY, _PACE_AND_NOTIFY, _STALE_MARGIN)
+
+# v5. SQLite cannot widen a CHECK in place. Keep the v1 definitions frozen,
+# including column order, and rebuild the referencing table with foreign keys on.
+# Preserve row order: find_attempt orders name reuse by rowid.
+_SUPERVISOR = (
+    "ALTER TABLE reservations RENAME TO reservations_v4",
+    "ALTER TABLE attempts RENAME TO attempts_v4",
+    _SCHEMA[1].replace(str(ACTIVE + FINAL), str(ACTIVE + FINAL + ("lost",))),
+    _SCHEMA[4],
+    "INSERT INTO attempts SELECT * FROM attempts_v4 ORDER BY rowid",
+    "INSERT INTO reservations SELECT * FROM reservations_v4",
+    "DROP TABLE reservations_v4",
+    "DROP TABLE attempts_v4",
+    *_SCHEMA[2:4], *_SCHEMA[5:7],
+    """CREATE TABLE IF NOT EXISTS retry_events (
+        id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, layer TEXT NOT NULL,
+        created TEXT NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS retry_task ON retry_events(task_id)",
+    "CREATE TABLE IF NOT EXISTS retry_stops (task_id TEXT PRIMARY KEY, reason TEXT NOT NULL)",
+    """CREATE TRIGGER IF NOT EXISTS retry_gate BEFORE INSERT ON attempts
+        WHEN EXISTS (SELECT 1 FROM runs JOIN retry_stops USING(task_id) WHERE run_id=NEW.run_id)
+        BEGIN SELECT RAISE(ABORT, 'ticket retry budget exhausted; see ah retry status'); END""",
+    """CREATE TABLE IF NOT EXISTS deferred (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL UNIQUE,
+        reason TEXT NOT NULL, resume_at TEXT, created TEXT NOT NULL, ready_at TEXT,
+        package_id TEXT)""",
+    """CREATE TRIGGER IF NOT EXISTS deferred_started AFTER INSERT ON attempts
+        BEGIN DELETE FROM deferred WHERE task_id=(SELECT task_id FROM runs WHERE run_id=NEW.run_id);
+        END""",
+    """CREATE TABLE IF NOT EXISTS supervisor_outage (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), label TEXT NOT NULL,
+        since TEXT NOT NULL, resume TEXT)""",
+)
+_MIGRATIONS += (_SUPERVISOR,)  # v5
+_MIGRATIONS += (_BRIDGE,)  # v6
+FINAL += ("lost",)
+_TRANSITIONS["launched"].add("lost")
+_TRANSITIONS["running"].add("lost")
 
 
 class StateError(ValueError):

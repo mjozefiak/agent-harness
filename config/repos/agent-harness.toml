@@ -4,7 +4,7 @@ worktree_base = "~/DeveloperTools/agent-harness-wt"
 github = "mjozefiak/agent-harness"
 gh_config_dir = "~/.config/gh-lintel"
 node_bin = "~/.nvm/versions/node/v24.13.1/bin"
-build_slots = 1
+build_slots = 3
 submodules = false
 validation = ["/opt/homebrew/bin/python3 -m unittest discover -s tests", "bin/ah config validate"]
 [qa]

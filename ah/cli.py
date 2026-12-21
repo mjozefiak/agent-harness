@@ -6,6 +6,7 @@ import sqlite3
 import sys
 from collections import deque
 
+from . import retry, supervisor
 from . import (account, budget, commit, config, decisions, disk, done, launch, ledger,
                linear_bridge, locks, notify, paths, questions, queue, reap, state, usage,
                wait, worktree)
@@ -72,6 +73,8 @@ def main(argv=None) -> int:
     for module in (launch, usage, budget, account, done, commit, wait, reap, worktree,
                    notify, disk, locks, linear_bridge, queue, decisions, questions):
         module.register(commands)
+    retry.register(commands)
+    supervisor.register(commands)
     args, extra = parser.parse_known_args(argv)
     if extra and not getattr(args, "pending", False):
         parser.error("unrecognized arguments: " + " ".join(extra))

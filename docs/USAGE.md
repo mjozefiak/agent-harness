@@ -315,3 +315,78 @@ ah question ls [LIN-42] [--all] [--json]
   changes no decision, spec or QA head. Identical wording for a newer spec is a new question.
 
 See [CONTRACTS.md](CONTRACTS.md) for APIs and policies.
+
+## Supervisor and ticket retries (Block B)
+
+Run a single pass manually with `bin/ah supervise --once`. It prints JSON. A second
+pass while the first holds the supervisor lock returns `{"busy": true}`. The command
+ingests reports, matches attempts to terminals, retries notifications and prints
+the reap and disk plans. Cleanup apply remains disabled. No model or agent is
+started by this command.
+
+### Install the five-minute job on macOS
+
+From the checkout that will stay installed, run the following as the owner.
+
+```sh
+bin/ah config validate
+bin/ah-supervisor-install
+```
+
+The installer creates the log directory and writes
+`$AH_STATE_DIR/local.ah-supervisor.plist`. Use `--output PATH` for another
+destination. Inspect the plist, then run the printed `launchctl bootstrap`
+command as the console user to enable it for this login. The generator never
+loads the job. To unload it, run
+`launchctl bootout "gui/$(id -u)/local.ah-supervisor"`. For automatic loading at
+subsequent logins, the owner can select
+`--output "$HOME/Library/LaunchAgents/local.ah-supervisor.plist"` when generating.
+The plist pins the checkout, state directory and any explicit `AH_CONFIG_DIR`.
+It runs every 300 seconds with a system-only PATH. Use the Homebrew Python
+at `/opt/homebrew/bin/python3`. Logs go to `$AH_STATE_DIR/logs/`, normally
+`~/.lintel-agents/logs/`.
+
+The default L0 label matches `ah launch --profile l0`. For an L0 started with
+`--role l0-orchestrator`, use the following override in
+`~/.config/agent-harness/supervisor.toml` (or `$AH_CONFIG_DIR/supervisor.toml`).
+This file has its own schema, separate from `local.toml`.
+
+```toml
+[policy]
+l0_terminal_label = "role=l0-orchestrator"
+l0_grace_minutes = 10
+```
+
+After ten minutes of observed absence, completion or error, the supervisor
+writes `$AH_STATE_DIR/resume/<UTC>.md` and sends one blocking notification
+per outage, subject to the desktop cap. Resume L0 with that file. Check
+`ah state ls --active` and use `ah wait` on existing attempts before launching
+anything. Inspect `lost` attempts and `orphans` against their terminal addresses
+and ledger evidence. A failed hc scan leaves attempt states alone.
+
+### Defer work and record retries
+
+```sh
+ah supervise --defer LIN-42 --resume-at 2026-12-26T08:00:00Z
+ah supervise --defer LIN-43 --screen
+ah retry note LIN-42 --layer rescue
+ah retry status LIN-42
+```
+
+An explicit deferral prints the row and exits 75. A real `ah launch` that cannot
+verify the QA screen or finds all routes denied with a known reset also queues
+the task and keeps its usual refusal exit 1. Continue with other tickets.
+The supervisor checks the clock and reads the screen lock state with `ioreg`.
+Unknown screen state keeps QA waiting. Once ready, it hands the task back to
+the unique live L0 with a `READY` message. L0 rechecks eligibility and retries
+through `ah launch` or `ah package build`. A successful intent clears the task
+from the queue. If L0 is absent the ready work remains in the resume file.
+
+Use the same ticket ID for every run, including `--task-id` on standalone launches.
+Record each consumed retry exactly once with `--layer rescue|client|escalation|autofix`.
+Each note counts toward `policy.retry_budget_per_ticket` (default 3). An autofix
+also counts as a review-to-fix round, limited by `policy.review_rounds_max`
+(default 3). The last note succeeds with `exhausted: true`. Further notes and
+real launches are refused. One alert points to `ah retry status TASK`, which
+shows the layer history and UTC times. Use the existing `[policy]` section of
+`local.toml` to configure the two limits.
