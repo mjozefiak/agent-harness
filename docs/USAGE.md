@@ -34,7 +34,10 @@ ah config validate
 
 - `[clients]` in `providers.toml`: absolute path of each client (`claude`, `codex`,
   `agy`, `opencode`). Agents are started by that path, with `PATH` set to the
-  Node directory plus the fixed `policy.agent_path` list; nothing is inherited.
+  harness bin directory, Node directory, hc and client directories, then
+  the fixed `policy.agent_path` list. The launcher passes the absolute path
+  to `ah` in `AH_BIN` and the prompt. Override `clients.ah` and `clients.hc` in
+  `ah-local.toml` for nonstandard installations.
 - `[policy]` keys worth knowing: `pace_burst` (1.5), `pace_relax_hours` (12),
   `pace_timezone` (Europe/Warsaw), `codex_stale_margin` (5 points per 24 h),
   `confirmation_valid_days` (30), `peak_lookahead_minutes` (30),
@@ -75,15 +78,17 @@ again if a release lands while it is being read.
 **Pace.** Each paced window (Claude `week`, Fable, Go `month`) gets a daily
 allowance: `(cap - used at the start of the local day) / days to reset`, times
 `pace_burst`. The start-of-day figure is the first reading of the day in
-Europe/Warsaw, kept in `state.db`. The allowance counts what this day already
+Europe/Warsaw, kept in `state.db`. Both usage and budget checks record the
+effective reading, even when a route is skipped. The allowance counts what this day already
 used plus held reservations. In the last `pace_relax_hours` before reset only the
 cap applies; 5h windows are cap-only. A denial carries `resume_at` (next local
 midnight, peak end, ...).
 
-**Codex.** An old rollout reading is adjusted, not refused: once its 5h window has
-ended it counts as 0 % (`assumed_reset`), and the week gains `codex_stale_margin`
-points per 24 h of age. Within two minutes of a released reservation the next
-rollout must postdate that release.
+**Codex.** Once the rollout's 5h window ends, it counts as 0 % (`assumed_reset`), and the week gains `codex_stale_margin`
+points per 24 h of age. A flag for an expired window clears with the reset.
+A rollout must always postdate the latest release. The two-minute retry
+hint gives Codex time to write a new sample. An older sample still blocks
+the next start after that time.
 
 **Go peak.** A model route marked `skip_peak` hands over to the next route during
 the peak; batch/routine work is deferred until the peak ends; other work is
@@ -102,14 +107,14 @@ its expiry, and whether the guard lets a start through right now, with the reaso
    `ah account go confirm-no-balance`.
 2. Stage24: extra usage is off (checked live by `ah account stage24 on`).
 3. Fable: only if Fable is included in the plan, `ah account anthropic-private confirm fable-included`.
-   Fable also needs proof in the live meter and stays off for spec and sensitive work.
+   Even an explicit Fable selection requires live proof and a separate quota
+   reservation. Default routes omit Fable. Fable advisors are disabled.
 
-**Go via opencode** is disabled in `providers.toml` (its `clients` list only has
-`claude-go`) because the opencode login is not the metered Go key (verdict
-`different`, 2026-12-20). `ah account go identity` compares the two keys inside
-the process and prints only `same`, `different` or `unknown`. When it says `same`,
-add `"opencode"` back to `accounts.go.clients`. Also check in opencode that only
-free models are reachable outside Go.
+**Go via opencode** is disabled in `providers.toml`. Only `claude-go` is enabled.
+`ah account go identity` compares the active `opencode-go` API key with the
+Keychain key in memory. Missing, conflicting or OAuth credentials give
+`unknown`. Enable `opencode` in `accounts.go.clients` only after a `same`
+result and a check that only free models are reachable outside Go.
 
 ## 5. Worktrees and launch
 
@@ -131,7 +136,8 @@ ownership, concurrency and budget, records an intent and its reservation,
 starts the terminal, then stores the terminal address. If anything goes wrong
 between the terminal start and that write, the attempt stays in `intent`; the
 unique `ah.attempt` label lets `ah wait` or `ah done` recover the address, and a
-second launch of the same ticket is refused while the intent is live. The
+second launch of the same ticket is refused while the intent is live. Both
+commands can restore a missing start in the ledger without duplicating it. The
 guarded "trust this folder" answer happens after the dispatch lock is released.
 
 Every mode can report: Codex gets `--add-dir` for `$AH_STATE_DIR` and the report
@@ -176,12 +182,13 @@ touches worktrees registered in `state.db` and terminals carrying its own label
 and attempt: pushed, clean, inactive, merged (ancestry or exact merged-PR tip).
 Foreign terminals that vanish during planning are not errors. Submodules: the
 checkout must be clean, pushed and without stash, otherwise the worktree is left
-with a reason; no archives are kept in `.git`. Disk only watches the volume of
+with a reason. The check covers all references, including local tags in
+nested and deinitialized repositories. No archives are kept in `.git`. Disk only watches the volume of
 the state directory and removes untracked `.build/` caches below the threshold.
 
 `ah notify digest` prints queued notices as JSON; `--ack` marks what it printed
 as read. Build slots and the QA lock use the legacy lock files in
-`$AH_STATE_DIR/locks`; the lock file records `pid=... command=...` and the child
-does not inherit its descriptor.
+`$AH_STATE_DIR/locks`; the lock file records only the PID, program basename and UTC
+time. The child does not inherit the descriptor.
 
 See [CONTRACTS.md](CONTRACTS.md) for APIs and policies.

@@ -29,8 +29,7 @@ billing = { extra_usage_enabled = false }
 [accounts.go]
 provider = "go"
 enabled = true
-# opencode is off: `ah account go identity` reported `different` on 2026-12-20 (opencode holds
-# an OAuth login, not the Keychain key the meter reads), so its spend would not be metered.
+# Keep opencode disabled until its active Go API key matches the metered Keychain key.
 # Add "opencode" back only after the owner decides (Amendments 2 #11).
 clients = ["claude-go"]
 windows = ["5h", "week", "month"]

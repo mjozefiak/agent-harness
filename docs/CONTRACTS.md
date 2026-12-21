@@ -90,7 +90,9 @@ days to reset)`, times `pace_burst = 1.5`. `used_at_day_start` is the first
 reading of the local day (`pace_timezone = "Europe/Warsaw"`), stored in
 `state.db` (`pace_snapshots`; a window that reset starts a new snapshot). Usage
 since that snapshot, held reservations and the estimate must fit the allowance
-and the cap. The pace is not applied when fewer than `pace_relax_hours = 12`
+and the cap. Both usage and budget checks store the same effective reading
+(including the Codex margin), even if billing, routing or quota denies the start.
+The pace is not applied when fewer than `pace_relax_hours = 12`
 hours remain; the cap always applies; 5h windows have only the cap. A pace denial
 returns `resume_at` (the next local midnight). `pace_margin` no longer exists.
 Codex readings: `codex_stale_margin = 5` points per 24 h of reading age on the
@@ -173,8 +175,9 @@ atomically. Final statuses cannot transition. Use outcome for finer distinctions
 such as escalated. StateError(ValueError) signals invalid transitions, IDs
 or run conflicts. SQLite errors propagate, including duplicate held windows.
 
-Reservation points must be positive. Capacity is the window headroom **before**
-pending holds. For example, with a cap of 85 and usage of 70 pass capacity 15.
+Reservation points must be positive. Capacity is the smaller of window headroom
+and remaining daily allowance where applicable, **before** pending holds.
+For a 5h cap of 85 and usage of 70 pass capacity 15.
 An existing hold of 9 allows at most 6 more. record_intent checks every window
 against current holds for the same provider/account/window under one write
 lock. CapacityError(StateError) rolls back the full operation, including any
@@ -240,8 +243,9 @@ account.set_enabled(name: str, enabled: bool) -> None
   is checked again; a release that landed during the read forces one more fresh
   reading, and a second change denies. Codex rollout readings have no maximum
   age: an expired `primary.resets_at` means 5h = 0 % (`assumed_reset`), and the
-  week gets the stale margin. A Codex rollout older than a release made in the
-  last 120 s is refused until a newer one appears.
+  week gets the stale margin. A limit flag expires only with its own window.
+  The 120 s Codex retry hint never waives freshness after release. Read the
+  latest release and active holds together in one SQLite snapshot after estimation.
 - Go peak handling lives in `budget.check`: a `skip_peak` route is skipped
   during the peak (the launcher goes to the next route), batch and routine work
   is deferred to the peak end, other work is charged at the multiplier once.
@@ -258,7 +262,8 @@ account.set_enabled(name: str, enabled: bool) -> None
   Require `extra_usage.is_enabled == false`. Fable stays off for spec and
   sensitive, including overrides, until W3 verifies from `extra_usage` and
   `limits[]` that Fable cannot charge credits. A stored confirmation alone
-  cannot enable it. Its 50% weekly allowance is a separate sublimit.
+  cannot enable it. Its 50% weekly allowance is a separate sublimit. Refuse
+  Fable as an advisor until reservations cover the advisor's sublimit.
 - W3 owns estimates. For `est_points=None`, multiply each provider default
   above by the profile factor. Explicit estimates supply unscaled per-window
   points. W2 passes only `batch` for peak handling. W3 checks the canonical
@@ -323,9 +328,11 @@ client's absolute path from `[clients]`). Always unset the credential variables
 of the client (`GEMINI_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_*`, ...)
 and `CLAUDE_CONFIG_DIR` for private Claude. Set `CLAUDE_CONFIG_DIR=<configured
 directory>` explicitly for company and Go; an empty directory for those two
-refuses the start. `PATH` is the Node directory plus `policy.agent_path`. Set `GH_CONFIG_DIR` and `PATH` using repo settings
-(including node_bin). Include `AH_ATTEMPT_ID=<id>` and the absolute
-`AH_STATE_DIR` for `ah done`.
+refuses the start. Build `PATH` from the directory of `clients.ah` (default
+`bin/ah` in the running harness), repo `node_bin`, the directory of `clients.hc`,
+other client directories and `policy.agent_path`. Set `GH_CONFIG_DIR` from the
+repo. Include `AH_ATTEMPT_ID`, `AH_STATE_DIR` and the absolute `AH_BIN` for
+reporting. Pass the same executable path in the launch prompt.
 
 1. role accepts a profile or legacy name. Overrides may specify repo, task_id,
    run_id, parent_terminal, account, client, model, effort, sandbox, permission,
@@ -356,6 +363,9 @@ refuses the start. `PATH` is the Node directory plus `policy.agent_path`. Set `G
    append start, return the attempt ID. Mark definite failures failed. If
    launch is uncertain or state/ledger fails after spawn, preserve the
    attempt and reconcile by label before any retry. Surface the attempt ID.
+   Launch, wait and done serialize start recovery by attempt IDs. If a
+   start event is missing, use the stored launch time or intent time and
+   leave the unavailable CLI version null.
    The guarded trust-prompt fallback runs after the dispatch lock is released.
    `.claude.json` trust edits retry up to three times, comparing the file right
    before `os.replace`.
@@ -413,13 +423,18 @@ notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
   attempts are reported or final. Return early for hc blocked (include a
   screen excerpt), or hc error or finished before a durable report. Treat
   Gemini's initial blocked/auth as startup for the first 15 seconds. Unknown
-  or empty selection raises ValueError. Raise TimeoutError on expiry.
+  or empty selection raises ValueError. Positive timeouts share one deadline
+  across hc probes and screen reads. Zero requests one poll with at most
+  one second for hc. Raise TimeoutError on expiry.
 - plan is read-only. Each item carries action, path, run_id, reason and safe.
   apply rechecks ownership, protected roots, containment, git cleanliness,
   pushed commits, merge and terminal liveness. Skip on uncertainty. Return
   each item with result applied/skipped/error and reason. Record removed
   after success. A closed run has `runs.status = 'closed'`. Terminals are read
-  once per plan or apply; a foreign terminal that vanished is not an error.
+  once per phase, with a separate final view before removal. A foreign
+  terminal that vanished is not an error. Serialize final checks and removal
+  with launch under dispatch.lock. Check nested and deinitialized repositories
+  under the worktree's modules directory, including detached HEAD and all refs.
   Submodules must be clean and pushed (remote, no unpushed commits, no stash)
   or the worktree stays with a reason; clearing removes the checkout and
   `<gitdir>/modules` (`submodule deinit` only when the submodule config is
@@ -432,5 +447,5 @@ notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
   False means duplicate or held for retry or digest. Only blocking desktop
   notifications interrupt, at most three per local day by default. Retain
   undelivered entries. `ah notify digest --ack` marks printed entries read;
-  retries stop after 5 tries and a parent address that no longer exists is
-  abandoned at once. Storage errors propagate. Never log secrets.
+  retries stop after 5 tries including desktop timeouts. Abandon missing
+  parent addresses at once. Storage errors propagate. Never log secrets.
