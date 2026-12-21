@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.ah-supervisor</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@AH@</string>
+        <string>supervise</string>
+        <string>--once</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>300</integer>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>AH_STATE_DIR</key>
+        <string>@STATE@</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>@LOGS@/supervisor.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOGS@/supervisor.err.log</string>
+    <key>Umask</key>
+    <integer>63</integer>
+</dict>
+</plist>

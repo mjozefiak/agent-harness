@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Generate a user LaunchAgent. Only its owner can decide to bootstrap it."""
+import argparse
+import os
+import plistlib
+import shlex
+import tempfile
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    state = Path(os.environ.get("AH_STATE_DIR") or "~/.lintel-agents").expanduser().resolve()
+    logs = state / "logs"
+    logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+    job = plistlib.loads((root / "launchd/ah-supervisor.plist.in").read_bytes())
+    job["ProgramArguments"][0] = str(root / "bin/ah")
+    job["EnvironmentVariables"]["AH_STATE_DIR"] = str(state)
+    if os.environ.get("AH_CONFIG_DIR"):
+        job["EnvironmentVariables"]["AH_CONFIG_DIR"] = str(Path(os.environ["AH_CONFIG_DIR"]).expanduser().resolve())
+    for key in ("StandardOutPath", "StandardErrorPath"):
+        job[key] = str(logs / Path(job[key]).name)
+    target = (args.output or state / (job["Label"] + ".plist")).expanduser().absolute()
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as handle:
+        plistlib.dump(job, handle)
+    os.replace(handle.name, target)
+    print(f"launchctl bootstrap gui/{os.getuid()} {shlex.quote(str(target))}")
+
+
+if __name__ == "__main__":
+    main()

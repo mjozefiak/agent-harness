@@ -532,3 +532,45 @@ notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
   undelivered entries. `ah notify digest --ack` marks printed entries read;
   retries stop after 5 tries including desktop timeouts. Abandon missing
   parent addresses at once. Storage errors propagate. Never log secrets.
+
+## B-sup — supervisor, deferrals and ticket budget (SQLite v5)
+
+- `supervisor.once(*, timeout=48) -> dict` runs on the main thread under a
+  nonblocking `locks/supervisor.lock`. The real-time alarm allows headroom for
+  SQLite's native busy timeout within a 60-second pass. Timeout raises
+  `TimeoutError`. A concurrent pass returns `busy`. Normal results include
+  `ingested`, `lost`, `orphans`, `errors`, `resume`, `ready`, `deferred`,
+  `notifications`, `reap` and `disk`. The last two are plans only.
+- v5 extends the attempts CHECK and final states with `lost`. Ingest inboxes
+  before checking hc. Recover a missing intent address only from a unique
+  `ah.attempt` match. Only a launched/running attempt with an explicit hc
+  `not_found`, no matching label and no pending inbox report becomes lost.
+  Release holds in the same transaction. Repair missing start and lost end
+  events, including terminal and evidence, without rerecording them.
+  An hc transport error skips reconciliation and L0 detection for this pass.
+- `supervisor_outage` tracks the first observation of a missing, done, error
+  or finished L0. The selector defaults to `role=l0`, grace to 10 minutes.
+  Override `policy.l0_terminal_label` and `policy.l0_grace_minutes` in
+  `$AH_CONFIG_DIR/supervisor.toml`. A healthy observation resets the episode.
+  Reuse one private resume path and one notification key during the episode.
+  Only report paths and selected metadata go into that file.
+- `supervisor.defer(task_id, *, resume_at=None, screen=False) -> dict` accepts
+  exactly one condition. Store one `deferred` row per ticket with reason
+  `resume_at` (timezone required) or `screen_locked`. Queue readers should
+  skip matching `task_id` while `ready_at IS NULL` and all tickets in
+  `retry_stops`. A ready row remains until a new intent or replacement.
+  The supervisor queues a deduplicated parent notice for L0 to retry. It never
+  replays stored commands. Optional v6 `tickets` contribute queue metadata to
+  the resume file. Optional v7 `packages` with deferred screen waits contribute
+  one row per request until the package leaves that state.
+- `retry.note(task, layer) -> dict` and `retry.status(task) -> dict` return
+  `task_id, used, limit, review_rounds, review_rounds_max, exhausted, reason, events`.
+  Each accepted note appends a timestamped `retry_events` row under BEGIN
+  IMMEDIATE. Use the greater of cumulative adjudicated rounds and autofix notes.
+  Either limit stops the ticket. A trigger checks the persisted stop again
+  at intent insertion. One notification key per ticket covers both limits.
+  Supervision repairs stops missing their alert. CLI launch resolves the
+  task from the explicit ID, owning run or name and pins it for validation
+  under dispatch.lock. Dry runs bypass this gate. A quota refusal exposes
+  only a reason in Block A, so the CLI rechecks compatible routes for the
+  earliest known reset without reserving or starting anything.
