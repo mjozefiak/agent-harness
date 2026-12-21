@@ -91,6 +91,14 @@ routine = [{ model = "hy4-flash" }, { model = "gpt-6-luna", effort = "low" }, { 
 [role_routes]
 routine-judge = [{ model = "sonnet", effort = "medium" }]
 
+[bridge]
+linear_cli = "/opt/homebrew/bin/linear"
+gh_cli = "/opt/homebrew/bin/gh"
+linear_team = "LIN"
+default_repo = "lintel"
+repo_labels = { "area:web" = "lintel-web" }
+digest_hours = [9, 17]
+
 # B-pkg: the receiving package (`ah package build`). The app is built from the commits of a block's
 # tickets under `ah lock build`, signed-checked, started once under `ah lock qa` (needs an unlocked
 # screen), then described in card.md. preview_url is the fallback when the source gives none.

@@ -258,7 +258,65 @@ as read. Build slots and the QA lock use the legacy lock files in
 `$AH_STATE_DIR/locks`; the lock file records only the PID, program basename and UTC
 time. The child does not inherit the descriptor.
 
-## 7. Receiving package and the `orchestrate` skill
+## 7. Linear <-> GitHub bridge, queue, decisions and questions (B-bridge)
+
+Configure `[bridge]` in `config/policy.toml` (overridable in `local.toml`):
+`linear_cli`, `gh_cli`, `linear_team`, `default_repo`, `repo_labels` (e.g.
+`"area:web" = "lintel-web"`), and `digest_hours` (`[9, 17]` in `policy.pace_timezone`).
+
+```sh
+ah bridge sync [--dry-run | --apply] [--repo REPO] [--team TEAM] [--json]
+ah bridge ls [--state STATE] [--repo REPO] [--json]
+ah bridge show LIN-124
+ah bridge link LIN-124 --repo lintel --gh 532 [--pr 518]
+ah bridge defer LIN-124 --until 2026-12-22T08:00:00Z --reason "screen locked"
+ah bridge undefer LIN-124
+
+ah queue next [--repo REPO] [--json]
+ah queue ls [--repo REPO] [--all] [--json]
+
+ah decision record LIN-42 --text "Use native sheet" --spec-sha SHA [--head HEAD] [--worktree DIR] [--reply-to COMMENT_ID]
+ah decision qa-head LIN-42 --head HEAD
+ah decision spec-update LIN-42 --spec-sha SHA
+ah decision valid LIN-42 --spec-sha SHA [--head HEAD] [--json]
+ah decision ls [LIN-42] [--json]
+
+ah question ask LIN-42 --text "Show badge?" --recommendation "Hide by default" [--blocking] [--spec-sha SHA]
+ah question digest [--ack] [--scheduled] [--json]
+ah question answer 1 --text "Hide by default" [--spec-sha SHA] [--head HEAD] [--worktree DIR]
+ah question ls [LIN-42] [--all] [--json]
+```
+
+- **Bridge (`ah bridge sync`)**: reads Linear via `linear api` (checks GraphQL `errors` even when
+  the exit status is 0); issues live in Linear and PRs on GitHub, and the GitHub issue/PR links
+  come from Linear attachments. The bridge **never writes to GitHub** and writes to Linear only the
+  decision comment: `--apply` only records local `LIN <-> GH#` links, states and `blocks`
+  dependencies in `state.db`. The default dry-run is read-only (it creates no file in the state
+  directory and runs no migration; the copy of an active database without its `-shm` is read from
+  a temporary copy). The repo of a ticket comes from its link, issue and PR alike; conflicting
+  links (also a PR whose repo changed) skip the ticket and the plan says why. `unlinked` lists
+  tickets with no GitHub issue.
+- **Queue (`ah queue next`)**: orders eligible tickets by active cycle first, then critical path
+  depth and downstream unblocked count, then priority. Skips blocked, waiting-for-decision,
+  deferred, block-parent, `build_ready` and terminal (`accepted`, `canceled`) tickets, and tickets
+  the supervisor holds (a deferral that is not ready yet, an exhausted retry budget).
+- **Decision registry (`ah decision`)**: records a Linear comment (`--reply-to` for replies),
+  persists spec SHA and timestamp in `state.db`, and writes `.ai/decisions/<LIN>.md` in the
+  project worktree (returning its path; committing stays with the orchestrator, and protected
+  checkouts and symlinks are refused before anything is posted). The decision is active only once
+  the file was written. `ah decision spec-update` voids the previous approval (the ticket returns
+  to `spec_waiting`). `ah decision valid` exits 0 only while the spec SHA and QA HEAD match.
+- **Non-blocking questions (`ah question`)**: `ask` marks the ticket `spec_waiting` so the queue
+  moves on immediately. Only `--blocking` questions send macOS notifications (deduplicated, capped
+  at `notify_blocking_per_day = 3`; overflow moves to the digest). `digest` collects open
+  questions with recommendations (2x daily with `--scheduled`). `answer` records the decision via
+  the registry and rejects late answers (spec or QA head differs from the question's, a later
+  decision exists, or the question has no spec SHA) with exit 1 so stale approvals can never be
+  used; a rejected answer changes no decision, spec or QA head. A direct `ah decision record`
+  closes the ticket's open questions of that version. Identical wording for a newer spec is a new
+  question, and so is asking again after a question was closed.
+
+## 8. Receiving package and the `orchestrate` skill
 
 ```sh
 ah package build --block LIN-124 [--dry-run] [--force] --source-file blocks.json
@@ -295,3 +353,78 @@ Settings live in `[pkg]` of `config/policy.toml` (`app_repo`, `app_script`, `loc
 "$HOME/.claude/skills/orchestrate"`.
 
 See [CONTRACTS.md](CONTRACTS.md) for APIs and policies.
+
+## Supervisor and ticket retries (Block B)
+
+Run a single pass manually with `bin/ah supervise --once`. It prints JSON. A second
+pass while the first holds the supervisor lock returns `{"busy": true}`. The command
+ingests reports, matches attempts to terminals, retries notifications and prints
+the reap and disk plans. Cleanup apply remains disabled. No model or agent is
+started by this command.
+
+### Install the five-minute job on macOS
+
+From the checkout that will stay installed, run the following as the owner.
+
+```sh
+bin/ah config validate
+bin/ah-supervisor-install
+```
+
+The installer creates the log directory and writes
+`$AH_STATE_DIR/local.ah-supervisor.plist`. Use `--output PATH` for another
+destination. Inspect the plist, then run the printed `launchctl bootstrap`
+command as the console user to enable it for this login. The generator never
+loads the job. To unload it, run
+`launchctl bootout "gui/$(id -u)/local.ah-supervisor"`. For automatic loading at
+subsequent logins, the owner can select
+`--output "$HOME/Library/LaunchAgents/local.ah-supervisor.plist"` when generating.
+The plist pins the checkout, state directory and any explicit `AH_CONFIG_DIR`.
+It runs every 300 seconds with a system-only PATH. Use the Homebrew Python
+at `/opt/homebrew/bin/python3`. Logs go to `$AH_STATE_DIR/logs/`, normally
+`~/.lintel-agents/logs/`.
+
+The default L0 label matches `ah launch --profile l0`. For an L0 started with
+`--role l0-orchestrator`, use the following override in
+`~/.config/agent-harness/supervisor.toml` (or `$AH_CONFIG_DIR/supervisor.toml`).
+This file has its own schema, separate from `local.toml`.
+
+```toml
+[policy]
+l0_terminal_label = "role=l0-orchestrator"
+l0_grace_minutes = 10
+```
+
+After ten minutes of observed absence, completion or error, the supervisor
+writes `$AH_STATE_DIR/resume/<UTC>.md` and sends one blocking notification
+per outage, subject to the desktop cap. Resume L0 with that file. Check
+`ah state ls --active` and use `ah wait` on existing attempts before launching
+anything. Inspect `lost` attempts and `orphans` against their terminal addresses
+and ledger evidence. A failed hc scan leaves attempt states alone.
+
+### Defer work and record retries
+
+```sh
+ah supervise --defer LIN-42 --resume-at 2026-12-26T08:00:00Z
+ah supervise --defer LIN-43 --screen
+ah retry note LIN-42 --layer rescue
+ah retry status LIN-42
+```
+
+An explicit deferral prints the row and exits 75. A real `ah launch` that cannot
+verify the QA screen or finds all routes denied with a known reset also queues
+the task and keeps its usual refusal exit 1. Continue with other tickets.
+The supervisor checks the clock and reads the screen lock state with `ioreg`.
+Unknown screen state keeps QA waiting. Once ready, it hands the task back to
+the unique live L0 with a `READY` message. L0 rechecks eligibility and retries
+through `ah launch` or `ah package build`. A successful intent clears the task
+from the queue. If L0 is absent the ready work remains in the resume file.
+
+Use the same ticket ID for every run, including `--task-id` on standalone launches.
+Record each consumed retry exactly once with `--layer rescue|client|escalation|autofix`.
+Each note counts toward `policy.retry_budget_per_ticket` (default 3). An autofix
+also counts as a review-to-fix round, limited by `policy.review_rounds_max`
+(default 3). The last note succeeds with `exhausted: true`. Further notes and
+real launches are refused. One alert points to `ah retry status TASK`, which
+shows the layer history and UTC times. Use the existing `[policy]` section of
+`local.toml` to configure the two limits.

@@ -553,8 +553,139 @@ notify.send(kind: str, body: str, dedupe_key: str, blocking: bool) -> bool
 - `packages` table (v7, `CREATE ... IF NOT EXISTS`, independent of v5/v6): `id`, `request`
   (`block:LIN-124` | `pr:lintel#412`), `status` (`deferred|ready|failed`), `reason`, `fingerprint`
   (hash of the tickets' commits; the same fingerprint reuses a `ready` package), `build_sha`, `path`,
-  `created`, `updated`, `detail`. `_MIGRATIONS` carries empty reserved v5 and v6 entries until the
-  other streams are merged.
+  `created`, `updated`, `detail`. v7 follows v5 (B-sup) and v6 (B-bridge) in `_MIGRATIONS`.
 - Package folder: `$AH_STATE_DIR/packages/<label>-<UTC>[-n]/` (`label` is `LIN-124` or `pr-lintel-412`).
   `card.md` is rendered in one pass from `templates/test-card.md`; a placeholder the card does not
   provide is an error. `[pkg]` in `policy.toml` is validated by `config._pkg`.
+
+## B-bridge — Linear <-> GitHub, queue, decisions, non-blocking questions (migration v6)
+
+Migration v6 (`state._MIGRATIONS[5]`) is independent and idempotent (`IF NOT EXISTS`),
+adding `tickets`, `ticket_dependencies`, `decision_records`, `ticket_questions`, and
+`bridge_digest_runs`. Optional `[bridge]` config in `policy.toml` defines `linear_cli`,
+`gh_cli`, `linear_team`, `default_repo`, `repo_labels`, and `digest_hours`.
+
+```python
+linear_bridge.linear_api(query: str, variables: dict | None = None, *, cfg=None) -> dict
+linear_bridge.linear_comment_add(issue_id: str, body: str, *, reply_to: str | None = None, cfg=None) -> dict
+linear_bridge.sync(apply: bool = False, *, repo: str | None = None, team: str | None = None, cfg=None) -> dict
+state.readonly() -> contextmanager yielding a read-only sqlite3 connection, or None without a database
+linear_bridge.get_ticket(ticket_id: str) -> dict | None
+queue.rank(*, repo: str | None = None, now: str | None = None, include_blocks: bool = False) -> dict
+queue.next_ticket(*, repo: str | None = None, now: str | None = None, include_blocks: bool = False) -> dict | None
+decisions.record(ticket_id: str, text: str, spec_sha: str, *, worktree=None, qa_head=None,
+                 question_id=None, reply_to=None, post_linear=True, repo=None, cfg=None) -> dict
+decisions.record_qa_head(ticket_id: str, head: str) -> dict
+decisions.update_spec(ticket_id: str, spec_sha: str, *, repo=None, cfg=None) -> dict
+decisions.validate(ticket_id: str, *, spec_sha: str, head: str | None = None) -> dict
+questions.ask(ticket_id: str, text: str, recommendation: str, *, blocking: bool = False,
+              spec_sha=None, qa_head=None, dedupe_key=None, repo=None, cfg=None) -> dict
+questions.digest(*, ack: bool = False, scheduled: bool = False, now_dt=None, cfg=None) -> dict
+questions.answer(question_id: int, text: str, *, spec_sha=None, head=None, worktree=None,
+                 reply_to=None, post_linear=True, cfg=None) -> dict
+```
+
+- `linear_api` inspects the JSON payload for top-level `errors` even when `linear api` exits 0
+  and raises `BridgeError(ValueError)`. `linear_comment_add` passes `--reply-to` whenever
+  replying to an existing comment.
+- **The bridge makes no GitHub write at all** (owner decision of 2026-12-21: issues live in Linear,
+  pull requests on GitHub). There is no `ah bridge push`, no `ah:linear` marker and no code that
+  calls `gh`; GitHub issue/PR numbers come only from Linear attachments and from local rows. The
+  only write to Linear is the decision comment of `decisions.post_comment` (`linear issue comment
+  add`); `linear_api` is used for the read-only issues query. `gh_cli` stays in the config schema
+  but nothing reads it.
+- `sync` **never writes to GitHub or Linear**. `sync(apply=False)` opens `state.db` through
+  `state.readonly()` (no file created in the state directory, no migration; a missing database is
+  an empty state; a database with a `-wal` but no `-shm`, e.g. a copy of an active one, is read from
+  a private copy in a temporary directory that is removed afterwards) and returns the plan:
+  `actions` (only `link_existing` and `update_state`, both local), `skipped` (ticket + reason) and
+  `unlinked` (tickets with no GitHub issue). `sync(apply=True)`
+  writes only local links, states and `ticket_dependencies`, re-deriving state inside its
+  `BEGIN IMMEDIATE` transaction. States: `idea`, `spec_waiting`, `spec_approved`, `in_progress`,
+  `build_ready`, `accepted`, `fixes`, `canceled`.
+- The repo of a ticket always comes from its link (local row with a GitHub issue or PR number, or
+  Linear attachment), as a `(repo, number)` pair for issues and PRs alike; the label mapping and
+  `default_repo` apply only to tickets that have no link. Two different links, a PR in another repo
+  than the issue or than the stored PR, or a number already owned by another ticket skip the
+  ticket (`link_conflict`, `gh_issue_taken`) and leave its row untouched: a changed repo never
+  carries the stored PR number over.
+- `waiting_decision` is recomputed from facts on every sync: open questions, a pending
+  re-approval after a spec change, or Linear's `Needs decision`. `linear_bridge.reconcile_ticket`
+  applies the same rule inside the transactions of `ask`, `answer`, `record` and `update_spec`.
+- `decisions.record` = `prepare` (validation, worktree, symlink check: before anything is
+  published) -> `post_comment` -> `insert` (one `BEGIN IMMEDIATE` transaction; the
+  `.ai/decisions/<LIN>.md` write is its last step, so a refused write rolls the decision back and
+  it is active only after the file exists). It never commits, supersedes prior active decisions,
+  refuses a decision whose spec SHA or QA head differs from the ticket's current one
+  (`StaleDecision`, checked in `check_fresh` before the Linear comment and again in `insert`, so a
+  refusal makes zero Linear calls), and never clears the ticket's `qa_head`. A direct decision (no
+  question) also closes (`stale`) the ticket's open questions of that version, so answering one of
+  them later is `late_answer_superseded`. `decisions.validate` returns
+  `valid=False` (CLI exit 1) on spec SHA change, new commit after QA (`head != qa_head` or missing
+  `head` when `qa_head` is recorded), canceled ticket, or invalidated/superseded record.
+- `decisions.update_spec` on a real change invalidates the active decision (`spec_sha_changed`),
+  drops the ticket's `qa_head`, closes open questions of the old version as `stale`, and moves the
+  ticket to `spec_waiting` (queue skips it) until a new decision is recorded.
+- `questions.ask` binds the question to the ticket's spec SHA and QA head of that moment (an
+  argument that differs from the ticket's current value is refused). The derived dedupe key
+  contains both, so identical wording for a newer version is a new question. Only an open question
+  deduplicates: asking again after a closed one takes the next free generation of the derived key
+  (`<key>:r2`, ...); an explicit key that belongs to a closed question is refused. It marks the ticket waiting and delegates notifications
+  to `notify.send` (non-blocking -> digest; blocking -> macOS desktop up to
+  `notify_blocking_per_day`, deduped, overflow -> digest).
+- `questions.answer` accepts only when the ticket's current spec SHA and QA head equal those of
+  the question and of the `--spec-sha`/`--head` arguments; otherwise the result is `stale`
+  (`late_answer_spec_changed`, `late_answer_head_changed`, `late_answer_superseded`,
+  `needs_spec`, `ticket_canceled`, `question_closed`; CLI exit 1). `late_answer_superseded` looks at
+  the whole decision history of the ticket since the question was asked (any direct decision, or
+  one on another version, whether active or already superseded), not only at the last active one.
+  A question with no spec SHA is never given one by its answer: `needs_spec`. The check runs in a `BEGIN IMMEDIATE`
+  transaction before publishing and again in the transaction that writes the decision (the Linear
+  comment is posted in between; a comment posted for an answer rejected there is reported in
+  `linear_comment_id`). A rejected answer only closes its question and recomputes the ticket's
+  waiting flag and state; it changes no decision, spec or QA head.
+- `queue.rank` also skips tickets the supervisor holds: a `deferred` row with `ready_at IS NULL`
+  (`supervisor_deferred`) and any ticket in `retry_stops` (`retry_exhausted`), as the B-sup
+  contract asks of queue readers.
+
+## B-sup — supervisor, deferrals and ticket budget (SQLite v5)
+
+- `supervisor.once(*, timeout=48) -> dict` runs on the main thread under a
+  nonblocking `locks/supervisor.lock`. The real-time alarm allows headroom for
+  SQLite's native busy timeout within a 60-second pass. Timeout raises
+  `TimeoutError`. A concurrent pass returns `busy`. Normal results include
+  `ingested`, `lost`, `orphans`, `errors`, `resume`, `ready`, `deferred`,
+  `notifications`, `reap` and `disk`. The last two are plans only.
+- v5 extends the attempts CHECK and final states with `lost`. Ingest inboxes
+  before checking hc. Recover a missing intent address only from a unique
+  `ah.attempt` match. Only a launched/running attempt with an explicit hc
+  `not_found`, no matching label and no pending inbox report becomes lost.
+  Release holds in the same transaction. Repair missing start and lost end
+  events, including terminal and evidence, without rerecording them.
+  An hc transport error skips reconciliation and L0 detection for this pass.
+- `supervisor_outage` tracks the first observation of a missing, done, error
+  or finished L0. The selector defaults to `role=l0`, grace to 10 minutes.
+  Override `policy.l0_terminal_label` and `policy.l0_grace_minutes` in
+  `$AH_CONFIG_DIR/supervisor.toml`. A healthy observation resets the episode.
+  Reuse one private resume path and one notification key during the episode.
+  Only report paths and selected metadata go into that file.
+- `supervisor.defer(task_id, *, resume_at=None, screen=False) -> dict` accepts
+  exactly one condition. Store one `deferred` row per ticket with reason
+  `resume_at` (timezone required) or `screen_locked`. Queue readers should
+  skip matching `task_id` while `ready_at IS NULL` and all tickets in
+  `retry_stops`. A ready row remains until a new intent or replacement.
+  The supervisor queues a deduplicated parent notice for L0 to retry. It never
+  replays stored commands. Optional v6 `tickets` contribute queue metadata to
+  the resume file. Optional v7 `packages` with deferred screen waits contribute
+  one row per request until the package leaves that state.
+- `retry.note(task, layer) -> dict` and `retry.status(task) -> dict` return
+  `task_id, used, limit, review_rounds, review_rounds_max, exhausted, reason, events`.
+  Each accepted note appends a timestamped `retry_events` row under BEGIN
+  IMMEDIATE. Use the greater of cumulative adjudicated rounds and autofix notes.
+  Either limit stops the ticket. A trigger checks the persisted stop again
+  at intent insertion. One notification key per ticket covers both limits.
+  Supervision repairs stops missing their alert. CLI launch resolves the
+  task from the explicit ID, owning run or name and pins it for validation
+  under dispatch.lock. Dry runs bypass this gate. A quota refusal exposes
+  only a reason in Block A, so the CLI rechecks compatible routes for the
+  earliest known reset without reserving or starting anything.

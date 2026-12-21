@@ -53,6 +53,17 @@ Przed włączeniem `--apply` trzeba zamknąć wszystkie punkty 1–6 poniżej.
 - **Codex write dirs: swap between check and use (r-int6 #2).** A directory in `reports_root` replaced by a symlink after the check and before the client starts can redirect `--add-dir`. Outside the threat model for Block A: a sandboxed Codex agent has write access only inside `reports/<date>` and its own `inbox/<id>`, not to their parents, so it cannot perform the swap; unsandboxed clients are not bounded by this check at all. Block B: create and hold the directories via `openat`/`O_NOFOLLOW` descriptors, or give each attempt a private report dir created under a root-owned-by-harness parent; add race regression tests.
 - **First start with `reports_root` under the state dir and no `reports/` yet** refuses before `mkdir` (r-int6 follow-up). Workaround: `mkdir ~/.lintel-agents/reports` once at install.
 
+## B-bridge (review PR #5, round 1)
+
+- **Tracker moved to Linear** (decision of 2026-12-21, round 2): `ah bridge push`, the `ah:linear`
+  marker and every GitHub read of the bridge were removed; `ah bridge sync` only reads Linear and
+  writes the local `state.db`. Any future GitHub write (issue edit/close) needs its own design.
+  The `gh_cli` key of `[bridge]` is now unused and can be dropped from the config schema.
+- A comment posted to Linear for an answer that is rejected in the final transaction (the spec or QA
+  head moved while publishing) stays in Linear; the CLI reports its id but nothing retracts it.
+- Retry after a refused decision file *after* a posted comment (not the symlink case, which is checked
+  first) posts a second comment.
+
 ## B-pkg (paczka odbiorcza, skill orchestrate)
 
 10. **Źródło ticketów z mostu.** `ah package build` czyta tickety przez `PackageSource`; do czasu scalenia B-bridge
@@ -60,9 +71,8 @@ Przed włączeniem `--apply` trzeba zamknąć wszystkie punkty 1–6 poniżej.
     (PR, SHA scalenia, opis PR, katalog artefaktów QA, adres podglądu) i domyślne źródło w `qa_package._source`.
 11. **Nadzorca ponawia odroczone paczki.** Kontrakt: kod 75, `deferred_requests()`, `resume_when`
     (`docs/CONTRACTS.md`, B-pkg). Do spięcia z kolejką `deferred` B-sup przy scalaniu (mapowanie powodów).
-12. **Numery migracji.** `state._MIGRATIONS` ma puste wpisy v5 i v6 jako zarezerwowane; przy scalaniu zastąpić
-    migracjami B-sup i B-bridge (konflikt w jednej linii). Baza dewelopera, która była już na v7 z pustymi v5/v6,
-    nie wykona później ich prawdziwych migracji: w razie potrzeby przenieść wersję ręcznie.
+12. **Numery migracji.** Rozwiązane przy scalaniu (2026-12-21): v5 = B-sup, v6 = B-bridge, v7 = B-pkg;
+    `tests/test_migration_order.py` pilnuje kolejności.
 13. **Nieweryfikowane na żywo** (nie budowałem ani nie uruchamiałem aplikacji): kod wyjścia `Lintel-QA --qa
     --qa-quit-after N` (0 przy czystym zamknięciu), współdziałanie `--qa-data-root` z `--qa-persistent-settings`
     w `launch.command`, ścieżka `DIST_DIR`/`dist/Lintel-QA.app` przy `CONFIGURATION=debug`. Wyłącznik: `pkg.smoke = false`.
