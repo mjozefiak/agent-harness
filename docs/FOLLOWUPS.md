@@ -98,8 +98,28 @@ Przed włączeniem `--apply` trzeba zamknąć wszystkie punkty 1–6 poniżej.
     `ah` powinien wykonywać to minimalne wywołanie sam (z limitem częstotliwości) zamiast czekać na człowieka.
 21. **Próba trwająca przez reset tygodnia.** Koszt próby, która zaczęła się przed resetem week i trwała po nim,
     nie liczy się do tempa nowego dnia (blocker 2 z `r-c-harness-2`): baseline nowego tygodnia ustawia dopiero
-    pierwszy świeży odczyt. Ograniczone do jednej próby na okno; limit 95% nadal działa.
+    pierwszy świeży odczyt. Dotyczy każdej próby, której koszt trafił do pierwszego świeżego odczytu
+    (`r-c-harness-3`: dwie równoległe rezerwacje przed resetem przeszły obie); limit 95% nadal działa.
 22. **Niedoszacowanie rezerwacji w otwartym oknie przy granicy.** Start po zwolnieniu rezerwacji, której
-    faktyczne zużycie przekroczyło szacunek, może przejść z sumą powyżej 95% (przykład z `r-c-harness-2`:
-    week 89,5%, zwolnione 2 pkt przy faktycznych 4 → 95,5%). Ograniczenie przyjętego szacowania, obecne
-    także przed rundą 2. Ustalić wymagany zapas albo świeży pomiar przy granicy.
+    faktyczne zużycie przekroczyło szacunek, odpada już po zasadzie „fail closed” (stary odczyt po zwolnieniu
+    jest odrzucany). Ryzyko niedoszacowania zostaje dla aktywnych rezerwacji przy granicy 95%.
+    Ustalić wymagany zapas albo świeży pomiar przy granicy.
+
+## PR #7, runda 3 (scalone z tymi pozycjami; wyścig sprzed PR, obecny już w `c8203f5`)
+
+23. **Reset w trakcie `budget.check` (priorytet: wysoki).** `ah/budget.py` bierze `now_dt` przed transakcjami,
+    skanem rolloutów i estymacją, a reset sprawdza tym samym czasem. Gdy reset wypada w tych ~150 ms, start
+    dostaje zgodę na starym rolloucie, a `pace_snapshots` zapisuje wygasły tydzień (`r-c-harness-3`, bloker 1,
+    odtworzenie przez CLI). Tak samo między decyzją a `record_intent` w `launch` (np. opóźnienie w `trust.prepare`).
+    Naprawa: w produkcji odczytać czas ponownie po ostatnim odczycie danych i blokadach; sprawdzać ważność próbki
+    pod blokadą zapisu snapshotu i w transakcji zapisu intencji, przerywać z instrukcją odświeżenia; testy
+    z przesunięciem zegara (brak snapshotu, brak intencji, brak `hc run`).
+24. **`pace.snapshot` ufa `meta.stale_reset`.** Bezpośrednie `pace.snapshot(..., codex.read(), ...)` po resecie
+    zapisze wygasły tydzień; obecni wywołujący idą przez `effective_meter`. Współdzielić warunek czasowy.
+25. **Martwe `limited_window`** w `ah/meters/codex.py:125–130` (jest w publicznym JSON — sprawdzić zgodność przed usunięciem).
+26. **Dokumentacja budżetu.** `docs/CONTRACTS.md:134–140,300–302` — drugi, niepełny opis szacowania (tylko domyślne
+    dostawcy; historia wymaga ≥3 przyrostów na okno). `docs/USAGE.md:94–105`, `skills/orchestrate/SKILL.md:121–125`
+    sugerują `resume_at` przy każdej odmowie — po resecie Codexa jest puste.
+27. **Ułamki sekund w resecie.** `ah/meters/codex.py:34`, `ah/meters/common.py:40–45,76–78` obcinają ułamki;
+    przy resecie 10:00:00,800 i odczycie 10:00:00,100 reset staje się 10:00:00 i odczyt nie jest „sprzed resetu”.
+    Sprawdzić, czy prawdziwy Codex wysyła ułamkowe terminy.
