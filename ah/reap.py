@@ -9,7 +9,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import config, locks, paths, state
+from . import config, locks, paths, state, worktree
 from .wait import HcError, Terminals, hc, is_address
 
 _WORKTREE = "remove-worktree"
@@ -181,9 +181,9 @@ def _tree_checks(row, repos, view):
         raise Unsafe("no remote upstream")
     if _git(path, "rev-list", "--max-count=1", "@{u}..HEAD").stdout:
         raise Unsafe("worktree has unpushed commits")
-    _submodules(path)  # clean and fully pushed, or the worktree stays
     reason = _eligible(row, path, checkout, branch, settings)
-    return path, checkout, reason
+    children = _submodules(path, checkout)
+    return path, checkout, reason, children
 
 
 def _terminal_reason(row, grace):
@@ -237,7 +237,7 @@ def plan() -> list[dict]:
     for row in trees:
         item = dict(action=_WORKTREE, path=row["path"], run_id=row["run_id"])
         try:
-            _, _, reason = _tree_checks(row, cfg["repos"], view)
+            _, _, reason, _ = _tree_checks(row, cfg["repos"], view)
             item.update(safe=True, reason=reason)
         except (OSError, ValueError, RuntimeError) as exc:
             item.update(safe=False, reason=str(exc))
@@ -271,8 +271,44 @@ def _close(item, grace):
     return reason
 
 
-def _submodules(path):
-    """Initialized submodule checkouts. Each must be clean and fully pushed, else leave the worktree."""
+def _check_refs(path, *prefix):
+    """Include detached HEAD, local tags and all other refs, even without a checkout."""
+    def git(*args, **kwargs):
+        result = _git(path, *prefix, *args, **kwargs)
+        if result.stderr:
+            raise Unsafe("cannot verify submodule references")
+        return result
+
+    if (not git("remote").stdout.strip()
+            or git("rev-list", "--max-count=1", "HEAD", "--all", "--not", "--remotes").stdout
+            or git("rev-parse", "--verify", "--quiet", "refs/stash", allowed=(0, 1)).returncode == 0):
+        raise Unsafe("submodule has unpushed commits or a stash")
+
+
+def _check_module_store(root):
+    # Module names may contain slashes. Descend through namespace directories and
+    # each repository's own modules/ directory, never through its object database.
+    if not os.path.lexists(root):
+        return
+    if root.is_symlink() or not root.is_dir() or root.is_mount():
+        raise Unsafe("unverified submodule storage")
+    for entry in root.iterdir():
+        if entry.is_symlink() or not entry.is_dir() or entry.is_mount():
+            raise Unsafe("unknown data in submodule storage")
+        if not os.path.lexists(entry / "HEAD"):
+            if not any(entry.iterdir()):
+                raise Unsafe("incomplete submodule repository")
+            _check_module_store(entry)
+            continue
+        if not all((entry / name).is_dir() and not (entry / name).is_symlink()
+                   for name in ("objects", "refs")) or (entry / "HEAD").is_symlink():
+            raise Unsafe("invalid submodule repository")
+        # core.worktree can point to a missing directory after deinit.
+        _check_refs(entry, "--git-dir=.", "--work-tree=.")
+        _check_module_store(entry / "modules")
+
+
+def _check_checkouts(path):
     markers = []
     for line in _git(path, "ls-files", "--stage", "-z").stdout.split("\0"):
         if not line.startswith("160000 "):
@@ -281,17 +317,27 @@ def _submodules(path):
         child = path / name
         if not name or not child.is_relative_to(path) or child != child.resolve() or child == path:
             raise Unsafe("submodule path escapes worktree")
-        if (child / ".git").exists():
-            if child.is_mount() or _git(child, *_STATUS, "--ignored=matching").stdout:
+        if os.path.lexists(child / ".git"):
+            if (child.is_mount() or (child / ".git").is_symlink()
+                    or _git(child, *_STATUS, "--ignored=matching").stdout):
                 raise Unsafe("submodule contains local content")
-            # Everything reachable locally must already exist on a remote: the
-            # data is destroyed with the checkout and never archived.
-            if (not _git(child, "remote").stdout.strip()
-                    or _git(child, "rev-list", "--max-count=1", "HEAD", "--branches", "--not", "--remotes").stdout
-                    or _git(child, "rev-parse", "--verify", "--quiet", "refs/stash", allowed=(0, 1)).returncode == 0):
-                raise Unsafe("submodule has unpushed commits or a stash")
+            _check_refs(child)
+            _check_checkouts(child)
             markers.append(child)
+        elif child.exists() and any(child.iterdir()):
+            raise Unsafe("unverified content in deinitialized submodule")
     return markers
+
+
+def _submodules(path, checkout):
+    git_dir = Path(_git(path, "rev-parse", "--absolute-git-dir").stdout.strip())
+    common_dir = Path(_git(checkout, "rev-parse", "--path-format=absolute",
+                           "--git-common-dir").stdout.strip())
+    if (not git_dir.is_absolute() or git_dir.resolve() != git_dir
+            or git_dir.parent != common_dir.resolve() / "worktrees"):
+        raise Unsafe("cannot verify worktree Git metadata")
+    _check_module_store(git_dir / "modules")
+    return git_dir, _check_checkouts(path)
 
 
 def _worktree_local_submodule_config(path, git_dir):
@@ -302,26 +348,15 @@ def _worktree_local_submodule_config(path, git_dir):
     return bool(origins) and origins <= {f"file:{git_dir / 'config.worktree'}"}
 
 
-def _clear_submodules(path, checkout, children):
+def _clear_submodules(path, git_dir, children):
     """Remove the submodule checkouts and repositories that block `git worktree remove`.
 
     A submodule that is clean and fully pushed loses nothing: the remote keeps it.
     Nothing is archived. `deinit` is used only when it cannot edit the config shared
     with the protected checkout; otherwise the checkouts are deleted in place.
     """
-    git_dir = Path(_git(path, "rev-parse", "--absolute-git-dir").stdout.strip())
-    common_dir = Path(_git(checkout, "rev-parse", "--path-format=absolute",
-                           "--git-common-dir").stdout.strip())
-    if not git_dir.is_absolute() or git_dir.resolve().parent != common_dir.resolve() / "worktrees":
-        raise Unsafe("cannot verify worktree Git metadata")
     modules = git_dir / "modules"
-    if not children and not os.path.lexists(modules):
-        return
-    if not children:
-        raise Unsafe("submodule repositories without a verified checkout")
-    if git_dir.resolve() != git_dir or modules.is_symlink():
-        raise Unsafe("worktree Git metadata is symlinked")
-    if _worktree_local_submodule_config(path, git_dir) and all((c / ".git").is_file() for c in children):
+    if children and _worktree_local_submodule_config(path, git_dir) and all((c / ".git").is_file() for c in children):
         _git(path, "submodule", "deinit", "--all", mutating=True)
     else:
         for child in children:
@@ -333,16 +368,18 @@ def _clear_submodules(path, checkout, children):
         shutil.rmtree(modules)
 
 
-def _remove(item, repos):
+def _remove(item, repos, view, final):
     rows = owned_worktrees(item["path"], item["run_id"])
     if len(rows) != 1:
         raise Unsafe("worktree ownership changed")
     row = rows[0]
-    view = Terminals()
-    path, checkout, reason = _tree_checks(row, repos, view)
-    children = _submodules(path)
-    _clear_submodules(path, checkout, children)
-    _, _, reason = _tree_checks(row, repos, Terminals())
+    path, checkout, reason, (git_dir, children) = _tree_checks(row, repos, view)
+    _no_pending_attempt(path)
+    _inactive(path, final)
+    _clear_submodules(path, git_dir, children)
+    if _git(path, *_STATUS).stdout:
+        raise Unsafe("worktree changed during cleanup")
+    _no_pending_attempt(path)
     _git(checkout, "worktree", "remove", "--", str(path), mutating=True)
     with state.transaction() as db:
         db.execute("""UPDATE worktrees SET removed=?
@@ -355,6 +392,7 @@ def apply(plan: list[dict]) -> list[dict]:
     cfg = config.load()
     results = []
     with locks.state_lock("cleanup"):
+        view, final = Terminals(), Terminals()
         for item in plan:
             result = dict(item, result="skipped")
             try:
@@ -362,7 +400,8 @@ def apply(plan: list[dict]) -> list[dict]:
                     if item["action"] == _TERMINAL:
                         reason = _close(item, cfg["policy"]["reported_terminal_grace_seconds"])
                     elif item["action"] == _WORKTREE:
-                        reason = _remove(item, cfg["repos"])
+                        with worktree.dispatch_lock():
+                            reason = _remove(item, cfg["repos"], view, final)
                     else:
                         raise Unsafe("unknown cleanup action")
                     result.update(result="applied", reason=reason)

@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import shutil
@@ -39,6 +40,7 @@ class ReapFixture(HcTest):
         self.real_run = subprocess.run
         self.shared_config_origin = None
         self.unpushed_submodule = ""
+        self.local_refs = {}
         self.external = self.enterContext(patch("ah.reap.subprocess.run", side_effect=self.git))
 
     def worktree(self, name):
@@ -62,6 +64,8 @@ class ReapFixture(HcTest):
         self.assertEqual(command[:3], ["git", "--no-optional-locks", "-C"])
         args = tuple(command[4:])
         code = 0
+        if args[:2] == ("--git-dir=.", "--work-tree=."):
+            args = args[2:]
         if args == ("worktree", "list", "--porcelain", "-z"):
             stdout = f"worktree {self.checkout}\0branch refs/heads/main\0\0"
             stdout += "".join(f"worktree {path}\0branch refs/heads/{name}\0\0"
@@ -71,8 +75,9 @@ class ReapFixture(HcTest):
         elif args == ("rev-parse", "--symbolic-full-name", "@{u}"):
             stdout = self.upstream
             code = 0 if self.upstream else 128
-        elif args[0] == "rev-list" and "--branches" in args:
-            stdout = self.unpushed_submodule
+        elif args[0] == "rev-list" and "--all" in args:
+            self.assertEqual(args[2:], ("HEAD", "--all", "--not", "--remotes"))
+            stdout = self.local_refs.get(command[3], self.unpushed_submodule)
         elif args[0] == "rev-list":
             stdout = self.unpushed
         elif args == ("remote",):
@@ -80,7 +85,7 @@ class ReapFixture(HcTest):
         elif args == ("rev-parse", "--verify", "--quiet", "refs/stash"):
             stdout, code = "", 1
         elif args == ("ls-files", "--stage", "-z"):
-            stdout = self.submodule
+            stdout = self.submodule if command[3] == str(self.path) else ""
         elif args == ("ls-files", "-z", "--", ".build"):
             stdout = self.tracked_cache
         elif args == ("rev-parse", "--absolute-git-dir"):
@@ -105,7 +110,9 @@ class ReapFixture(HcTest):
                 else (self.checkout / ".git" / "config")
             stdout = f"file:{origin}\tsubmodule.child.url\n"
         elif args[:2] == ("worktree", "remove"):
-            self.assertEqual(args, ("worktree", "remove", "--", str(self.path)))
+            self.assertIn(args[-1], [str(path) for path in self.registrations])
+            with (self.root / "dispatch.lock").open("a") as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertFalse((self.git_dir / "modules").exists())
             self.assertFalse(any((self.path / "child" / n).exists() for n in (".git", "Sources")))
             stdout = ""
@@ -217,6 +224,41 @@ class ReapTests(ReapFixture):
         with patch.object(reap.Terminals, "detail", vanishing):
             self.assertTrue(reap.plan()[0]["safe"])
 
+    def module_repo(self, path):
+        (path / "objects").mkdir(parents=True)
+        (path / "refs").mkdir()
+        (path / "HEAD").write_text("ref: refs/heads/main")
+        return path
+
+    def test_apply_shares_hc_details_per_phase(self):
+        self.worktree("other")
+        for i in range(3):
+            self.hc.add(f"t{i}", cwd=str(self.root))
+        plan = reap.plan()
+        before = len(self.hc.called("get"))
+        self.assertEqual([r["result"] for r in reap.apply(plan)], ["applied", "applied"])
+        self.assertEqual(len(self.hc.called("get")) - before, 6)
+
+    def test_deinitialized_and_nested_local_refs_prevent_any_deletion(self):
+        child, modules = self.make_submodule()
+        other = self.module_repo(modules / "libs" / "other")
+        nested = self.module_repo(other / "modules" / "nested")
+        plan = reap.plan()
+        self.assertTrue(plan[0]["safe"])
+        for repo in (other, nested):
+            self.local_refs = {str(repo): "unpublished-tag-tip"}
+            self.assertIn("unpushed", reap.plan()[0]["reason"])
+            self.assertEqual(reap.apply(plan)[0]["result"], "skipped")
+            self.assertTrue((child / "Sources").exists())
+            self.assertTrue(nested.exists())
+            self.assertFalse(self.deinit_ran)
+
+    def test_unknown_module_store_content_stops_cleanup(self):
+        child, modules = self.make_submodule()
+        (modules / "unknown").touch()
+        self.assertFalse(reap.plan()[0]["safe"])
+        self.assertTrue(child.exists())
+
     def make_submodule(self):
         self.submodule = "160000 1234 0\tchild\0"
         child = self.path / "child"
@@ -225,7 +267,7 @@ class ReapTests(ReapFixture):
         (child / "Sources").mkdir()
         modules = self.git_dir / "modules"
         modules.mkdir()
-        (modules / "retained").touch()
+        self.module_repo(modules / "child")
         return child, modules
 
     def test_submodule_with_worktree_local_config_is_deinited_not_archived(self):
