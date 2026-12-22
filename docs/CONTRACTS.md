@@ -452,7 +452,7 @@ submitted status in the ledger end event. Map it to state as follows.
 
 ```python
 done.report(attempt_id: str, status: str, report_path: Path) -> None
-done.adjudicate(attempt_id: str, outcome: str, *, review_rounds: int | None = None) -> None
+done.adjudicate(attempt_id: str, outcome: str) -> None
 # CLI: `ah verdict ATTEMPT_ID OUTCOME`. A launched agent is refused, except an l0 attempt grading one it started.
 # Refused until the end event is in the ledger. Rounds are counted by `ah retry note`, not here.
 wait.wait(target: list[str] | str, mode: Literal["any", "all"],
