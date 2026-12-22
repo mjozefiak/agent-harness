@@ -1,5 +1,6 @@
 """Record a report durably before attempting to notify its parent."""
 import os
+import shlex
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -134,12 +135,22 @@ def _handle(args):
 
 
 def _verdict(args):
-    # The author of the work never grades it: launched agents carry AH_ATTEMPT_ID.
-    if os.environ.get("AH_ATTEMPT_ID") or os.environ.get("AH_SANDBOXED") == "1":
+    """Only the orchestrator grades: the owner's shell, or a launched L0 for attempts it started."""
+    row = _lookup(args.attempt)
+    caller = os.environ.get("AH_ATTEMPT_ID")
+    if os.environ.get("AH_SANDBOXED") == "1":
         raise ValueError("a verdict is recorded by the orchestrator, not by an agent")
-    if args.rounds is not None and args.rounds < 0:
-        raise ValueError("--rounds must be 0 or more")
-    adjudicate(args.attempt, args.outcome, review_rounds=args.rounds)
+    if caller:
+        me = state.find_attempt(caller)
+        if (me is None or me["profile"] != "l0" or me["attempt_id"] == row["attempt_id"]
+                or not me["terminal"] or me["terminal"] != row["parent_terminal"]):
+            raise ValueError("a verdict is recorded by the orchestrator, not by an agent")
+    if row["status"] == "reported" and _event("end", _event_fields(row)) is None:
+        # A final status would stop `ah done` from repairing the interrupted ledger write.
+        raise ValueError("the report is missing from the ledger; repeat it first: "
+                         f"ah done {row['attempt_id']} --status {row['outcome'] or 'completed'} "
+                         f"--report {shlex.quote(row['report_path'] or 'PATH')}")
+    adjudicate(args.attempt, args.outcome)
     return 0
 
 
@@ -147,7 +158,6 @@ def register(subparsers):
     verdict = subparsers.add_parser("verdict", help="record the orchestrator's verdict on a reported attempt")
     verdict.add_argument("attempt", metavar="ATTEMPT_ID")
     verdict.add_argument("outcome", choices=("accepted", "rejected", "escalated"))
-    verdict.add_argument("--rounds", type=int, help="review-to-fix rounds this attempt needed")
     verdict.set_defaults(func=_verdict)
     parser = subparsers.add_parser("done", help="record an attempt report")
     parser.add_argument("attempt", metavar="ATTEMPT_ID_OR_NAME", nargs="?")

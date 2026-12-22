@@ -126,8 +126,9 @@ na słowa i `ah wait` dostaje jeden argument („unknown attempt”).
   Gdy jeden provider jest pod ścianą, przerzuć pracę na innego i odnotuj to. Błąd limitu nie jest powodem do ponowienia.
 - Claude: agenci do 85% okna 5 h i tygodnia (rezerwa 15% dla właściciela). Go: miesiąc jest najciaśniejszy i resetuje się
   26. dnia; zadania wsadowe omijają godziny ×2. Codex zwykle ma zapas tygodnia. Cel: dojść blisko limitu bez jego przekroczenia.
-- Routing (`config/policy.toml`): L0 i spec Opus 5.6 high; aplikacja Swift: Go DeepSeek, potem Gemini, potem Sonnet;
+- Routing (`config/policy.toml`): L0 i spec Opus 5.6 high; aplikacja Swift: Go DeepSeek, potem Gemini, Go GLM i Sonnet;
   web i skrypty: Codex; review Opus 5.6 high (+ Codex Astra dla `risk-high`); QA aplikacji Sonnet 5.6 z blokadą QA.
+  Powrót do 5.5 dla jednego startu: pełne ID i jawne `--effort high` (bez niego effort się nie ustawi).
   Claude przez `agy` nie istnieje, Gemini tylko przez `agy`. Fable tylko po potwierdzeniu właściciela.
 - Dopłaty (extra usage, kredyty, saldo) są zablokowane przez `ah`; nie próbuj tego obchodzić ani wyłączać blokad.
 
@@ -158,7 +159,8 @@ na słowa i `ah wait` dostaje jeden argument („unknown attempt”).
 
 1. Po powrocie `ah wait`: przeczytaj raport z dysku, nie z ekranu. Sprawdź twierdzenia w kodzie i `git diff`
    (ustalenia Codexa też), zanim na nich zadziałasz. Gdy Codex i Claude różnią się w istotnym punkcie, powiedz o tym właścicielowi.
-   Potem zapisz ocenę: `ah verdict PRÓBA accepted|rejected|escalated --rounds N` (N to rundy review → fix tej próby).
+   Potem zapisz ocenę: `ah verdict PRÓBA accepted|rejected|escalated`.
+   Rundy review zapisujesz osobno przez `ah retry note`.
    Bez ocen nie wiemy, który model i poziom effort naprawdę się opłaca. Autora oceniasz po ostatnim review, recenzenta po
    sprawdzeniu jego ustaleń w kodzie.
 2. Codex: `ah commit ATTEMPT -m "..." [--push]`. Pozostali commitują i pushują sami na swojej gałęzi, nigdy na `main`.
@@ -197,7 +199,7 @@ Digest pytań: `ah question digest`; kolejka powiadomień: `ah notify digest [--
 | Co | Polecenie |
 |---|---|
 | Stan prób, ledger | `ah state ls [--active]`, `ah state show ID`, `ah ledger tail -n 10`, `ah ledger stats --since DATA [--by-effort]` |
-| Ocena pracy agenta | `ah verdict PRÓBA accepted\|rejected\|escalated [--rounds N]` |
+| Ocena pracy agenta | `ah verdict PRÓBA accepted\|rejected\|escalated` |
 | Limity i dopłaty | `ah usage [--fresh]`, `ah budget check --profile P [--model M]`, `ah account NAME status` |
 | Worktree | `ah worktree new REPO GAŁĄŹ --base origin/main` |
 | Start agenta | `ah launch --role R --name N --brief PLIK --cwd WORKTREE [--model M --effort E --dry-run]` |

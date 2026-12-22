@@ -94,6 +94,11 @@ class LedgerTests(IsolatedTest):
         self.assertEqual({(r["model"], r["effort"]) for r in ledger.stats(by_effort=True)},
                          {("claude-opus-5-5", "high"), ("claude-sonnet-5-5", "high"), ("claude-opus-5-6", "medium")})
 
+    def test_effort_comes_from_a_v1_model_suffix(self):
+        paths.ledger().write_text("".join(json.dumps({"model": m}) + "\n" for m in
+                                          ("gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon")))
+        self.assertEqual([r["effort"] for r in ledger.stats(by_effort=True)], ["?", "high", "medium"])
+
     def test_local_alias_and_snapshot(self):
         self.local_toml.write_text('[aliases]\ncustom="claude-haiku-5-5"\n')
         paths.ledger().write_text('{"model":"custom"}\n{"model":"haiku"}\n')

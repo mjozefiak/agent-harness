@@ -82,22 +82,48 @@ class DoneTests(HcTest):
         with self.assertRaises(ValueError):
             done.adjudicate(identifier, "rejected")
 
-    def test_verdict_cli_is_for_the_orchestrator_and_needs_a_report(self):
-        identifier = attempt(self.root, parent_terminal=None)
+    def verdict(self, identifier, **env):
         with patch.dict(os.environ), patch("sys.stderr", new_callable=io.StringIO) as err:
-            os.environ.pop("AH_ATTEMPT_ID", None)
-            os.environ.pop("AH_SANDBOXED", None)
-            self.assertEqual(cli.main(["verdict", identifier, "accepted"]), 1)  # still running
-            done.report(identifier, "completed", self.report)
-            for key, value in (("AH_ATTEMPT_ID", identifier), ("AH_SANDBOXED", "1")):
-                with patch.dict(os.environ, {key: value}):
-                    self.assertEqual(cli.main(["verdict", identifier, "accepted"]), 1)
-                self.assertIn("orchestrator", err.getvalue())
-            self.assertEqual(cli.main(["verdict", identifier, "accepted", "--rounds", "-1"]), 1)
-            self.assertEqual(state.find_attempt(identifier)["status"], "reported")
-            self.assertEqual(cli.main(["verdict", identifier, "accepted", "--rounds", "2"]), 0)
-        self.assertEqual(state.find_attempt(identifier)["review_rounds"], 2)
-        self.assertEqual(ledger.stats()[0]["outcomes"], {"accepted": 1})
+            for key in ("AH_ATTEMPT_ID", "AH_SANDBOXED"):
+                os.environ.pop(key, None)
+            os.environ.update(env)
+            return cli.main(["verdict", identifier, "accepted"]), err.getvalue()
+
+    def test_verdict_belongs_to_the_shell_or_the_l0_that_started_the_attempt(self):
+        def l0(terminal):
+            value = state.record_intent(task_id="L0", repo="lintel", name=uuid4().hex, role="l0-orchestrator",
+                                        profile="l0", provider="go", account="go", client="opencode",
+                                        model="glm-5.3", cwd=str(self.root), run_id=None,
+                                        parent_terminal=None, reservation=[])
+            state.mark_launched(value, terminal)
+            return value
+        boss, other = l0("t10"), l0("t11")
+        worker = attempt(self.root, parent_terminal="t10", terminal="t12")
+        sibling = attempt(self.root, parent_terminal="t10", terminal="t13")
+        nested = attempt(self.root, parent_terminal="t12", terminal="t14")
+        self.assertEqual(self.verdict(worker)[0], 1)  # still running
+        for value in (worker, nested):
+            done.report(value, "completed", self.report)
+        for env in ({"AH_ATTEMPT_ID": worker}, {"AH_ATTEMPT_ID": sibling}, {"AH_ATTEMPT_ID": other},
+                    {"AH_ATTEMPT_ID": "unknown"}, {"AH_ATTEMPT_ID": boss, "AH_SANDBOXED": "1"}):
+            code, err = self.verdict(worker, **env)
+            self.assertEqual((code, "orchestrator" in err), (1, True), env)
+        self.assertEqual(self.verdict(nested, AH_ATTEMPT_ID=worker)[0], 1)
+        self.assertEqual(state.find_attempt(worker)["status"], "reported")
+        self.assertEqual(self.verdict(worker, AH_ATTEMPT_ID=boss)[0], 0)
+        self.assertEqual(self.verdict(nested)[0], 0)
+
+    def test_verdict_waits_for_an_interrupted_report(self):
+        identifier = attempt(self.root, parent_terminal=None)
+        with patch("ah.done.ledger.append", side_effect=OSError("write failed")):
+            with self.assertRaises(OSError):
+                done.report(identifier, "completed", self.report)
+        code, err = self.verdict(identifier)
+        self.assertEqual((code, "ah done" in err), (1, True))
+        done.report(identifier, "completed", self.report)
+        self.assertEqual(self.verdict(identifier)[0], 0)
+        row, = ledger.stats()
+        self.assertEqual((row["timed"], row["outcomes"]), (1, {"accepted": 1}))
 
     def test_meter_is_read_fresh_for_the_attempts_account_only_and_only_its_terminal_is_removed(self):
         identifier = attempt(self.root, parent_terminal=None, terminal="t3", account="codex-plus",

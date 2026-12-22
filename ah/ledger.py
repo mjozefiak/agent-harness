@@ -136,13 +136,13 @@ def stats(since: str | None = None, *, by_effort: bool = False) -> list[dict]:
         model = _label(start, "model")
         if start.get("v", 1) == 1:
             model = _V1_ALIASES.get(model, model)
-        model, _ = models.resolve(cfg, model)
+        model, suffix = models.resolve(cfg, model)
         provider = _label(start, "provider")
         if provider in cfg["accounts"]:
             provider = cfg["accounts"][provider]["provider"]
         key = _label(start, "role"), provider, model
         if by_effort:
-            key += (_label(start, "effort"),)
+            key += (_label({"effort": start.get("effort") or suffix}, "effort"),)
         row = groups.setdefault(key, dict(role=key[0], provider=provider, model=key[2],
                                 starts=0, timed=0, seconds=0.0, outcomes=Counter()))
         if by_effort:

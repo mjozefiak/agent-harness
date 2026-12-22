@@ -62,7 +62,7 @@ ah config validate
 ah state init | ls [--active] | show ATTEMPT_ID_OR_NAME
 ah ledger tail -n 10
 ah ledger stats --since 2026-12-01 [--by-effort]
-ah verdict ATTEMPT_ID accepted|rejected|escalated [--rounds N]   # orchestrator only, after checking the work
+ah verdict ATTEMPT_ID accepted|rejected|escalated   # orchestrator only, after checking the work
 ```
 
 A name selects its active attempt, else the newest match. Names stay reserved while
