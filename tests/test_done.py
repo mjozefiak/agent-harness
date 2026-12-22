@@ -82,6 +82,23 @@ class DoneTests(HcTest):
         with self.assertRaises(ValueError):
             done.adjudicate(identifier, "rejected")
 
+    def test_verdict_cli_is_for_the_orchestrator_and_needs_a_report(self):
+        identifier = attempt(self.root, parent_terminal=None)
+        with patch.dict(os.environ), patch("sys.stderr", new_callable=io.StringIO) as err:
+            os.environ.pop("AH_ATTEMPT_ID", None)
+            os.environ.pop("AH_SANDBOXED", None)
+            self.assertEqual(cli.main(["verdict", identifier, "accepted"]), 1)  # still running
+            done.report(identifier, "completed", self.report)
+            for key, value in (("AH_ATTEMPT_ID", identifier), ("AH_SANDBOXED", "1")):
+                with patch.dict(os.environ, {key: value}):
+                    self.assertEqual(cli.main(["verdict", identifier, "accepted"]), 1)
+                self.assertIn("orchestrator", err.getvalue())
+            self.assertEqual(cli.main(["verdict", identifier, "accepted", "--rounds", "-1"]), 1)
+            self.assertEqual(state.find_attempt(identifier)["status"], "reported")
+            self.assertEqual(cli.main(["verdict", identifier, "accepted", "--rounds", "2"]), 0)
+        self.assertEqual(state.find_attempt(identifier)["review_rounds"], 2)
+        self.assertEqual(ledger.stats()[0]["outcomes"], {"accepted": 1})
+
     def test_meter_is_read_fresh_for_the_attempts_account_only_and_only_its_terminal_is_removed(self):
         identifier = attempt(self.root, parent_terminal=None, terminal="t3", account="codex-plus",
                              client="codex")

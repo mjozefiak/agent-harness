@@ -452,6 +452,7 @@ submitted status in the ledger end event. Map it to state as follows.
 ```python
 done.report(attempt_id: str, status: str, report_path: Path) -> None
 done.adjudicate(attempt_id: str, outcome: str, *, review_rounds: int | None = None) -> None
+# CLI: `ah verdict ATTEMPT_ID OUTCOME [--rounds N]`; refused inside a launched agent (AH_ATTEMPT_ID, AH_SANDBOXED).
 wait.wait(target: list[str] | str, mode: Literal["any", "all"],
           timeout: float | None = None) -> list[dict]
 reap.plan() -> list[dict]

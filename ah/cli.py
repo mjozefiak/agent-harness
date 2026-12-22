@@ -43,10 +43,12 @@ def _ledger(args):
         for event in deque(ledger.read(), maxlen=args.n):
             print(json.dumps(event, ensure_ascii=False))
     else:
-        print("ROLE\tPROVIDER\tMODEL\tSTARTS\tTIMED\tSECONDS\tOUTCOMES")
-        for row in ledger.stats(args.since):
+        effort = ["EFFORT"] if args.by_effort else []
+        print("ROLE", "PROVIDER", "MODEL", *effort, "STARTS", "TIMED", "SECONDS", "OUTCOMES", sep="\t")
+        for row in ledger.stats(args.since, by_effort=args.by_effort):
             outcomes = " ".join(f"{k}={v}" for k, v in sorted(row["outcomes"].items()))
-            print(row["role"], row["provider"], row["model"], row["starts"], row["timed"],
+            print(row["role"], row["provider"], row["model"],
+                  *([row["effort"]] if args.by_effort else []), row["starts"], row["timed"],
                   round(row["seconds"], 3) if row["timed"] else "-", outcomes or "-", sep="\t")
 
 
@@ -68,7 +70,9 @@ def main(argv=None) -> int:
     db.add_parser("show").add_argument("identifier", metavar="ATTEMPT_ID_OR_NAME")
     log = group("ledger", _ledger)
     log.add_parser("tail").add_argument("-n", type=int, default=10)
-    log.add_parser("stats").add_argument("--since", metavar="ISO_DATE_OR_TIME")
+    stats = log.add_parser("stats")
+    stats.add_argument("--since", metavar="ISO_DATE_OR_TIME")
+    stats.add_argument("--by-effort", action="store_true")
 
     for module in (launch, usage, budget, account, done, commit, wait, reap, worktree,
                    notify, disk, locks, linear_bridge, queue, decisions, questions, qa_package):

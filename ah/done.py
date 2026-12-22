@@ -133,7 +133,22 @@ def _handle(args):
     return 0
 
 
+def _verdict(args):
+    # The author of the work never grades it: launched agents carry AH_ATTEMPT_ID.
+    if os.environ.get("AH_ATTEMPT_ID") or os.environ.get("AH_SANDBOXED") == "1":
+        raise ValueError("a verdict is recorded by the orchestrator, not by an agent")
+    if args.rounds is not None and args.rounds < 0:
+        raise ValueError("--rounds must be 0 or more")
+    adjudicate(args.attempt, args.outcome, review_rounds=args.rounds)
+    return 0
+
+
 def register(subparsers):
+    verdict = subparsers.add_parser("verdict", help="record the orchestrator's verdict on a reported attempt")
+    verdict.add_argument("attempt", metavar="ATTEMPT_ID")
+    verdict.add_argument("outcome", choices=("accepted", "rejected", "escalated"))
+    verdict.add_argument("--rounds", type=int, help="review-to-fix rounds this attempt needed")
+    verdict.set_defaults(func=_verdict)
     parser = subparsers.add_parser("done", help="record an attempt report")
     parser.add_argument("attempt", metavar="ATTEMPT_ID_OR_NAME", nargs="?")
     parser.add_argument("--status", choices=("completed", "blocked", "failed"), required=True)

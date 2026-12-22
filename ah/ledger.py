@@ -12,6 +12,10 @@ from .state import now
 _IDS = ("attempt_id", "run_id", "task_id")
 _EVENTS = ("start", "end", "outcome")
 _END_OUTCOMES = ("failed", "abandoned", "blocked")
+# v1 rows may hold a bare alias. They all predate the 5.6 models, so they keep the meaning
+# the alias had then; `[aliases]` can move on without relabelling history. v2 stores full IDs.
+_V1_ALIASES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5",
+               "haiku": "claude-haiku-5-5", "fable": "claude-fable-5-2"}
 
 
 def _timestamp(value: str) -> datetime:
@@ -121,7 +125,7 @@ def _label(event, key):
     return value if isinstance(value, str) and value else "?"
 
 
-def stats(since: str | None = None) -> list[dict]:
+def stats(since: str | None = None, *, by_effort: bool = False) -> list[dict]:
     cutoff = _timestamp(since) if since else None
     groups = {}
     cfg = config.load()
@@ -129,13 +133,20 @@ def stats(since: str | None = None) -> list[dict]:
         t = _time(start)
         if cutoff and (t is None or t < cutoff):
             continue
-        model, _ = models.resolve(cfg, _label(start, "model"))
+        model = _label(start, "model")
+        if start.get("v", 1) == 1:
+            model = _V1_ALIASES.get(model, model)
+        model, _ = models.resolve(cfg, model)
         provider = _label(start, "provider")
         if provider in cfg["accounts"]:
             provider = cfg["accounts"][provider]["provider"]
         key = _label(start, "role"), provider, model
+        if by_effort:
+            key += (_label(start, "effort"),)
         row = groups.setdefault(key, dict(role=key[0], provider=provider, model=key[2],
                                 starts=0, timed=0, seconds=0.0, outcomes=Counter()))
+        if by_effort:
+            row["effort"] = key[3]
         row["starts"] += 1
         finish = _time(end) if end else None
         if t and finish and finish >= t:
