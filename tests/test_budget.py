@@ -538,7 +538,7 @@ class BudgetTests(IsolatedTest):
         out = json.loads(buf.getvalue())
         self.assertTrue(out["allowed"])
         self.assertEqual(out["account"], "anthropic-private")
-        self.assertEqual(out["model"], "claude-sonnet-5-5")
+        self.assertEqual(out["model"], "claude-sonnet-5-6")
 
         # Denied case returns exit code 1.
         full_m = _meter(

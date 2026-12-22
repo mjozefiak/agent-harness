@@ -77,14 +77,27 @@ class LedgerTests(IsolatedTest):
         ledger.append("outcome", **IDS, outcome="accepted")
         rows = list(ledger.read())
         self.assertEqual(rows[50]["v"], 2)
-        self.assertEqual(rows[50]["model"], "claude-opus-5-5")
+        self.assertEqual(rows[50]["model"], "claude-opus-5-6")
         stats = ledger.stats()
         self.assertEqual(sum(r["starts"] for r in stats), 51)
         self.assertFalse({"sonnet", "opus"} & {r["model"] for r in stats})
         row = next(r for r in stats if r["timed"])
-        self.assertEqual((row["starts"], row["seconds"], row["outcomes"]), (2, 15, {"accepted": 1}))
+        self.assertEqual((row["starts"], row["seconds"], row["outcomes"]), (1, 15, {"accepted": 1}))  # the v1 "opus" row stays 5.5
         self.assertEqual(ledger.stats("2026-12-01")[0]["starts"], 1)
         self.assertFalse(ledger.stats("2026-12-02"))
+
+    def test_v1_aliases_keep_their_old_model_and_effort_splits_rows(self):
+        paths.ledger().write_text('{"model":"opus","effort":"high"}\n{"model":"sonnet","effort":"high"}\n')
+        ledger.append("start", **IDS, model="opus", effort="medium")
+        self.assertEqual({r["model"] for r in ledger.stats()},
+                         {"claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6"})
+        self.assertEqual({(r["model"], r["effort"]) for r in ledger.stats(by_effort=True)},
+                         {("claude-opus-5-5", "high"), ("claude-sonnet-5-5", "high"), ("claude-opus-5-6", "medium")})
+
+    def test_effort_comes_from_a_v1_model_suffix(self):
+        paths.ledger().write_text("".join(json.dumps({"model": m}) + "\n" for m in
+                                          ("gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon")))
+        self.assertEqual([r["effort"] for r in ledger.stats(by_effort=True)], ["?", "high", "medium"])
 
     def test_local_alias_and_snapshot(self):
         self.local_toml.write_text('[aliases]\ncustom="claude-haiku-5-5"\n')

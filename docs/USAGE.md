@@ -61,7 +61,8 @@ ah config validate
 ```sh
 ah state init | ls [--active] | show ATTEMPT_ID_OR_NAME
 ah ledger tail -n 10
-ah ledger stats --since 2026-12-01
+ah ledger stats --since 2026-12-01 [--by-effort]
+ah verdict ATTEMPT_ID accepted|rejected|escalated   # orchestrator only, after checking the work
 ```
 
 A name selects its active attempt, else the newest match. Names stay reserved while
@@ -166,7 +167,7 @@ report path that goes through a symbolic link (below `reports_root` or the state
 refused, and `<state dir>/reports` is allowed only as a real directory. A
 refusal happens before anything is recorded. Claude
 research gets Bash and Write, agy research skips prompts. `--model` accepts an alias
-(`sonnet`) or a full ID (`claude-sonnet-5-5`). "Read-only" for
+(`sonnet`) or a full ID (`claude-sonnet-5-6`). "Read-only" for
 research is a brief rule, not a sandbox. `claude-go` and `anthropic-company`
 refuse to start without their own `claude_config_dir`.
 

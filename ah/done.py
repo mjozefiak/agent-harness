@@ -1,5 +1,6 @@
 """Record a report durably before attempting to notify its parent."""
 import os
+import shlex
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -100,7 +101,7 @@ def report(attempt_id: str, status: str, report_path: Path) -> None:
     _close_finished(_lookup(attempt_id))
 
 
-def adjudicate(attempt_id: str, outcome: str, *, review_rounds: int | None = None) -> None:
+def adjudicate(attempt_id: str, outcome: str) -> None:
     """Persist a final verdict and repair a missing outcome event on retry."""
     if outcome not in (*state.FINAL, "escalated"):
         raise ValueError("invalid adjudication outcome")
@@ -110,8 +111,13 @@ def adjudicate(attempt_id: str, outcome: str, *, review_rounds: int | None = Non
         if row["attempt_id"] != attempt_id:
             raise ValueError("adjudication requires an attempt ID")
         fields = _event_fields(row)
+        if row["status"] == "reported" and _event("end", fields) is None:
+            # A final status would stop `ah done` from repairing the interrupted ledger write.
+            raise ValueError("the report is missing from the ledger; repeat it first: "
+                             f"ah done {row['attempt_id']} --status {row['outcome'] or 'completed'} "
+                             f"--report {shlex.quote(row['report_path'] or 'PATH')}")
         if row["status"] not in state.FINAL:
-            state.mark_status(attempt_id, target, outcome=outcome, review_rounds=review_rounds)
+            state.mark_status(attempt_id, target, outcome=outcome)
             row = _lookup(attempt_id)
         if row["status"] != target or (row["outcome"] or row["status"]) != outcome:
             raise ValueError("attempt already has a different verdict")
@@ -133,7 +139,26 @@ def _handle(args):
     return 0
 
 
+def _verdict(args):
+    """Only the orchestrator grades: the owner's shell, or a launched L0 for attempts it started."""
+    if os.environ.get("AH_SANDBOXED") == "1":
+        raise ValueError("a verdict is recorded by the orchestrator, not by an agent")
+    row = _lookup(args.attempt)
+    caller = os.environ.get("AH_ATTEMPT_ID")
+    if caller:
+        me = state.find_attempt(caller)
+        if (me is None or me["profile"] != "l0" or me["attempt_id"] == row["attempt_id"]
+                or not me["terminal"] or me["terminal"] != row["parent_terminal"]):
+            raise ValueError("a verdict is recorded by the orchestrator, not by an agent")
+    adjudicate(args.attempt, args.outcome)
+    return 0
+
+
 def register(subparsers):
+    verdict = subparsers.add_parser("verdict", help="record the orchestrator's verdict on a reported attempt")
+    verdict.add_argument("attempt", metavar="ATTEMPT_ID")
+    verdict.add_argument("outcome", choices=("accepted", "rejected", "escalated"))
+    verdict.set_defaults(func=_verdict)
     parser = subparsers.add_parser("done", help="record an attempt report")
     parser.add_argument("attempt", metavar="ATTEMPT_ID_OR_NAME", nargs="?")
     parser.add_argument("--status", choices=("completed", "blocked", "failed"), required=True)

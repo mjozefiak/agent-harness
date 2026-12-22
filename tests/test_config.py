@@ -14,7 +14,7 @@ class ConfigTests(IsolatedTest):
         self.assertNotIn("claude_config_dir", cfg["accounts"]["anthropic-private"])
         self.assertEqual(cfg["accounts"]["go"]["windows"], ["5h", "week", "month"])
         self.assertEqual([r["model"] for r in models.routes(cfg, "impl")], [
-            "deepseek-v4.1-flash", "gemini-4-neon", "gemini-helium", "glm-5.3", "claude-sonnet-5-5"])
+            "deepseek-v4.1-flash", "gemini-4-neon", "gemini-helium", "glm-5.3", "claude-sonnet-5-6"])
         for role in cfg["policy"]["anthropic_only"]:
             choices = models.routes(cfg, role)
             self.assertTrue(choices)
@@ -101,7 +101,7 @@ class ConfigTests(IsolatedTest):
                                          "requires_owner_confirmation": "use_balance_off"})
         self.assertNotIn("use_balance_confirmed_off", go)
         for role in ("spec", "sensitive"):
-            self.assertEqual(models.routes(cfg, role), [{"model": "claude-opus-5-5", "effort": "high"}])
+            self.assertEqual(models.routes(cfg, role), [{"model": "claude-opus-5-6", "effort": "high"}])
 
     def test_policy_and_budget(self):
         cfg = config.load()

@@ -123,3 +123,23 @@ Przed włączeniem `--apply` trzeba zamknąć wszystkie punkty 1–6 poniżej.
 27. **Ułamki sekund w resecie.** `ah/meters/codex.py:34`, `ah/meters/common.py:40–45,76–78` obcinają ułamki;
     przy resecie 10:00:00,800 i odczycie 10:00:00,100 reset staje się 10:00:00 i odczyt nie jest „sprzed resetu”.
     Sprawdzić, czy prawdziwy Codex wysyła ułamkowe terminy.
+
+## Zalecenia Anthropic o koszcie i jakości (2026-12-22)
+
+Źródło: https://claude.com/resources/articles/reducing-cost-and-improving-performance-with-claude-platform
+Artykuł liczy koszt API i mierzy tylko modele Claude. My płacimy abonamentem i mamy czterech dostawców, więc
+bierzemy zasady ogólne, a liczb nie przenosimy.
+
+Przyjęte: ocena każdej próby (`ah verdict`) i `ah ledger stats --by-effort`, dla wszystkich dostawców; model i effort
+stałe w trakcie sesji agenta; briefy wskazują pliki zamiast wklejać ich treść.
+Odrzucone: narzędzie advisor, batch, ustawienia cache i kompakcji (tylko API); rezygnacja z review innym modelem
+(artykuł tego nie bada, a u nas review znajdowało prawdziwe błędy).
+
+28. **Dobór effort na podstawie ocen.** Dziś prawie wszystko działa na `high`. Po co najmniej 10 ocenionych próbach
+    na rolę porównać `medium` z `high`, zaczynając od `worker-app` i `qa` na Sonnet 5.6. Review, spec i L0 zostają
+    na `high`, dopóki dane nie pokażą, że niższy poziom nie przepuszcza błędów. Zmiana `[profiles]` wymaga zgody właściciela.
+29. **Odchudzenie instrukcji.** Przejrzeć `skills/orchestrate/SKILL.md` i `templates/brief-rules.md` po pilocie: usunąć
+    powtórzenia i opisy obejść dla starszych modeli. Zasady bezpieczeństwa zostają. `brief-rules.md` czytają też
+    Codex, Gemini i modele Go, więc zmianę sprawdzić na każdym z nich, nie tylko na Claude.
+30. **Szacunki dla 5.6.** Opus 5.6 i Sonnet 5.6 używają domyślnej rezerwacji Anthropic (5 / 1). Porównać z licznikami
+    po pierwszych próbach i w razie potrzeby dodać `[budget.model_reservation]`.

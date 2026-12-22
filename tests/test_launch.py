@@ -166,12 +166,12 @@ class LaunchTests(LaunchFixture):
         repo = cfg["repos"]["lintel"]
         for role in ("impl", "qa", "research-code", "routine"):
             seen = []
-            for model in ("sonnet", "claude-sonnet-5-5"):
+            for model in ("sonnet", "claude-sonnet-5-6"):
                 route = next(launch._routes(cfg, repo, role, cfg["roles"][role], "n", self.brief, self.cwd,
                                             {"model": model}, (), None, "a_0000000000000001"))
                 seen.append((route.model, route.account, route.client))
             self.assertEqual(seen[0], seen[1], role)
-        with self.assertRaisesRegex(launch.LaunchError, "claude-sonnet-5-5.*for review.*claude-opus-5-5"):
+        with self.assertRaisesRegex(launch.LaunchError, "claude-sonnet-5-5.*for review.*claude-opus-5-6"):
             next(launch._routes(cfg, repo, "review", "review", "n", self.brief, self.cwd,
                                 {"model": "claude-sonnet-5-5"}, (), None, "a_0000000000000001"))
 

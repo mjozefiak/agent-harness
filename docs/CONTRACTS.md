@@ -214,7 +214,7 @@ holds released for the attempt and is idempotent.
 ```python
 ledger.append(ev: str, *, attempt_id: str, run_id: str, task_id: str, **fields) -> None
 ledger.read() -> Iterator[dict]
-ledger.stats(since: str | None = None) -> list[dict]
+ledger.stats(since: str | None = None, *, by_effort: bool = False) -> list[dict]
 ```
 
 Send start after launch, end at report/failure, outcome at adjudication.
@@ -236,7 +236,8 @@ end outcome from status. Stats count one result per attempt, preferring
 adjudication over the end outcome, then falling back to those statuses for
 older rows. A completed report alone implies no verdict.
 Rows contain role, provider, model, starts, timed, seconds
-(sum over complete pairs) and outcomes (counts). Reconcile missing events
+(sum over complete pairs) and outcomes (counts). With by_effort they are also split by
+effort ("?" when unknown). Bare aliases in v1 rows keep their pre-5.6 model. Reconcile missing events
 from state. SQLite, hc and ledger are separate durability boundaries.
 
 ## W3 — usage, budget, account
@@ -451,7 +452,9 @@ submitted status in the ledger end event. Map it to state as follows.
 
 ```python
 done.report(attempt_id: str, status: str, report_path: Path) -> None
-done.adjudicate(attempt_id: str, outcome: str, *, review_rounds: int | None = None) -> None
+done.adjudicate(attempt_id: str, outcome: str) -> None
+# CLI: `ah verdict ATTEMPT_ID OUTCOME`. A launched agent is refused, except an l0 attempt grading one it started.
+# Refused until the end event is in the ledger. Rounds are counted by `ah retry note`, not here.
 wait.wait(target: list[str] | str, mode: Literal["any", "all"],
           timeout: float | None = None) -> list[dict]
 reap.plan() -> list[dict]
