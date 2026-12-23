@@ -57,6 +57,14 @@ ah config validate
   `cap_percent = 98` and `until = "2027-01-04T00:00:00Z"`. Until that time it replaces the cap of
   every window of the account and switches its daily pace off; afterwards the normal rules return
   by themselves. Billing guards are not affected.
+- `[accounts.anthropic-private.last_good_meter]` in `local.toml`: `max_age_minutes = 15` (1 to 15) and
+  `until = "2027-01-04T00:00:00Z"`. Until that time, when the usage endpoint answers HTTP 429, a start is
+  decided from the last successful reading if it is at most that old. The points of agents that ended after
+  that reading stay counted; caps, pace, reservations and the billing guard apply as usual. The refusal still
+  stands for any other error, a window that has reset since, paid usage not known to be off, and models that
+  need a live proof (Fable). The decision's reason and `meter_before.meta.last_good` give the reading's age;
+  `ah usage` keeps showing the 429. Only this account may have the key. Usage outside `ah` (your own sessions)
+  since that reading is not seen, so keep the cap below 100%.
 - `[accounts.anthropic-company.paid_usage]` in `local.toml`: the owner accepts that account although its paid usage is
   switched on, up to `max_used_minor` (cents) in `currency`, until `until`. End it with the
   billing month, because the spent amount then starts again from zero. Set the amount to what is already spent: any new

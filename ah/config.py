@@ -220,7 +220,8 @@ def _account(name, a):
     where = f"accounts.{name}"
     _fields(a, where, dict(provider=str, enabled=bool, clients=list, windows=list,
                            meter=str, billing=dict),
-            dict(claude_config_dir=str, boost=dict, paid_usage=dict) | dict.fromkeys(_CONFIRMATIONS, str))
+            dict(claude_config_dir=str, boost=dict, last_good_meter=dict, paid_usage=dict)
+            | dict.fromkeys(_CONFIRMATIONS, str))
     provider = a["provider"]
     _check(provider in _CLIENTS, where + ".provider")
     if "boost" in a:
@@ -228,6 +229,13 @@ def _account(name, a):
         _fields(a["boost"], where + ".boost", dict(cap_percent=int, until=str))
         _check(0 < a["boost"]["cap_percent"] < 100, where + ".boost.cap_percent")
         _until(a["boost"], where + ".boost")
+    if "last_good_meter" in a:
+        # After HTTP 429 a start may be decided from the last successful reading (budget.check).
+        # Never for the company account: its paid usage must be read fresh before each start.
+        _check(name == "anthropic-private", where + ".last_good_meter")
+        _fields(a["last_good_meter"], where + ".last_good_meter", dict(max_age_minutes=int, until=str))
+        _check(1 <= a["last_good_meter"]["max_age_minutes"] <= 15, where + ".last_good_meter.max_age_minutes")
+        _until(a["last_good_meter"], where + ".last_good_meter")
     for key in _CONFIRMATIONS.keys() & a.keys():
         stamp = a[key]
         _check(provider == _CONFIRMATIONS[key] and stamp.endswith("Z"), f"{where}.{key}")

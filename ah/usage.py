@@ -72,6 +72,24 @@ def _load_cache() -> dict[str, Any]:
     return data
 
 
+def _good_entry(entry: Any) -> dict[str, Any] | None:
+    """The entry's own reading when it succeeded, otherwise the one kept beside its refusal."""
+    if not isinstance(entry, dict):
+        return None
+    for item in (entry, entry.get("last_good")):
+        meter = _deserialize_meter(item.get("meter")) if isinstance(item, dict) else None
+        if meter is not None and meter.ok:
+            return {"cached_at": item.get("cached_at"), "meter": item["meter"]}
+    return None
+
+
+def last_good(acct_name: str) -> tuple[datetime, Meter] | None:
+    """When the account's last successful reading was asked for, and the reading, whatever its age."""
+    entry = _good_entry(_load_cache()["accounts"].get(acct_name))
+    asked = parse_iso(entry["cached_at"]) if entry else None
+    return (asked, _deserialize_meter(entry["meter"])) if asked is not None else None
+
+
 def _save_cache_entries(entries: dict[str, tuple[str, Meter]]) -> None:
     if not entries:
         return
@@ -85,14 +103,22 @@ def _save_cache_entries(entries: dict[str, tuple[str, Meter]]) -> None:
             accounts = dict(cache.get("accounts", {}))
             for acct_name, (cached_at, meter) in entries.items():
                 # A reading asked for earlier must not hide a newer one, above all a refusal.
-                old = parse_iso((accounts.get(acct_name) or {}).get("cached_at"))
                 asked = parse_iso(cached_at)
-                if old is not None and asked is not None and asked < old <= utc_now():
-                    continue
-                accounts[acct_name] = {
-                    "cached_at": cached_at,
-                    "meter": asdict(meter),
-                }
+
+                def newer(entry):
+                    at = parse_iso((entry or {}).get("cached_at"))
+                    return at is not None and asked is not None and asked < at <= utc_now()
+
+                old = accounts.get(acct_name)
+                new = {"cached_at": cached_at, "meter": asdict(meter)}
+                good = _good_entry(old)
+                if meter.ok and not newer(good):
+                    good = new
+                entry = {key: value for key, value in (old if newer(old) else new).items() if key != "last_good"}
+                # A refusal keeps the last successful reading beside it (see `last_good`).
+                if good is not None and _good_entry(entry) is None:
+                    entry["last_good"] = good
+                accounts[acct_name] = entry
             payload = json.dumps({"version": 1, "accounts": accounts}, indent=2, ensure_ascii=False) + "\n"
             fd, tmp_name = tempfile.mkstemp(prefix=".usage-cache-", suffix=".tmp", dir=root)
             tmp_path = Path(tmp_name)
