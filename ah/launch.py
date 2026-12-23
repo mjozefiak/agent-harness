@@ -388,7 +388,7 @@ def _scope(cfg, cwd, explicit_repo, *, preview):
     return selected, owner
 
 
-def _verify_ownership(repo, owner, profile, role, name, overrides, *, qa_lock, build_slots):
+def _verify_ownership(repo, owner, profile, role, name, overrides, *, qa_lock, writer_slots):
     run_id = overrides.get("run_id")
     task_id = overrides.get("task_id")
     if owner:
@@ -420,8 +420,8 @@ def _verify_ownership(repo, owner, profile, role, name, overrides, *, qa_lock, b
 
     if profile in _WRITERS:
         used = sum(a["repo"] == repo and a["profile"] in _WRITERS for a in active)
-        if used >= build_slots:
-            raise LaunchError("all repository build slots are in use")
+        if used >= writer_slots:
+            raise LaunchError("all repository writer slots are in use")
     if profile == "qa":
         # Repositories sharing the configured lock name share one interactive QA slot.
         if any(a["profile"] == "qa" and a["repo"] in qa_lock for a in active):
@@ -647,7 +647,7 @@ def launch(role: str, name: str, brief: Path, cwd: Path, overrides: dict) -> str
         settings = cfg["repos"][repo]
         qa_lock = {key for key, item in cfg["repos"].items() if item["qa"]["lock"] == settings["qa"]["lock"]}
         run, task = _verify_ownership(repo, owner, profile, role, name, overrides,
-                                      qa_lock=qa_lock, build_slots=settings["build_slots"])
+                                      qa_lock=qa_lock, writer_slots=settings["writer_slots"])
         if profile == "qa":
             _probe_screen(settings)
         attempt_id = state.new_attempt_id()

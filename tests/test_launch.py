@@ -431,9 +431,9 @@ class LaunchTests(LaunchFixture):
         self.assertIsNone(route.estimates)
         self.assertFalse(route.batch)
 
-    def test_build_and_shared_qa_slots_block_other_runs_before_budget(self):
+    def test_writer_and_shared_qa_slots_block_other_runs_before_budget(self):
         cfg = config.load()
-        cfg["repos"]["lintel"]["build_slots"] = 1
+        cfg["repos"]["lintel"].update(writer_slots=1, build_slots=3)
         root = self.root / "worktrees"
         cfg["repos"]["lintel"]["worktree_base"] = str(root)
         cfg["repos"]["lintel-web"]["worktree_base"] = str(root)
@@ -448,7 +448,7 @@ class LaunchTests(LaunchFixture):
             db.execute("INSERT INTO worktrees(path,repo,branch,run_id,created) VALUES(?,?,?,?,?)",
                        (str(tree), "lintel", "new", owner, state.now()))
         with patch.object(config, "load", return_value=cfg):
-            with self.assertRaisesRegex(launch.LaunchError, "build slots"):
+            with self.assertRaisesRegex(launch.LaunchError, "writer slots"):
                 launch.launch("impl", "new", self.brief, tree, {})
             with self.assertRaisesRegex(launch.LaunchError, "QA slot"):
                 launch.launch("qa", "new", self.brief, tree, {})

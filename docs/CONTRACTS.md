@@ -407,7 +407,7 @@ reporting. Pass the same executable path in the launch prompt.
    research is workspace-write, agy always skips prompts. Take appropriate
    build and QA locks. The launcher serializes validation and intent recording in
    the state directory. Active intents and launches hold writer slots per
-   repository and QA slots per configured lock name within that state directory.
+   repository (`writer_slots`, separate from `build_slots`, which limits builds at the same time) and QA slots per configured lock name within that state directory.
 2. Call W3 check with optional est_points and batch (default true for routine
    or a skip_peak route). On denial skip to the next route or raise
    LaunchError with reason; a ValueError from the check (e.g. an unreadable
