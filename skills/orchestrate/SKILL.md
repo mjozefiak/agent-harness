@@ -28,7 +28,8 @@ co widzisz teraz, i odnotuj różnicę. Nie wiesz: napisz to, nie zgaduj.
    dokładnym adresie. (13.12 jeden `pkill` zabił 15 agentów i terminal orkiestratora.)
 5. **Worktree tylko pod `~/DeveloperTools/<repo>-wt/`**, nigdy w scratchpadzie (agent nie załaduje tam `AGENTS.md`
    ani reguł). Główne checkouty `~/DeveloperTools/lintel/lintel` i `lintel-web` są nietykalne: nic w nich nie edytujesz.
-6. **GitHub kontem `mjozefiak`:** `GH_TOKEN=$(gh auth token --user mjozefiak)` na polecenie. Nigdy `gh auth switch`
+6. **GitHub kontem `mjozefiak`:** agenci uruchomieni przez `ah` używają zwykłego `gh` i `git push` (`GH_CONFIG_DIR` ustawia
+   `ah`); na początku sprawdzają `gh api user -q .login`. Tokenu nie wstawiaj do poleceń. Nigdy `gh auth switch`
    ani konta `mjozefiak-stage24`. Nie wypisuj sekretów w raportach, briefach ani logach.
 7. **Codex tylko edytuje.** Jego piaskownica nie zapisze `.git` i nie zbuduje Swifta: robi web, skrypty, review.
    Commit i push robisz Ty: `ah commit <próba> -m "..." --push` po `ah wait` (ingest raportu).
