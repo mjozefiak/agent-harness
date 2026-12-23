@@ -107,6 +107,25 @@ def _fable_proved_included(meter: usage.Meter) -> bool:
     )
 
 
+def paid_usage_accepted(acct_cfg: dict[str, Any], meta: dict[str, Any]) -> tuple[bool, str]:
+    """Whether the owner's `paid_usage` ceiling covers an account whose paid usage is switched on.
+
+    The ceiling is the amount already spent when the owner agreed, so any new charge denies the next start."""
+    rule = acct_cfg.get("paid_usage")
+    if not rule:
+        return False, "no owner ceiling (paid_usage)"
+    # The spent amount starts from zero with each billing month, so a long-lived ceiling would allow new charges.
+    left = parse_iso(rule["until"]) - utc_now()
+    if not timedelta(0) < left <= timedelta(days=31):
+        return False, f"owner ceiling lapsed or lies more than 31 days ahead ({rule['until']})"
+    used, currency = meta.get("spend_used_minor"), meta.get("spend_currency")
+    if type(used) is not int or currency != rule["currency"]:
+        return False, f"spending unreadable ({used} {currency})"
+    if used > rule["max_used_minor"]:
+        return False, f"paid usage grew to {used} > ceiling {rule['max_used_minor']} (minor {currency})"
+    return True, "ok"
+
+
 def billing_guard(
     account_name: str,
     *,
@@ -136,6 +155,9 @@ def billing_guard(
             return False, f"{canonical}: live usage unreadable ({meter.error})"
         extra = meter.meta.get("extra_usage_is_enabled")
         spend = meter.meta.get("spend_enabled")
+        if "paid_usage" in acct_cfg and (extra is True or spend is True):
+            accepted, why = paid_usage_accepted(acct_cfg, meter.meta)
+            return accepted, why if accepted else f"{canonical}: {why}"
         if extra is not False:
             return (
                 False,
@@ -351,6 +373,13 @@ def _window_cap_rule(policy: dict[str, Any], provider: str, win_name: str) -> tu
     if provider == "go" and win_name == "month":
         return Decimal(str(policy["go_month_stop_percent"])), True
     return target, False
+
+
+def _active_boost(acct_cfg: dict[str, Any], now: datetime) -> Decimal | None:
+    """The account's temporary cap while its `boost.until` lies ahead, otherwise None."""
+    boost = acct_cfg.get("boost")
+    until = parse_iso(boost["until"]) if boost else None
+    return Decimal(str(boost["cap_percent"])) if until is not None and now < until else None
 
 
 def _later_iso(a: str | None, b: str | None) -> str | None:
@@ -584,6 +613,8 @@ def check(
     reservations: list[state.Reservation] = []
     denials: list[str] = []
     resume_at: str | None = None
+    # A boost replaces the cap and switches the daily pace off; billing guards are not affected.
+    boost_cap = _active_boost(loaded["accounts"][canonical_acct], now_dt)
 
     for w in required_windows:
         win = meter.windows[w]
@@ -592,6 +623,8 @@ def check(
         est = resolved_est[w]
         projected = used + held + est
         cap, strict = _window_cap_rule(policy, provider, w)
+        if boost_cap is not None:
+            cap = boost_cap
 
         if strict:
             over_cap = used >= cap or projected >= cap
@@ -611,7 +644,7 @@ def check(
 
         capacity = cap - used - (STRICT_EPS if strict else Decimal("0"))
         # Daily pace allowance for week, fable and month (Amendments 2 #1); 5h windows use the cap only.
-        if w in pace.PACED_WINDOWS and win.resets_at:
+        if boost_cap is None and w in pace.PACED_WINDOWS and win.resets_at:
             start = day_start.get(w)
             if start is None:
                 denials.append(f"{canonical_acct}/{w}: pace snapshot unavailable")

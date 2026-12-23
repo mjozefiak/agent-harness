@@ -53,6 +53,16 @@ ah config validate
   `disk_min_free_gb` (25), `notify_blocking_per_day` (3),
   `reported_terminal_grace_seconds` (86400), `trash_retention_days` (7), `reports_root`
   (`~/.lintel-agents/reports`; agent reports go to `<reports_root>/<YYYY-MM-DD>`).
+- `[accounts.<id>.boost]` in `local.toml`: a temporary, owner-approved cap for one subscription,
+  `cap_percent = 98` and `until = "2027-01-04T00:00:00Z"`. Until that time it replaces the cap of
+  every window of the account and switches its daily pace off; afterwards the normal rules return
+  by themselves. Billing guards are not affected.
+- `[accounts.anthropic-company.paid_usage]` in `local.toml`: the owner accepts that account although its paid usage is
+  switched on, up to `max_used_minor` (cents) in `currency`, until `until`. End it with the
+  billing month, because the spent amount then starts again from zero. Set the amount to what is already spent: any new
+  charge, another currency or an unreadable amount then denies the next start. An agent that is already
+  running is not stopped, so keep the account's cap well below 100%. `until` may lie at most 31 days ahead,
+  and agents on the account are started with an `availableModels` list without Fable, which bills credits.
 - A corrupt `accounts.json` stops every start with a readable message
   (`accounts.json is unreadable (...)`) until it is fixed or restored.
 

@@ -1,5 +1,6 @@
+import copy
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 import io
 import json
@@ -7,8 +8,8 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from ah import account, budget, cli, ledger, paths, state, usage
-from ah.meters.common import Meter, Window
+from ah import account, budget, cli, config, ledger, paths, state, usage
+from ah.meters.common import Meter, Window, format_iso, utc_now
 from support import IsolatedTest
 
 # Default reference time: Sunday 2026-12-20T20:00:00Z (outside Go weekday peak).
@@ -255,6 +256,66 @@ class BudgetTests(IsolatedTest):
         self.assertFalse(dec_over.allowed)
         self.assertEqual(dec_over.reservation, ())
         self.assertEqual(dec_over.resume_at, "2026-12-20T23:00:00Z")
+
+    def test_boost_lifts_cap_and_pace_for_one_account_until_it_lapses(self):
+        base = config.load()
+        boosted = copy.deepcopy(base)
+        boosted["accounts"]["anthropic-private"]["boost"] = {"cap_percent": 98, "until": "2026-12-20T21:00:00Z"}
+
+        def check(cfg, used, now=NOW, meta=None):
+            # The week resets in 5 days, so without a boost the daily pace applies.
+            m = _meter(meta=meta, windows={"5h": Window(used, "2026-12-20T23:00:00Z"),
+                                           "week": Window(used, "2026-12-25T20:00:00Z")})
+            return budget.check("anthropic-private", "claude-sonnet-5-5", "qa", {"5h": 2.0, "week": 2.0},
+                                now=now, meter=m, cfg=cfg)
+
+        self.assertFalse(check(base, 90.0).allowed)
+        self.assertTrue(check(boosted, 96.0).allowed, check(boosted, 96.0).reason)
+        self.assertFalse(check(boosted, 96.5).allowed)
+        self.assertFalse(check(boosted, 90.0, now=datetime(2026, 12, 20, 21, 0, tzinfo=timezone.utc)).allowed)
+        # Paid usage still blocks a boosted account.
+        paid = {"extra_usage_is_enabled": True, "spend_enabled": True}
+        self.assertFalse(check(boosted, 10.0, meta=paid).allowed)
+        # Pace: 30 -> 60 in one day is refused without a boost and allowed with one.
+        self.assertTrue(check(base, 30.0).allowed)
+        self.assertIn("daily pace", check(base, 60.0).reason)
+        self.assertTrue(check(boosted, 60.0).allowed)
+        for bad in ({"cap_percent": 100, "until": "2026-12-20T21:00:00Z"}, {"cap_percent": 98, "until": "soon"},
+                    {"cap_percent": 98}):
+            broken = copy.deepcopy(base)
+            broken["accounts"]["anthropic-private"]["boost"] = bad
+            with self.assertRaises(config.ConfigError):
+                config.validate(broken)
+
+    def test_paid_usage_ceiling_allows_only_what_was_already_spent(self):
+        base = config.load()
+        cfg = copy.deepcopy(base)
+        cfg["accounts"]["anthropic-company"]["paid_usage"] = {
+            "max_used_minor": 6230, "currency": "EUR",
+            "until": format_iso(utc_now() + timedelta(days=5))}
+        config.validate(cfg)
+
+        def guard(use, **meta):
+            on = {"extra_usage_is_enabled": True, "spend_enabled": True, "spend_currency": "EUR"}
+            return budget.billing_guard("anthropic-company", cfg=use, meter=_meter(meta=on | meta))[0]
+
+        self.assertTrue(guard(cfg, spend_used_minor=6230))
+        self.assertFalse(guard(cfg, spend_used_minor=6231))
+        self.assertFalse(guard(cfg, spend_used_minor=6230, spend_currency="USD"))
+        self.assertFalse(guard(cfg))
+        lapsed = copy.deepcopy(cfg)
+        lapsed["accounts"]["anthropic-company"]["paid_usage"]["until"] = "2026-12-01T00:00:00Z"
+        self.assertFalse(guard(lapsed, spend_used_minor=6230))
+        lapsed["accounts"]["anthropic-company"]["paid_usage"]["until"] = "2099-01-01T00:00:00Z"
+        self.assertFalse(guard(lapsed, spend_used_minor=6230))
+        private = copy.deepcopy(base)
+        private["accounts"]["anthropic-private"]["paid_usage"] = cfg["accounts"]["anthropic-company"]["paid_usage"]
+        with self.assertRaises(config.ConfigError):
+            config.validate(private)
+        self.assertFalse(guard(base, spend_used_minor=0))
+        self.assertFalse(budget.billing_guard("anthropic-private", cfg=cfg, meter=_meter(
+            meta={"extra_usage_is_enabled": True, "spend_enabled": True, "spend_used_minor": 0,
+                  "spend_currency": "EUR"}))[0])
 
     def test_go_month_strict_98_and_missing_window_fail_closed(self):
         account.confirm("go", "use-balance-off", True)

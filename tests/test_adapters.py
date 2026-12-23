@@ -4,7 +4,7 @@ import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
-from ah import adapters
+from ah import adapters, config
 from ah.adapters import trust
 from support import IsolatedTest
 
@@ -52,6 +52,17 @@ class AdapterTests(IsolatedTest):
                 self.build("claude-go", "go", model)
         with self.assertRaises(ValueError):
             self.build("claude-go", "go", "deepseek-v4.1-flash", "low")
+
+    def test_paid_usage_account_cannot_reach_fable(self):
+        cfg = config.load()
+        cfg["accounts"]["anthropic-company"]["paid_usage"] = {
+            "max_used_minor": 1, "currency": "EUR", "until": "2026-12-31T23:00:00Z"}
+        with patch.object(config, "load", return_value=cfg):
+            company = self.build("claude", "anthropic-company", "opus", "high")
+            private = self.build("claude", "anthropic-private", "opus", "high")
+        allowed = json.loads(company.argv[company.argv.index("--settings") + 1])["availableModels"]
+        self.assertEqual(allowed, ["opus", "sonnet", "haiku"])
+        self.assertNotIn("--settings", private.argv)
 
     def test_codex_sandbox_effort_and_add_dir(self):
         cmd = self.build("codex", "codex-plus", "gpt-6.3-astra", "high", sandbox="read-only",

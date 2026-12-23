@@ -169,16 +169,15 @@ def set_enabled(name: str, enabled: bool) -> None:
             raise ValueError(
                 f"{canonical}: odmowa włączenia — brak poprawnego odczytu na żywo ({meter.error})"
             )
-        if (
-            meter.meta.get("extra_usage_is_enabled") is not False
-            or meter.meta.get("spend_enabled") is True
-        ):
+        from .budget import paid_usage_accepted
+        disabled = meter.meta.get("extra_usage_is_enabled") is False and meter.meta.get("spend_enabled") is not True
+        if not disabled and not paid_usage_accepted(acct_cfg, meter.meta)[0]:
             raise ValueError(
                 f"{canonical}: odmowa włączenia — extra_usage.is_enabled nie jest potwierdzone jako false "
                 f"(extra_usage={meter.meta.get('extra_usage_is_enabled')}, spend={meter.meta.get('spend_enabled')}); "
                 "wyłącz extra usage w claude.ai → Settings → Usage"
             )
-        verified_extra = True
+        verified_extra = disabled
 
     with _locked_store() as store:
         record = dict(store.get(canonical, {}))
@@ -186,6 +185,8 @@ def set_enabled(name: str, enabled: bool) -> None:
         record["updated_at"] = format_iso(utc_now())
         if verified_extra:
             record["verified_extra_usage_disabled"] = True
+        elif enabled:
+            record.pop("verified_extra_usage_disabled", None)
         store[canonical] = record
         _write_store_atomic(store)
 

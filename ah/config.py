@@ -208,13 +208,26 @@ def _windows(provider):
     return {"5h", "week", "month"} if provider == "go" else {"5h", "week"}
 
 
+def _until(table, where):
+    _check(table["until"].endswith("Z"), where + ".until")
+    try:
+        datetime.fromisoformat(table["until"])
+    except ValueError as exc:
+        raise ConfigError(f"invalid {where}.until") from exc
+
+
 def _account(name, a):
     where = f"accounts.{name}"
     _fields(a, where, dict(provider=str, enabled=bool, clients=list, windows=list,
                            meter=str, billing=dict),
-            dict(claude_config_dir=str) | dict.fromkeys(_CONFIRMATIONS, str))
+            dict(claude_config_dir=str, boost=dict, paid_usage=dict) | dict.fromkeys(_CONFIRMATIONS, str))
     provider = a["provider"]
     _check(provider in _CLIENTS, where + ".provider")
+    if "boost" in a:
+        # A temporary, owner-approved cap for one subscription; it lapses by itself at `until`.
+        _fields(a["boost"], where + ".boost", dict(cap_percent=int, until=str))
+        _check(0 < a["boost"]["cap_percent"] < 100, where + ".boost.cap_percent")
+        _until(a["boost"], where + ".boost")
     for key in _CONFIRMATIONS.keys() & a.keys():
         stamp = a[key]
         _check(provider == _CONFIRMATIONS[key] and stamp.endswith("Z"), f"{where}.{key}")
@@ -222,6 +235,13 @@ def _account(name, a):
             datetime.fromisoformat(stamp)
         except ValueError as exc:
             raise ConfigError(f"invalid {where}.{key}") from exc
+    if "paid_usage" in a:
+        # The owner accepts that paid usage is switched on, as long as the spending stays at the ceiling.
+        # Only the company account is always read fresh before a start (budget.check).
+        _check(name == "anthropic-company", where + ".paid_usage")
+        _fields(a["paid_usage"], where + ".paid_usage", dict(max_used_minor=int, currency=str, until=str))
+        _until(a["paid_usage"], where + ".paid_usage")
+        _check(a["paid_usage"]["max_used_minor"] >= 0 and a["paid_usage"]["currency"], where + ".paid_usage")
     _check(a["meter"] == _METERS[provider], where + ".meter")
     for key in ("clients", "windows"):
         _strings(a[key], where + "." + key)
