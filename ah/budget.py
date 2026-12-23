@@ -107,6 +107,23 @@ def _fable_proved_included(meter: usage.Meter) -> bool:
     )
 
 
+def paid_usage_accepted(acct_cfg: dict[str, Any], meta: dict[str, Any]) -> tuple[bool, str]:
+    """Whether the owner's `paid_usage` ceiling covers an account whose paid usage is switched on.
+
+    The ceiling is the amount already spent when the owner agreed, so any new charge denies the next start."""
+    rule = acct_cfg.get("paid_usage")
+    if not rule:
+        return False, "no owner ceiling (paid_usage)"
+    if utc_now() >= parse_iso(rule["until"]):
+        return False, f"owner ceiling lapsed at {rule['until']}"
+    used, currency = meta.get("spend_used_minor"), meta.get("spend_currency")
+    if type(used) is not int or currency != rule["currency"]:
+        return False, f"spending unreadable ({used} {currency})"
+    if used > rule["max_used_minor"]:
+        return False, f"paid usage grew to {used} > ceiling {rule['max_used_minor']} (minor {currency})"
+    return True, "ok"
+
+
 def billing_guard(
     account_name: str,
     *,
@@ -136,6 +153,9 @@ def billing_guard(
             return False, f"{canonical}: live usage unreadable ({meter.error})"
         extra = meter.meta.get("extra_usage_is_enabled")
         spend = meter.meta.get("spend_enabled")
+        if "paid_usage" in acct_cfg and (extra is True or spend is True):
+            accepted, why = paid_usage_accepted(acct_cfg, meter.meta)
+            return accepted, why if accepted else f"{canonical}: {why}"
         if extra is not False:
             return (
                 False,

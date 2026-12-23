@@ -57,6 +57,11 @@ ah config validate
   `cap_percent = 98` and `until = "2027-01-04T00:00:00Z"`. Until that time it replaces the cap of
   every window of the account and switches its daily pace off; afterwards the normal rules return
   by themselves. Billing guards are not affected.
+- `[accounts.<id>.paid_usage]` in `local.toml`: the owner accepts a Claude account whose paid usage is
+  switched on, up to `max_used_minor` (cents) in `currency`, until `until`. End it with the
+  billing month, because the spent amount then starts again from zero. Set the amount to what is already spent: any new
+  charge, another currency or an unreadable amount then denies the next start. An agent that is already
+  running is not stopped, so keep the account's cap well below 100%.
 - A corrupt `accounts.json` stops every start with a readable message
   (`accounts.json is unreadable (...)`) until it is fixed or restored.
 

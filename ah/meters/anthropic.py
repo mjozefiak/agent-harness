@@ -135,6 +135,11 @@ def parse_response(data: dict[str, Any], *, read_at: str) -> Meter:
         "extra_usage_is_enabled": extra_enabled,
         "spend_enabled": spend_enabled,
     }
+    used = spend.get("used") if isinstance(spend, dict) else None
+    if (isinstance(used, dict) and type(used.get("amount_minor")) is int
+            and isinstance(used.get("currency"), str)):
+        meta["spend_used_minor"] = used["amount_minor"]
+        meta["spend_currency"] = used["currency"]
     if credits_can_pay is not None:
         meta["credits_can_pay"] = credits_can_pay
     if spend_can_toggle is not None:

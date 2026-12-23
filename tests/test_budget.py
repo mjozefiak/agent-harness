@@ -287,6 +287,29 @@ class BudgetTests(IsolatedTest):
             with self.assertRaises(config.ConfigError):
                 config.validate(broken)
 
+    def test_paid_usage_ceiling_allows_only_what_was_already_spent(self):
+        base = config.load()
+        cfg = copy.deepcopy(base)
+        cfg["accounts"]["anthropic-company"]["paid_usage"] = {
+            "max_used_minor": 6230, "currency": "EUR", "until": "2099-01-01T00:00:00Z"}
+        config.validate(cfg)
+
+        def guard(use, **meta):
+            on = {"extra_usage_is_enabled": True, "spend_enabled": True, "spend_currency": "EUR"}
+            return budget.billing_guard("anthropic-company", cfg=use, meter=_meter(meta=on | meta))[0]
+
+        self.assertTrue(guard(cfg, spend_used_minor=6230))
+        self.assertFalse(guard(cfg, spend_used_minor=6231))
+        self.assertFalse(guard(cfg, spend_used_minor=6230, spend_currency="USD"))
+        self.assertFalse(guard(cfg))
+        lapsed = copy.deepcopy(cfg)
+        lapsed["accounts"]["anthropic-company"]["paid_usage"]["until"] = "2026-12-01T00:00:00Z"
+        self.assertFalse(guard(lapsed, spend_used_minor=6230))
+        self.assertFalse(guard(base, spend_used_minor=0))
+        self.assertFalse(budget.billing_guard("anthropic-private", cfg=cfg, meter=_meter(
+            meta={"extra_usage_is_enabled": True, "spend_enabled": True, "spend_used_minor": 0,
+                  "spend_currency": "EUR"}))[0])
+
     def test_go_month_strict_98_and_missing_window_fail_closed(self):
         account.confirm("go", "use-balance-off", True)
         go_96 = _meter(
