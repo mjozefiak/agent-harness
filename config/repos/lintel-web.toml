@@ -4,7 +4,9 @@ worktree_base = "~/DeveloperTools/lintel-wt"
 github = "mjozefiak/lintel-web"
 gh_config_dir = "~/.config/gh-lintel"
 node_bin = "~/.nvm/versions/node/v24.13.1/bin"
+# Builds at the same time (ah lock build), and agents that may write code at the same time.
 build_slots = 3
+writer_slots = 5
 submodules = false
 validation = ["pnpm lint", "pnpm typecheck", "pnpm test", "pnpm build", "pnpm test:e2e", "pnpm lhci"]
 [qa]

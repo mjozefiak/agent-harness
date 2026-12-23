@@ -479,10 +479,11 @@ def validate(cfg: dict) -> None:
     for name, repo in cfg["repos"].items():
         where = "repos." + name
         _fields(repo, where, dict(checkout=str, protected=bool, worktree_base=str, github=str,
-                gh_config_dir=str, node_bin=str, build_slots=int, submodules=bool, validation=list, qa=dict))
+                gh_config_dir=str, node_bin=str, build_slots=int, writer_slots=int,
+                submodules=bool, validation=list, qa=dict))
         _strings(repo["validation"], where + ".validation")
         _check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo["github"]), where + ".github")
         for key in ("checkout", "worktree_base", "gh_config_dir", "node_bin"):
             _check(repo[key].startswith(("/", "~/")), f"{where}.{key}")
-        _check(repo["protected"] and repo["build_slots"] > 0, where)
+        _check(repo["protected"] and repo["build_slots"] > 0 and repo["writer_slots"] > 0, where)
         _fields(repo["qa"], where + ".qa", dict(require_unlocked_screen=bool, lock=str))
