@@ -436,8 +436,8 @@ class LaunchTests(LaunchFixture):
         cfg["repos"]["lintel"].update(writer_slots=1, build_slots=3)
         root = self.root / "worktrees"
         cfg["repos"]["lintel"]["worktree_base"] = str(root)
-        cfg["repos"]["lintel-web"]["worktree_base"] = str(root)
-        for repo, profile in (("lintel", "worker-app"), ("lintel-web", "qa")):
+        cfg["repos"]["agent-harness"]["worktree_base"] = str(root)
+        for repo, profile in (("lintel", "worker-app"), ("agent-harness", "qa")):
             state.record_intent(task_id=repo, repo=repo, name=repo, role=profile, profile=profile,
                                 provider="anthropic", account="anthropic-private", client="claude",
                                 model="claude-sonnet-5-5", cwd=str(self.cwd))
