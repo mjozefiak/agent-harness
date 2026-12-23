@@ -14,7 +14,7 @@ from statistics import median
 from typing import Any, Mapping
 
 from . import account, config, ledger, models, pace, paths, state, usage
-from .meters.common import format_iso, format_iso_us, parse_iso, utc_now
+from .meters.common import format_iso, format_iso_us, parse_iso, parse_percent, utc_now
 
 __all__ = [
     "Decision",
@@ -75,11 +75,13 @@ def _is_zero_balance(value: Any) -> bool:
     return False
 
 
-def _reservation_snapshot(provider, account_name):
-    """A release cannot fall between the freshness check and the sum of holds."""
+def _reservation_snapshot(provider, account_name, since=None):
+    """Return (last release, active points, points released at or after `since`) per window.
+
+    One transaction: a release cannot fall between the freshness check and the sums."""
     if not paths.database().is_file():
-        return None, {}
-    held = {}
+        return None, {}, {}
+    held, finished = {}, {}
     with state.transaction() as db:
         params = provider, account_name
         released = db.execute("""SELECT MAX(rtrim(released, 'Z')) FROM reservations
@@ -87,10 +89,18 @@ def _reservation_snapshot(provider, account_name):
         for window, points in db.execute("""SELECT window, points FROM reservations
                                            WHERE provider=? AND account=? AND released IS NULL""", params):
             held[window] = held.get(window, Decimal(0)) + Decimal(str(points))
+        if since is not None:
+            for window, points, at in db.execute("""SELECT window, points, released FROM reservations
+                    WHERE provider=? AND account=? AND released IS NOT NULL""", params):
+                ended = parse_iso(at)
+                if ended is None:
+                    raise ValueError("invalid reservation release timestamp")
+                if ended >= since:
+                    finished[window] = finished.get(window, Decimal(0)) + Decimal(str(points))
     stamp = parse_iso(released)
     if released is not None and stamp is None:
         raise ValueError("invalid reservation release timestamp")
-    return stamp, held
+    return stamp, held, finished
 
 
 def _fable_proved_included(meter: usage.Meter) -> bool:
@@ -277,6 +287,9 @@ def _historical_estimates(provider: str, model: str, windows: list[str]) -> dict
                 after = ev.get("meter_after")
                 if not (isinstance(before, dict) and isinstance(after, dict)):
                     continue
+                # An older reading would count what other agents used before this start.
+                if isinstance(before.get("meta"), dict) and "last_good" in before["meta"]:
+                    continue
                 bw = before.get("windows") if isinstance(before.get("windows"), dict) else {}
                 aw = after.get("windows") if isinstance(after.get("windows"), dict) else {}
                 for w in windows:
@@ -382,6 +395,48 @@ def _active_boost(acct_cfg: dict[str, Any], now: datetime) -> Decimal | None:
     return Decimal(str(boost["cap_percent"])) if until is not None and now < until else None
 
 
+def _last_good_reading(
+    account_name: str, acct_cfg: dict[str, Any], refusal: str | None, needs_proof: bool, now: datetime,
+) -> tuple[usage.Meter | None, datetime | None, str]:
+    """The reading that may stand in for an HTTP 429, when it was asked for, and a note for the decision.
+
+    Without the owner's `last_good_meter`, or on any doubt, there is no reading and the refusal stands."""
+    rule = acct_cfg.get("last_good_meter")
+    refused = refusal == "HTTP 429" or (refusal or "").startswith("HTTP 429, not asked again before ")
+    if not rule or not refused or account_name != "anthropic-private":
+        return None, None, ""
+
+    def no(why):
+        return None, None, f"; last good reading not used: {why}"
+
+    until = parse_iso(rule["until"])
+    if until is None or now >= until:
+        return no("last_good_meter has lapsed")
+    if needs_proof:
+        return no("this model needs a live reading")
+    stored = usage.last_good(account_name)
+    if stored is None:
+        return no("none stored")
+    asked, meter = stored
+    read_dt = parse_iso(meter.read_at)
+    if read_dt is None or max(asked, read_dt) > now:
+        return no("its time is invalid or in the future")
+    asked = min(asked, read_dt)
+    age = (now - asked).total_seconds()
+    if age > rule["max_age_minutes"] * 60:
+        return no(f"{int(age)}s old, more than {rule['max_age_minutes']} min")
+    for name, win in meter.windows.items():
+        reset = parse_iso(win.resets_at)
+        if reset is None or reset <= now:
+            return no(f"window {name} has reset since")
+        if parse_percent(win.used_percent) is None:
+            return no(f"window {name} is invalid")
+    if meter.meta.get("extra_usage_is_enabled") is not False:
+        return no("paid usage is not known to be off")
+    meter.meta["last_good"] = {"age_seconds": int(age), "refusal": refusal}
+    return meter, asked, f"; used the last good reading, {int(age)}s old ({refusal})"
+
+
 def _later_iso(a: str | None, b: str | None) -> str | None:
     if not a:
         return b
@@ -452,7 +507,7 @@ def check(
         return Decision(False, f"profile {profile} is restricted to Anthropic", ())
 
     needs_proof = model_cfg.get("requires_included_plan") or model_cfg.get("required_window") == "fable"
-    last_released, _ = _reservation_snapshot(provider, canonical_acct)
+    last_released, _, _ = _reservation_snapshot(provider, canonical_acct)
     supplied = meter is not None
     for retry in (False, True):
         if not supplied:
@@ -461,7 +516,7 @@ def check(
                 cfg=loaded, now=now_dt, min_fresh_after=last_released,
             )
         base_estimates = estimate_points(loaded, canonical_acct, model, profile)
-        latest, held_by_win = _reservation_snapshot(provider, canonical_acct)
+        latest, held_by_win, _ = _reservation_snapshot(provider, canonical_acct)
         if latest == last_released:
             break
         if supplied or retry:
@@ -469,11 +524,23 @@ def check(
                             (), meter_before=asdict(meter))
         last_released = latest
 
+    finished: dict[str, Decimal] = {}
+    asked, note = None, ""
+    if not supplied and not meter.ok:
+        older, asked, note = _last_good_reading(
+            canonical_acct, acct_cfg, meter.error, needs_proof, now or utc_now())
+        if older is not None:
+            meter = older
+            # Agents that ended after this reading used quota it does not show: keep their points held.
+            _, held_by_win, finished = _reservation_snapshot(provider, canonical_acct, since=asked)
+            for w, points in finished.items():
+                held_by_win[w] = held_by_win.get(w, Decimal(0)) + points
+
     meter = pace.effective_meter(meter, policy, now_dt)
     meter_dict = asdict(meter)
 
     if not meter.ok:
-        return Decision(False, f"{canonical_acct}: meter error ({meter.error})", (), meter_before=meter_dict)
+        return Decision(False, f"{canonical_acct}: meter error ({meter.error}){note}", (), meter_before=meter_dict)
 
     # Freshness check tied to meter.read_at and last reservation release.
     read_dt = parse_iso(meter.read_at)
@@ -488,7 +555,8 @@ def check(
             meter_before=meter_dict,
         )
     max_age = _max_meter_age(meter.source, policy)
-    if max_age is not None and age_seconds > max_age:
+    # `_last_good_reading` has applied its own age limit and counted the releases since.
+    if asked is None and max_age is not None and age_seconds > max_age:
         return Decision(
             False,
             f"{canonical_acct}: stale meter reading (age {int(age_seconds)}s > max {int(max_age)}s)",
@@ -506,7 +574,7 @@ def check(
             f"{CODEX_REFRESH_COMMAND}",
             (), meter_before=meter_dict,
         )
-    if last_released is not None and read_dt <= last_released:
+    if asked is None and last_released is not None and read_dt <= last_released:
         resume = None
         if meter.source == "codex_rollout":
             retry_at = last_released + timedelta(seconds=CODEX_ROLLOUT_FLUSH_SECONDS)
@@ -673,14 +741,15 @@ def check(
             state.Reservation(
                 window=w,
                 points=float(est),
-                capacity=float(capacity),
+                # record_intent subtracts active holds only, so ended ones come off here.
+                capacity=float(capacity - finished.get(w, Decimal(0))),
             )
         )
 
     if denials:
         return Decision(
             False,
-            "; ".join(denials),
+            "; ".join(denials) + note,
             (),
             meter_before=meter_dict,
             resume_at=resume_at,
@@ -688,7 +757,7 @@ def check(
 
     return Decision(
         True,
-        "ok",
+        "ok" + note,
         tuple(reservations),
         meter_before=meter_dict,
         resume_at=None,
@@ -802,7 +871,7 @@ def _handle(args) -> int:
     if chosen is not None:
         acct, mdl, dec = chosen
         res_summary = ", ".join(f"{r.window}={r.points:.2f}(cap {r.capacity:.2f})" for r in dec.reservation)
-        print(f"ALLOWED\t{acct}\t{mdl}\t{args.profile}\t{res_summary}")
+        print(f"ALLOWED\t{acct}\t{mdl}\t{args.profile}\t{res_summary}{dec.reason.removeprefix('ok')}")
         return 0
 
     for c in checked:

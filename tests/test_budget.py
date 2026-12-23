@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from ah import account, budget, cli, config, ledger, paths, state, usage
+from ah import account, budget, cli, config, ledger, meters, paths, state, usage
 from ah.meters.common import Meter, Window, format_iso, utc_now
 from support import IsolatedTest
 
@@ -613,3 +613,172 @@ class BudgetTests(IsolatedTest):
             rc = cli.main(["budget", "check", "--profile", "qa", "--est", "5h=2"])
         self.assertEqual(rc, 1)
         self.assertIn("DENIED", buf.getvalue())
+
+
+class LastGoodMeterTests(IsolatedTest):
+    """After HTTP 429 a start may be decided from the last successful reading."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = config.load()
+        self.cfg["accounts"]["anthropic-private"]["last_good_meter"] = {
+            "max_age_minutes": 15, "until": "2026-12-20T21:00:00Z"}
+        self.enterContext(patch.object(usage, "utc_now", return_value=NOW))
+
+    def store(self, minutes=10, *, account_name="anthropic-private", **fields):
+        at = format_iso(NOW - timedelta(minutes=minutes))
+        usage.cache_file().unlink(missing_ok=True)
+        usage._save_cache_entries({account_name: (at, _meter(read_at=at, **fields))})
+
+    def check(self, *, cfg=None, error="HTTP 429", model="claude-sonnet-5-5", profile="qa",
+              account_name="anthropic-private", est=None, now=NOW, live=None):
+        live = live or _meter(windows={}, ok=False, error=error, meta={})
+        with patch.object(meters, "read_meter", return_value=live) as self.read:
+            return budget.check(account_name, model, profile, est or {"5h": 5.0, "week": 1.0},
+                                now=now, cfg=cfg or self.cfg)
+
+    def hold(self, name, points, released=None):
+        attempt = state.record_intent(
+            task_id="T", repo="lintel", name=name, role="qa", profile="qa", provider="anthropic",
+            account="anthropic-private", client="claude", model="claude-sonnet-5-5", cwd="/tmp",
+            reservation=(state.Reservation("5h", points, 100.0),))
+        if released:
+            with state.transaction() as db:
+                db.execute("UPDATE reservations SET released=? WHERE attempt_id=?", (released, attempt))
+
+    def test_a_refusal_uses_the_stored_reading_only_with_the_key(self):
+        self.store()
+        decision = self.check()
+        self.assertTrue(decision.allowed, decision.reason)
+        self.assertIn("used the last good reading, 600s old (HTTP 429)", decision.reason)
+        self.assertEqual(decision.meter_before["meta"]["last_good"], {"age_seconds": 600, "refusal": "HTTP 429"})
+        # The second start falls into the pause: no new question, the same reading.
+        again = self.check()
+        self.assertTrue(again.allowed, again.reason)
+        self.assertIn("not asked again before", again.reason)
+        self.read.assert_not_called()
+
+        plain = self.check(cfg=config.load())
+        self.assertFalse(plain.allowed)
+        self.assertRegex(plain.reason, r"^anthropic-private: meter error \(HTTP 429, not asked again before [\d:]+\)$")
+        lapsed = self.check(now=datetime(2026, 12, 20, 21, tzinfo=timezone.utc))
+        self.assertFalse(lapsed.allowed)
+        self.assertIn("lapsed", lapsed.reason)
+
+    def test_the_age_limit_and_the_future(self):
+        for minutes, allowed in ((15, True), (15.02, False), (-0.02, False)):
+            with self.subTest(minutes=minutes):
+                self.store(minutes)
+                self.assertEqual(self.check().allowed, allowed)
+
+    def test_only_http_429_opens_the_way(self):
+        for error in ("HTTP 500", "HTTP 401", "HTTP 4290", "network error (timeout)"):
+            with self.subTest(error=error):
+                self.store()
+                self.assertFalse(self.check(error=error).allowed)
+
+    def test_doubtful_readings_are_refused(self):
+        week = Window(30.0, "2026-12-21T06:00:00Z")
+        cases = {
+            "5h has reset": dict(windows={"5h": Window(20.0, NOW_ISO), "week": week}),
+            "fable has reset": dict(windows={"5h": Window(20.0, "2026-12-20T23:00:00Z"), "week": week,
+                                             "fable": Window(1.0, "2026-12-20T19:55:00Z")}),
+            "no reset time": dict(windows={"5h": Window(20.0, ""), "week": week}),
+            "not a number": dict(windows={"5h": Window(float("nan"), "2026-12-20T23:00:00Z"), "week": week}),
+            "paid usage on": dict(meta={"extra_usage_is_enabled": True, "spend_enabled": False}),
+            "paid usage unknown": dict(meta={"spend_enabled": False}),
+            "credits on": dict(meta={"extra_usage_is_enabled": False, "spend_enabled": True}),
+        }
+        for name, fields in cases.items():
+            with self.subTest(name):
+                self.store(**fields)
+                decision = self.check()
+                self.assertFalse(decision.allowed)
+                if name.startswith("paid"):
+                    self.assertIn("paid usage is not known to be off", decision.reason)
+        for text in (None, "{broken"):
+            usage.cache_file().unlink(missing_ok=True)
+            if text:
+                usage.cache_file().write_text(text)
+            self.assertIn("none stored", self.check().reason)
+
+    def test_fable_needs_a_live_reading(self):
+        windows = {"5h": Window(10.0, "2026-12-20T23:00:00Z"), "week": Window(20.0, "2026-12-21T06:00:00Z"),
+                   "fable": Window(10.0, "2026-12-21T06:00:00Z")}
+        meta = {"extra_usage_is_enabled": False, "credits_can_pay": "no", "spend_enabled": False,
+                "spend_can_toggle": False, "fable_allowance_percent": 50.0}
+        fable = dict(model="claude-fable-5-2", profile="spec", est={"5h": 5.0, "week": 2.0, "fable": 5.0})
+        self.store(windows=windows, meta=meta)
+        self.assertIn("needs a live reading", self.check(**fable).reason)
+        usage.cache_file().unlink()
+        self.assertTrue(self.check(live=_meter(windows=windows, meta=meta), **fable).allowed)
+
+    def test_agents_that_ended_after_the_reading_stay_counted(self):
+        # Used 20, cap 85: 65 points are left. The reading was asked for at 19:50:00.
+        self.store()
+        self.hold("before", 60.0, "2026-12-20T19:49:59Z")
+        self.assertTrue(self.check().allowed)
+        self.hold("after", 40.0, "2026-12-20T19:50:00.000001Z")
+        self.hold("running", 15.0)
+        decision = self.check(est={"5h": 10.0, "week": 1.0})
+        self.assertTrue(decision.allowed, decision.reason)
+        # record_intent sees only the active 15 points, so the ended 40 are off the capacity.
+        self.assertEqual(decision.reservation[0], state.Reservation("5h", 10.0, 25.0))
+        over = self.check(est={"5h": 10.5, "week": 1.0})
+        self.assertFalse(over.allowed)
+        self.assertIn("held 55.0%", over.reason)
+        self.assertIn("used the last good reading", over.reason)
+
+    def test_the_question_time_decides_what_ended_after_the_reading(self):
+        # Asked at 19:50, stamped at 19:51: an agent that ended in between is counted.
+        usage._save_cache_entries({"anthropic-private": (
+            "2026-12-20T19:50:00Z", _meter(read_at="2026-12-20T19:51:00Z"))})
+        self.hold("between", 62.0, "2026-12-20T19:50:30Z")
+        self.assertFalse(self.check().allowed)
+
+    def test_a_later_success_takes_over_at_once(self):
+        self.store()
+        self.assertTrue(self.check().allowed)
+        later = NOW + timedelta(minutes=5)
+        full = _meter(read_at=format_iso(later), windows={"5h": Window(84.0, "2026-12-20T23:00:00Z"),
+                                                          "week": Window(30.0, "2026-12-21T06:00:00Z")})
+        with patch.object(usage, "utc_now", return_value=later):
+            decision = self.check(now=later, live=full)
+        self.assertFalse(decision.allowed)
+        self.assertIn("used 84.0%", decision.reason)
+        self.assertNotIn("last good", decision.reason)
+
+    def test_the_company_account_never_uses_it(self):
+        account_name = "anthropic-company"
+        self.cfg["accounts"][account_name]["last_good_meter"] = {
+            "max_age_minutes": 15, "until": "2026-12-20T21:00:00Z"}
+        with self.assertRaises(config.ConfigError):
+            config.validate(self.cfg)
+        self.store(account_name=account_name)
+        with patch.object(account, "is_enabled", return_value=True):
+            decision = self.check(account_name=account_name)
+            self.assertFalse(decision.allowed)
+            self.assertIn("meter error (HTTP 429)", decision.reason)
+
+    def test_config_is_strict(self):
+        good = {"max_age_minutes": 15, "until": "2026-12-20T21:00:00Z"}
+        for rule in (good, good | {"max_age_minutes": 1}):
+            self.cfg["accounts"]["anthropic-private"]["last_good_meter"] = rule
+            config.validate(self.cfg)
+        for bad in (good | {"max_age_minutes": 0}, good | {"max_age_minutes": 16}, good | {"max_age_minutes": 5.0},
+                    good | {"max_age_minutes": True}, good | {"until": "soon"}, good | {"extra": 1},
+                    {"max_age_minutes": 5}, {"until": good["until"]}, 15):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                self.cfg["accounts"]["anthropic-private"]["last_good_meter"] = bad
+                config.validate(self.cfg)
+
+    def test_an_older_reading_does_not_teach_the_estimates(self):
+        def meter(used, **meta):
+            return asdict(_meter(windows={"5h": Window(used, "2026-12-20T23:00:00Z")}, meta=meta))
+
+        for idx in range(3):
+            ids = dict(attempt_id=f"a{idx}", run_id=f"r{idx}", task_id=f"t{idx}")
+            ledger.append("start", **ids, provider="anthropic", model="claude-opus-5-5",
+                          meter_before=meter(10.0, last_good={"age_seconds": 600}))
+            ledger.append("end", **ids, status="reported", meter_after=meter(40.0))
+        self.assertEqual(budget.estimate_points(self.cfg, "anthropic-private", "claude-opus-5-5", "review")["5h"], 5.0)

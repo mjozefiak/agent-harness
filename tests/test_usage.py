@@ -262,6 +262,52 @@ class UsageTests(IsolatedTest):
             self.assertFalse(usage.read_account("anthropic-private").ok)
         self.assertEqual(len(asked), 2)
 
+    def test_a_refusal_keeps_the_last_good_reading_and_ah_usage_still_shows_the_refusal(self):
+        def good(used, at):
+            return Meter({"5h": Window(used, "2026-12-21T01:00:00Z")}, "anthropic_oauth", at, True, None)
+
+        def save(at, meter):
+            usage._save_cache_entries({"anthropic-private": (at, meter)})
+
+        def kept():
+            found = usage.last_good("anthropic-private")
+            return found and found[1].windows["5h"].used_percent
+
+        refused = Meter({}, "anthropic_oauth", "2026-12-20T20:02:00Z", False, "HTTP 429")
+        self.assertIsNone(kept())
+        save("2026-12-20T20:02:00Z", refused)
+        self.assertIsNone(kept())
+        # A slow answer to an earlier question is kept, but the newer refusal stays in front.
+        save("2026-12-20T20:01:00Z", good(2.0, "2026-12-20T20:01:00Z"))
+        self.assertEqual(kept(), 2.0)
+        # An even older one does not replace it, and a second refusal does not erase it.
+        save("2026-12-20T20:00:00Z", good(1.0, "2026-12-20T20:00:00Z"))
+        save("2026-12-20T20:03:00Z", refused)
+        self.assertEqual(kept(), 2.0)
+        with patch.object(usage, "utc_now", return_value=datetime(2026, 12, 20, 20, 4, tzinfo=timezone.utc)), \
+                patch.object(meters, "read_meter", return_value=good(9.0, "2026-12-20T20:04:00Z")), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(cli.main(["usage"]), 0)
+        self.assertRegex(out.getvalue(), r"anthropic-private\t-.*HTTP 429, not asked again before")
+        # A later success takes over at once.
+        save("2026-12-20T20:08:00Z", good(3.0, "2026-12-20T20:08:00Z"))
+        self.assertEqual(kept(), 3.0)
+        self.assertNotIn("last_good", json.loads(usage.cache_file().read_text())["accounts"]["anthropic-private"])
+
+    def test_last_good_reads_a_cache_file_of_the_older_format(self):
+        good = Meter({"5h": Window(4.0, "2026-12-21T01:00:00Z")}, "anthropic_oauth", "2026-12-20T20:00:00Z", True, None)
+        old = {"version": 1, "accounts": {"anthropic-private": {"cached_at": "2026-12-20T20:00:00Z", "meter": asdict(good)}}}
+        usage.cache_file().write_text(json.dumps(old))
+        self.assertEqual(usage.last_good("anthropic-private")[1], good)
+        refused = Meter({}, "anthropic_oauth", "2026-12-20T20:02:00Z", False, "HTTP 429")
+        usage._save_cache_entries({"anthropic-private": ("2026-12-20T20:02:00Z", refused)})
+        self.assertEqual(usage.last_good("anthropic-private")[1], good)
+        # An old refusal has nothing beside it, and a broken file holds nothing.
+        old["accounts"]["anthropic-private"]["meter"] = asdict(refused)
+        for text in (json.dumps(old), "{broken"):
+            usage.cache_file().write_text(text)
+            self.assertIsNone(usage.last_good("anthropic-private"))
+
     def test_other_meter_errors_are_asked_again_at_once(self):
         failed = Meter({}, "anthropic_oauth", "2026-12-20T20:00:00Z", False, "HTTP 500")
         with patch.object(meters, "read_meter", return_value=failed) as read:
