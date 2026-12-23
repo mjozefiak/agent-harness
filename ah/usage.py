@@ -1,6 +1,6 @@
 """Cached quota readings across all configured accounts and `ah usage` CLI."""
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 import fcntl
 import json
 import os
@@ -14,6 +14,8 @@ from .meters.common import Meter, Window, format_iso_us, parse_iso, utc_now
 __all__ = ["Window", "Meter", "read_all", "read_account", "register", "CACHE_TTL_SECONDS"]
 
 CACHE_TTL_SECONDS = 60.0
+# After HTTP 429 nobody asks this account again for a while: each new question prolongs the refusal.
+REFUSAL_PAUSE = timedelta(minutes=5)
 _WINDOW_DURATIONS = {
     "5h": 5 * 3600.0,
     "week": 7 * 86400.0,
@@ -140,6 +142,22 @@ def _cache_hit(
     return meter
 
 
+def _read_live(acct_name: str, acct_cfg: dict[str, Any]) -> tuple[Meter, tuple[str, Meter] | None]:
+    """Read the meter unless it refused moments ago. Also returns the entry to cache, if any."""
+    entry = _load_cache().get("accounts", {}).get(acct_name)
+    asked = utc_now()
+    if isinstance(entry, dict):
+        refused, at = _deserialize_meter(entry.get("meter")), parse_iso(entry.get("cached_at"))
+        if (refused is not None and not refused.ok and refused.error == "HTTP 429"
+                and at is not None and timedelta(0) <= asked - at < REFUSAL_PAUSE):
+            again = (at + REFUSAL_PAUSE).astimezone().strftime("%H:%M:%S")
+            refused.error = f"HTTP 429, not asked again before {again}"
+            return refused, None
+    meter = meters.read_meter(acct_cfg)
+    keep = meter.ok or meter.error == "HTTP 429"
+    return meter, (format_iso_us(utc_now()), meter) if keep else None
+
+
 def read_account(
     name: str,
     *,
@@ -171,9 +189,9 @@ def read_account(
         if cached is not None:
             return cached
 
-    meter = meters.read_meter(acct_cfg)
-    if meter.ok:
-        _save_cache_entries({canonical: (format_iso_us(utc_now()), meter)})
+    meter, entry = _read_live(canonical, acct_cfg)
+    if entry is not None:
+        _save_cache_entries({canonical: entry})
     return meter
 
 
@@ -207,10 +225,10 @@ def read_all(
             if cached is not None:
                 result[acct_name] = cached
                 continue
-        meter = meters.read_meter(acct_cfg)
+        meter, entry = _read_live(acct_name, acct_cfg)
         result[acct_name] = meter
-        if meter.ok:
-            to_save[acct_name] = (format_iso_us(utc_now()), meter)
+        if entry is not None:
+            to_save[acct_name] = entry
 
     if to_save:
         _save_cache_entries(to_save)

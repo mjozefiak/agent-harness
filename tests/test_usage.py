@@ -1,5 +1,5 @@
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -224,6 +224,31 @@ class UsageTests(IsolatedTest):
             # fresh=True bypasses cache.
             usage.read_all(fresh=True)
             self.assertEqual(len(calls), 8)
+
+    def test_a_refused_meter_is_left_alone_for_a_while_even_when_fresh(self):
+        week = {"5h": Window(1.0, "2026-12-21T01:00:00Z"), "week": Window(2.0, "2026-12-26T05:00:00Z")}
+        answers = [Meter({}, "anthropic_oauth", "2026-12-20T20:00:00Z", False, "HTTP 429"),
+                   Meter(week, "anthropic_oauth", "2026-12-20T20:06:00Z", True, None)]
+        start = datetime(2026, 12, 20, 20, tzinfo=timezone.utc)
+        with patch.object(meters, "read_meter", side_effect=answers) as read, \
+                patch.object(usage, "utc_now", return_value=start) as clock:
+            self.assertEqual(usage.read_account("anthropic-private", fresh=True).error, "HTTP 429")
+            clock.return_value = start + timedelta(minutes=4, seconds=59)
+            for again in (usage.read_account("anthropic-private", fresh=True),
+                          usage.read_account("anthropic-private")):
+                self.assertFalse(again.ok)
+                self.assertIn("HTTP 429, not asked again before", again.error)
+            self.assertEqual(read.call_count, 1)
+            clock.return_value = start + timedelta(minutes=5)
+            self.assertTrue(usage.read_account("anthropic-private", fresh=True).ok)
+            self.assertEqual(read.call_count, 2)
+
+    def test_other_meter_errors_are_asked_again_at_once(self):
+        failed = Meter({}, "anthropic_oauth", "2026-12-20T20:00:00Z", False, "HTTP 500")
+        with patch.object(meters, "read_meter", return_value=failed) as read:
+            usage.read_account("anthropic-private")
+            usage.read_account("anthropic-private")
+        self.assertEqual(read.call_count, 2)
 
     def test_usage_marks_a_reset_window_stale_without_guessing_or_writing_its_baseline(self):
         sample = Meter({"5h": Window(100, "2026-12-21T01:00:00Z"),
