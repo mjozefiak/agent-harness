@@ -257,7 +257,8 @@ budget.check(account: str, model: str, profile: str,
 account.set_enabled(name: str, enabled: bool) -> None
 ```
 
-- Key by account ID. fresh=True bypasses caches without starting agents.
+- Key by account ID. fresh=True bypasses caches without starting agents. Exception: after HTTP 429 the account is
+  not asked again for 5 minutes, also with fresh=True; the reading stays failed, so starts are denied.
   Report disabled or unreadable accounts as ok=False with a safe reason.
   Missing, stale, invalid or rate-limited readings block launch. Use 5h,
   week, month per account plus required_window for the selected model.

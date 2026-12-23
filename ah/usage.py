@@ -1,6 +1,6 @@
 """Cached quota readings across all configured accounts and `ah usage` CLI."""
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 import fcntl
 import json
 import os
@@ -14,6 +14,8 @@ from .meters.common import Meter, Window, format_iso_us, parse_iso, utc_now
 __all__ = ["Window", "Meter", "read_all", "read_account", "register", "CACHE_TTL_SECONDS"]
 
 CACHE_TTL_SECONDS = 60.0
+# After HTTP 429 nobody asks this account again for a while: each new question prolongs the refusal.
+REFUSAL_PAUSE = timedelta(minutes=5)
 _WINDOW_DURATIONS = {
     "5h": 5 * 3600.0,
     "week": 7 * 86400.0,
@@ -82,6 +84,11 @@ def _save_cache_entries(entries: dict[str, tuple[str, Meter]]) -> None:
             cache = _load_cache()
             accounts = dict(cache.get("accounts", {}))
             for acct_name, (cached_at, meter) in entries.items():
+                # A reading asked for earlier must not hide a newer one, above all a refusal.
+                old = parse_iso((accounts.get(acct_name) or {}).get("cached_at"))
+                asked = parse_iso(cached_at)
+                if old is not None and asked is not None and asked < old <= utc_now():
+                    continue
                 accounts[acct_name] = {
                     "cached_at": cached_at,
                     "meter": asdict(meter),
@@ -140,6 +147,23 @@ def _cache_hit(
     return meter
 
 
+def _read_live(acct_name: str, acct_cfg: dict[str, Any]) -> Meter:
+    """Read the meter unless it refused moments ago, and share the answer at once."""
+    entry = _load_cache().get("accounts", {}).get(acct_name)
+    asked = utc_now()
+    if isinstance(entry, dict):
+        refused, at = _deserialize_meter(entry.get("meter")), parse_iso(entry.get("cached_at"))
+        if (refused is not None and not refused.ok and refused.error == "HTTP 429"
+                and at is not None and timedelta(0) <= asked - at < REFUSAL_PAUSE):
+            again = (at + REFUSAL_PAUSE).astimezone().strftime("%H:%M:%S")
+            refused.error = f"HTTP 429, not asked again before {again}"
+            return refused
+    meter = meters.read_meter(acct_cfg)
+    if meter.ok or meter.error == "HTTP 429":
+        _save_cache_entries({acct_name: (format_iso_us(asked), meter)})
+    return meter
+
+
 def read_account(
     name: str,
     *,
@@ -171,10 +195,7 @@ def read_account(
         if cached is not None:
             return cached
 
-    meter = meters.read_meter(acct_cfg)
-    if meter.ok:
-        _save_cache_entries({canonical: (format_iso_us(utc_now()), meter)})
-    return meter
+    return _read_live(canonical, acct_cfg)
 
 
 def read_all(
@@ -189,7 +210,6 @@ def read_all(
     now_iso = format_iso_us(now_dt)
     cache = {} if fresh else _load_cache()
     result: dict[str, Meter] = {}
-    to_save: dict[str, tuple[str, Meter]] = {}
 
     for acct_name, acct_cfg in loaded["accounts"].items():
         if not account.is_enabled(acct_name, loaded):
@@ -207,13 +227,8 @@ def read_all(
             if cached is not None:
                 result[acct_name] = cached
                 continue
-        meter = meters.read_meter(acct_cfg)
-        result[acct_name] = meter
-        if meter.ok:
-            to_save[acct_name] = (format_iso_us(utc_now()), meter)
+        result[acct_name] = _read_live(acct_name, acct_cfg)
 
-    if to_save:
-        _save_cache_entries(to_save)
     return result
 
 

@@ -18,7 +18,7 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
-from . import config, meters, paths
+from . import config, paths
 from .meters.common import format_iso, parse_iso, utc_now
 
 ALIASES = {
@@ -153,7 +153,8 @@ def set_enabled(name: str, enabled: bool) -> None:
     verified_extra = False
     if canonical == "anthropic-company" and enabled:
         acct_cfg = cfg["accounts"][canonical]
-        meter = meters.read_meter(acct_cfg)
+        from .usage import read_account
+        meter = read_account(canonical, fresh=True, cfg=cfg, allow_disabled=True)
         cfg_dir = acct_cfg.get("claude_config_dir", "~/.claude-accounts/stage24")
         needs_login = (
             meter.meta.get("http_status") == 401
