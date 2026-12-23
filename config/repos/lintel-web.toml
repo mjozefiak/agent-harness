@@ -11,4 +11,4 @@ submodules = false
 validation = ["pnpm lint", "pnpm typecheck", "pnpm test", "pnpm build", "pnpm test:e2e", "pnpm lhci"]
 [qa]
 require_unlocked_screen = true
-lock = "lintel-qa-lock"
+lock = "lintel-web-qa-lock"

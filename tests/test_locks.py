@@ -54,4 +54,9 @@ class LockTests(IsolatedTest):
     def test_qa_uses_legacy_global_lock(self, _):
         with locks.state_lock("qa"):
             with self.assertRaises(TimeoutError):
-                locks.run("qa", "lintel-web", ["qa-command"], 0)
+                locks.run("qa", "agent-harness", ["qa-command"], 0)
+
+    @patch("ah.locks._screen_locked", return_value=False)
+    def test_the_website_has_a_qa_lock_of_its_own(self, _):
+        with locks.state_lock("qa"):
+            self.assertEqual(locks.run("qa", "lintel-web", ["/usr/bin/true"], 0), 0)
