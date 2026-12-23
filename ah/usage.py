@@ -84,6 +84,11 @@ def _save_cache_entries(entries: dict[str, tuple[str, Meter]]) -> None:
             cache = _load_cache()
             accounts = dict(cache.get("accounts", {}))
             for acct_name, (cached_at, meter) in entries.items():
+                # A reading asked for earlier must not hide a newer one, above all a refusal.
+                old = parse_iso((accounts.get(acct_name) or {}).get("cached_at"))
+                asked = parse_iso(cached_at)
+                if old is not None and asked is not None and asked < old <= utc_now():
+                    continue
                 accounts[acct_name] = {
                     "cached_at": cached_at,
                     "meter": asdict(meter),
@@ -142,8 +147,8 @@ def _cache_hit(
     return meter
 
 
-def _read_live(acct_name: str, acct_cfg: dict[str, Any]) -> tuple[Meter, tuple[str, Meter] | None]:
-    """Read the meter unless it refused moments ago. Also returns the entry to cache, if any."""
+def _read_live(acct_name: str, acct_cfg: dict[str, Any]) -> Meter:
+    """Read the meter unless it refused moments ago, and share the answer at once."""
     entry = _load_cache().get("accounts", {}).get(acct_name)
     asked = utc_now()
     if isinstance(entry, dict):
@@ -152,10 +157,11 @@ def _read_live(acct_name: str, acct_cfg: dict[str, Any]) -> tuple[Meter, tuple[s
                 and at is not None and timedelta(0) <= asked - at < REFUSAL_PAUSE):
             again = (at + REFUSAL_PAUSE).astimezone().strftime("%H:%M:%S")
             refused.error = f"HTTP 429, not asked again before {again}"
-            return refused, None
+            return refused
     meter = meters.read_meter(acct_cfg)
-    keep = meter.ok or meter.error == "HTTP 429"
-    return meter, (format_iso_us(utc_now()), meter) if keep else None
+    if meter.ok or meter.error == "HTTP 429":
+        _save_cache_entries({acct_name: (format_iso_us(asked), meter)})
+    return meter
 
 
 def read_account(
@@ -189,10 +195,7 @@ def read_account(
         if cached is not None:
             return cached
 
-    meter, entry = _read_live(canonical, acct_cfg)
-    if entry is not None:
-        _save_cache_entries({canonical: entry})
-    return meter
+    return _read_live(canonical, acct_cfg)
 
 
 def read_all(
@@ -207,7 +210,6 @@ def read_all(
     now_iso = format_iso_us(now_dt)
     cache = {} if fresh else _load_cache()
     result: dict[str, Meter] = {}
-    to_save: dict[str, tuple[str, Meter]] = {}
 
     for acct_name, acct_cfg in loaded["accounts"].items():
         if not account.is_enabled(acct_name, loaded):
@@ -225,13 +227,8 @@ def read_all(
             if cached is not None:
                 result[acct_name] = cached
                 continue
-        meter, entry = _read_live(acct_name, acct_cfg)
-        result[acct_name] = meter
-        if entry is not None:
-            to_save[acct_name] = entry
+        result[acct_name] = _read_live(acct_name, acct_cfg)
 
-    if to_save:
-        _save_cache_entries(to_save)
     return result
 
 

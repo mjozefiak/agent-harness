@@ -243,6 +243,25 @@ class UsageTests(IsolatedTest):
             self.assertTrue(usage.read_account("anthropic-private", fresh=True).ok)
             self.assertEqual(read.call_count, 2)
 
+    def test_an_older_answer_never_hides_a_newer_refusal(self):
+        week = {"5h": Window(1.0, "2026-12-21T01:00:00Z"), "week": Window(2.0, "2026-12-26T05:00:00Z")}
+        good = Meter(week, "anthropic_oauth", "2026-12-20T20:00:00Z", True, None)
+        refused = Meter({}, "anthropic_oauth", "2026-12-20T20:00:01Z", False, "HTTP 429")
+        asked = []
+
+        def slow(acct_cfg):
+            # While the first question is on its way, another process asks and is refused.
+            asked.append(1)
+            if len(asked) == 1:
+                self.assertEqual(usage.read_account("anthropic-private", fresh=True).error, "HTTP 429")
+                return good
+            return refused
+
+        with patch.object(meters, "read_meter", side_effect=slow):
+            self.assertTrue(usage.read_account("anthropic-private", fresh=True).ok)
+            self.assertFalse(usage.read_account("anthropic-private").ok)
+        self.assertEqual(len(asked), 2)
+
     def test_other_meter_errors_are_asked_again_at_once(self):
         failed = Meter({}, "anthropic_oauth", "2026-12-20T20:00:00Z", False, "HTTP 500")
         with patch.object(meters, "read_meter", return_value=failed) as read:
