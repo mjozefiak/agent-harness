@@ -212,9 +212,18 @@ def _account(name, a):
     where = f"accounts.{name}"
     _fields(a, where, dict(provider=str, enabled=bool, clients=list, windows=list,
                            meter=str, billing=dict),
-            dict(claude_config_dir=str) | dict.fromkeys(_CONFIRMATIONS, str))
+            dict(claude_config_dir=str, boost=dict) | dict.fromkeys(_CONFIRMATIONS, str))
     provider = a["provider"]
     _check(provider in _CLIENTS, where + ".provider")
+    if "boost" in a:
+        # A temporary, owner-approved cap for one subscription; it lapses by itself at `until`.
+        _fields(a["boost"], where + ".boost", dict(cap_percent=int, until=str))
+        _check(0 < a["boost"]["cap_percent"] < 100, where + ".boost.cap_percent")
+        _check(a["boost"]["until"].endswith("Z"), where + ".boost.until")
+        try:
+            datetime.fromisoformat(a["boost"]["until"])
+        except ValueError as exc:
+            raise ConfigError(f"invalid {where}.boost.until") from exc
     for key in _CONFIRMATIONS.keys() & a.keys():
         stamp = a[key]
         _check(provider == _CONFIRMATIONS[key] and stamp.endswith("Z"), f"{where}.{key}")

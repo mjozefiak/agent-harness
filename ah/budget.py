@@ -353,6 +353,13 @@ def _window_cap_rule(policy: dict[str, Any], provider: str, win_name: str) -> tu
     return target, False
 
 
+def _active_boost(acct_cfg: dict[str, Any], now: datetime) -> Decimal | None:
+    """The account's temporary cap while its `boost.until` lies ahead, otherwise None."""
+    boost = acct_cfg.get("boost")
+    until = parse_iso(boost["until"]) if boost else None
+    return Decimal(str(boost["cap_percent"])) if until is not None and now < until else None
+
+
 def _later_iso(a: str | None, b: str | None) -> str | None:
     if not a:
         return b
@@ -584,6 +591,8 @@ def check(
     reservations: list[state.Reservation] = []
     denials: list[str] = []
     resume_at: str | None = None
+    # A boost replaces the cap and switches the daily pace off; billing guards are not affected.
+    boost_cap = _active_boost(loaded["accounts"][canonical_acct], now_dt)
 
     for w in required_windows:
         win = meter.windows[w]
@@ -592,6 +601,8 @@ def check(
         est = resolved_est[w]
         projected = used + held + est
         cap, strict = _window_cap_rule(policy, provider, w)
+        if boost_cap is not None:
+            cap = boost_cap
 
         if strict:
             over_cap = used >= cap or projected >= cap
@@ -611,7 +622,7 @@ def check(
 
         capacity = cap - used - (STRICT_EPS if strict else Decimal("0"))
         # Daily pace allowance for week, fable and month (Amendments 2 #1); 5h windows use the cap only.
-        if w in pace.PACED_WINDOWS and win.resets_at:
+        if boost_cap is None and w in pace.PACED_WINDOWS and win.resets_at:
             start = day_start.get(w)
             if start is None:
                 denials.append(f"{canonical_acct}/{w}: pace snapshot unavailable")

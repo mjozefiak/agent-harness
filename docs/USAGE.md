@@ -53,6 +53,10 @@ ah config validate
   `disk_min_free_gb` (25), `notify_blocking_per_day` (3),
   `reported_terminal_grace_seconds` (86400), `trash_retention_days` (7), `reports_root`
   (`~/.lintel-agents/reports`; agent reports go to `<reports_root>/<YYYY-MM-DD>`).
+- `[accounts.<id>.boost]` in `local.toml`: a temporary, owner-approved cap for one subscription,
+  `cap_percent = 98` and `until = "2027-01-04T00:00:00Z"`. Until that time it replaces the cap of
+  every window of the account and switches its daily pace off; afterwards the normal rules return
+  by themselves. Billing guards are not affected.
 - A corrupt `accounts.json` stops every start with a readable message
   (`accounts.json is unreadable (...)`) until it is fixed or restored.
 

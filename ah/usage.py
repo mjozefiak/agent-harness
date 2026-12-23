@@ -310,6 +310,9 @@ def _handle(args) -> int:
                 print(acct_name, win_name, "MISSING", "-", "-", "-", "-", "missing window", sep="\t")
                 continue
             cap = _window_cap(cfg["policy"], provider, win_name)
+            boost = acct_cfg.get("boost")
+            if boost and utc_now() < parse_iso(boost["until"]):
+                cap = boost["cap_percent"]
             held = holds_by_win.get(win_name, 0.0)
             proj = _projected_to_reset(win_name, win, now_dt)
             print(
