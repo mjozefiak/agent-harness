@@ -237,7 +237,8 @@ def _account(name, a):
             raise ConfigError(f"invalid {where}.{key}") from exc
     if "paid_usage" in a:
         # The owner accepts that paid usage is switched on, as long as the spending stays at the ceiling.
-        _check(provider == "anthropic", where + ".paid_usage")
+        # Only the company account is always read fresh before a start (budget.check).
+        _check(name == "anthropic-company", where + ".paid_usage")
         _fields(a["paid_usage"], where + ".paid_usage", dict(max_used_minor=int, currency=str, until=str))
         _until(a["paid_usage"], where + ".paid_usage")
         _check(a["paid_usage"]["max_used_minor"] >= 0 and a["paid_usage"]["currency"], where + ".paid_usage")

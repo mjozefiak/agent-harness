@@ -1,6 +1,6 @@
 import copy
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 import io
 import json
@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ah import account, budget, cli, config, ledger, paths, state, usage
-from ah.meters.common import Meter, Window
+from ah.meters.common import Meter, Window, format_iso, utc_now
 from support import IsolatedTest
 
 # Default reference time: Sunday 2026-12-20T20:00:00Z (outside Go weekday peak).
@@ -291,7 +291,8 @@ class BudgetTests(IsolatedTest):
         base = config.load()
         cfg = copy.deepcopy(base)
         cfg["accounts"]["anthropic-company"]["paid_usage"] = {
-            "max_used_minor": 6230, "currency": "EUR", "until": "2099-01-01T00:00:00Z"}
+            "max_used_minor": 6230, "currency": "EUR",
+            "until": format_iso(utc_now() + timedelta(days=5))}
         config.validate(cfg)
 
         def guard(use, **meta):
@@ -305,6 +306,12 @@ class BudgetTests(IsolatedTest):
         lapsed = copy.deepcopy(cfg)
         lapsed["accounts"]["anthropic-company"]["paid_usage"]["until"] = "2026-12-01T00:00:00Z"
         self.assertFalse(guard(lapsed, spend_used_minor=6230))
+        lapsed["accounts"]["anthropic-company"]["paid_usage"]["until"] = "2099-01-01T00:00:00Z"
+        self.assertFalse(guard(lapsed, spend_used_minor=6230))
+        private = copy.deepcopy(base)
+        private["accounts"]["anthropic-private"]["paid_usage"] = cfg["accounts"]["anthropic-company"]["paid_usage"]
+        with self.assertRaises(config.ConfigError):
+            config.validate(private)
         self.assertFalse(guard(base, spend_used_minor=0))
         self.assertFalse(budget.billing_guard("anthropic-private", cfg=cfg, meter=_meter(
             meta={"extra_usage_is_enabled": True, "spend_enabled": True, "spend_used_minor": 0,

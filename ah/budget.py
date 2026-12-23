@@ -114,8 +114,10 @@ def paid_usage_accepted(acct_cfg: dict[str, Any], meta: dict[str, Any]) -> tuple
     rule = acct_cfg.get("paid_usage")
     if not rule:
         return False, "no owner ceiling (paid_usage)"
-    if utc_now() >= parse_iso(rule["until"]):
-        return False, f"owner ceiling lapsed at {rule['until']}"
+    # The spent amount starts from zero with each billing month, so a long-lived ceiling would allow new charges.
+    left = parse_iso(rule["until"]) - utc_now()
+    if not timedelta(0) < left <= timedelta(days=31):
+        return False, f"owner ceiling lapsed or lies more than 31 days ahead ({rule['until']})"
     used, currency = meta.get("spend_used_minor"), meta.get("spend_currency")
     if type(used) is not int or currency != rule["currency"]:
         return False, f"spending unreadable ({used} {currency})"

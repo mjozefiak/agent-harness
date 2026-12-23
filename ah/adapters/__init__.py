@@ -1,4 +1,5 @@
 """Build interactive agent commands without invoking a client."""
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -111,6 +112,9 @@ class Adapter:
                 env["CLAUDE_CONFIG_DIR"] = str(Path(directory).expanduser().resolve())
             argv = [_executable("claude", self.cfg), "--permission-mode", "bypassPermissions",
                     "--model", model]
+            if account.get("paid_usage"):
+                # Fable bills credits here. The allowlist also covers /model and the agent's own subagents.
+                argv += ["--settings", json.dumps({"availableModels": ["opus", "sonnet", "haiku"]})]
             if effort:
                 argv += ["--effort", effort]
             if spec.advisor is not None:
