@@ -245,7 +245,7 @@ from state. SQLite, hc and ledger are separate durability boundaries.
 Use dataclasses with these public fields. Serialize Meter with asdict for storage.
 
 ```python
-Window(used_percent: float, resets_at: str)
+Window(used_percent: float, resets_at: str | None)  # None only for an Anthropic 5h window that has not started (used 0)
 Meter(windows: dict[str, Window], source: str, read_at: str, ok: bool, error: str | None,
       meta: dict[str, Any] = field(default_factory=dict))
 Decision(allowed: bool, reason: str, reservation: tuple[state.Reservation, ...],

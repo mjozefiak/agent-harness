@@ -32,6 +32,12 @@ def _lock_file() -> Path:
     return paths.state_dir() / "usage-cache.lock"
 
 
+def _unstarted(obj: dict[str, Any], window_name: str, window: dict[str, Any]) -> bool:
+    """The one cached window that may lack a reset time (see `meters.anthropic`)."""
+    return (obj.get("source") == "anthropic_oauth" and window_name == "5h" and window.get("used_percent") == 0
+            and "resets_at" in window and window["resets_at"] is None)
+
+
 def _deserialize_meter(obj: Any) -> Meter | None:
     if not isinstance(obj, dict):
         return None
@@ -44,7 +50,9 @@ def _deserialize_meter(obj: Any) -> Meter | None:
             return None
         pct = w.get("used_percent")
         resets = w.get("resets_at")
-        if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not isinstance(resets, str):
+        if isinstance(pct, bool) or not isinstance(pct, (int, float)):
+            return None
+        if not isinstance(resets, str) and not _unstarted(obj, key, w):
             return None
         windows[str(key)] = Window(used_percent=float(pct), resets_at=resets)
     source = obj.get("source")
