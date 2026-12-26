@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ah import cli, decisions, linear_bridge, notify, questions, queue, state
+from tests import support  # noqa: F401  (isolates the test process)
 from tests.test_bridge import BridgeTestBase
 
 

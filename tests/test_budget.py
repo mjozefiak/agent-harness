@@ -817,18 +817,18 @@ class LastGoodMeterTests(IsolatedTest):
                 config.validate(self.cfg)
 
     def test_a_start_on_an_unstarted_window_does_not_teach_the_five_hour_estimate(self):
-        def meter(used, reset):
+        def meter(used, reset, week):
             return asdict(_meter(windows={"5h": Window(used, reset),
-                                          "week": Window(used, "2026-12-21T06:00:00Z")}))
+                                          "week": Window(week, "2026-12-21T06:00:00Z")}))
 
         for idx in range(3):
             ids = dict(attempt_id=f"a{idx}", run_id=f"r{idx}", task_id=f"t{idx}")
             ledger.append("start", **ids, provider="anthropic", model="claude-opus-5-5",
-                          meter_before=meter(0.0, None))
-            ledger.append("end", **ids, status="reported", meter_after=meter(1.0, "2026-12-20T23:00:00Z"))
+                          meter_before=meter(0.0, None, 10.0))
+            ledger.append("end", **ids, status="reported", meter_after=meter(1.0, "2026-12-20T23:00:00Z", 13.0))
         estimates = budget.estimate_points(self.cfg, "anthropic-private", "claude-opus-5-5", "review")
         # The 5h default stays; the week, which has a reset time on both sides, still learns.
-        self.assertEqual((estimates["5h"], estimates["week"]), (5.0, 1.0))
+        self.assertEqual((estimates["5h"], estimates["week"]), (5.0, 3.0))
 
     def test_an_older_reading_does_not_teach_the_estimates(self):
         def meter(used, **meta):
