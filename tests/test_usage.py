@@ -75,9 +75,9 @@ class UsageTests(IsolatedTest):
             return anthropic.read(None)
 
     def test_anthropic_five_hour_window_not_started_reads_as_zero(self):
-        for zero in (0, 0.0):
+        for zero, precise in ((0, {}), (0.0, {"utilization_precise": 0}), (0.0, {"utilization_precise": None})):
             payload = _anthropic_payload()
-            payload["five_hour"] = {"utilization": zero, "resets_at": None}
+            payload["five_hour"] = {"utilization": zero, "resets_at": None, **precise}
             m = self._read(payload)
             self.assertTrue(m.ok, m.error)
             self.assertEqual(m.windows["5h"], Window(0.0, None))
@@ -92,6 +92,8 @@ class UsageTests(IsolatedTest):
             "clamped to zero": ("five_hour", {"utilization": -0.0000001, "resets_at": None}),
             "precise figure above zero": ("five_hour", {"utilization": 0, "utilization_precise": 0.4,
                                                         "resets_at": None}),
+            "precise figure not a number": ("five_hour", {"utilization": 0, "utilization_precise": False,
+                                                          "resets_at": None}),
             "only the precise figure": ("five_hour", {"utilization": None, "utilization_precise": 0,
                                                       "resets_at": None}),
             "utilization not a number": ("five_hour", {"utilization": False, "resets_at": None}),

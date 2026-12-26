@@ -1,45 +1,134 @@
+import contextlib
+import fcntl
 import json
 import os
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
+import tomllib
+import types
 import unittest
+import urllib.request
 from multiprocessing import get_context
 from pathlib import Path
 from unittest.mock import patch
 
-# The developer's real `hc`, found before any test changes HOME or PATH. A test that reaches it
-# would message a live terminal (an orchestrator's, for instance).
+# What would reach a live terminal, the owner's Keychain, accounts or services.
+SERVICES = ("hc", "security", "agy", "claude", "codex", "opencode", "gh", "linear")
+DEAD_PORT = 9  # the proxy every child process gets: nothing listens there
+OWNER_HOME = "TEST_OWNER_HOME"  # set once the environment is isolated (not `AH_*`: tests drop those)
 _TEMP = Path(tempfile.gettempdir()).resolve()
-_REAL_HC = {Path(os.path.realpath(os.path.expanduser("~/.local/bin/hc")))}
-if shutil.which("hc"):
-    _REAL_HC.add(Path(os.path.realpath(shutil.which("hc"))))
-_run, _popen = subprocess.run, subprocess.Popen
 
 
-def forbid_real_hc(argv):
-    """Raise when `argv` would start an `hc` that is not a stand-in living in a temporary directory."""
+def _real_programs(home):
+    """The configured client paths, and where the real `SERVICES` live for the owner of `home`."""
+    config = Path(__file__).parents[1] / "config"
+    clients = tomllib.loads((config / "providers.toml").read_text())["clients"]
+    clients["linear"] = tomllib.loads((config / "policy.toml").read_text())["bridge"]["linear_cli"]
+    # Listed by path too, so a refusal does not depend on what this machine has installed.
+    found = ["/usr/bin/security", "~/.local/bin/hc", *clients.values(), *filter(None, map(shutil.which, SERVICES))]
+    real = {Path(os.path.realpath(item.replace("~", str(home), 1))) for item in found}
+    # A stand-in found on an inherited PATH is not a real program.
+    return clients, {item for item in real if not item.is_relative_to(_TEMP)}
+
+
+def _isolated_environment(env, owner_home, home, stubs):
+    """The owner's `env` without tokens, proxies and client settings, pointed away from their world."""
+    clean = {key: value for key, value in env.items()
+             if not (key.endswith(("_TOKEN", "_API_KEY")) or key.lower().endswith("_proxy")
+                     or key in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"))}
+    clean.update({OWNER_HOME: str(owner_home), "HOME": str(home), "PATH": f"{stubs}{os.pathsep}{env['PATH']}"})
+    for key in ("http_proxy", "https_proxy", "all_proxy"):
+        clean[key] = clean[key.upper()] = f"http://127.0.0.1:{DEAD_PORT}"
+    return clean
+
+
+def _isolate_process():
+    """Once per process that imports this: nothing a test starts or opens may reach the owner's world.
+
+    The test run changes its environment, once: HOME becomes an empty directory, `security` a stand-in
+    that knows nothing and every proxy a closed port. Child processes inherit all of it, and a test's
+    worker that imports this again keeps the environment its test gave it. In each such process,
+    starting one of the real `SERVICES` or connecting outside this machine raises."""
+    inherited = os.environ.get(OWNER_HOME)
+    home = Path(inherited) if inherited else Path.home()
+    clients, real = _real_programs(home)
+
+    root = None
+    if not inherited:
+        root = tempfile.TemporaryDirectory(prefix="ah-tests-")
+        stubs, empty = Path(root.name) / "bin", Path(root.name) / "home"
+        stubs.mkdir()
+        empty.mkdir()
+        (stubs / "security").write_text("#!/bin/sh\nexit 1\n")
+        (stubs / "security").chmod(0o755)
+        isolated = _isolated_environment(os.environ, home, empty, stubs)
+        os.environ.clear()
+        os.environ.update(isolated)
+        # A test file may have imported the meters first: their opener kept the owner's proxies.
+        common = sys.modules.get("ah.meters.common")
+        if common:
+            common._OPENER = urllib.request.build_opener(common._NoRedirect)
+
+    run, popen = subprocess.run, subprocess.Popen
+
+    def guarded_run(argv, *args, **kwargs):
+        forbid_real(argv, kwargs.get("env"))
+        return run(argv, *args, **kwargs)
+
+    class GuardedPopen(popen):
+        def __init__(self, argv, *args, **kwargs):
+            forbid_real(argv, kwargs.get("env"))
+            super().__init__(argv, *args, **kwargs)
+
+    subprocess.run, subprocess.Popen = guarded_run, GuardedPopen
+
+    def local_only(original):
+        def connect(sock, address):
+            if sock.family in (socket.AF_INET, socket.AF_INET6):
+                host, port = address[0], address[1]
+                if port == DEAD_PORT or not (host in ("localhost", "::1") or host.startswith("127.")):
+                    raise AssertionError(f"a test tried to reach the network: {host}:{port}")
+            return original(sock, address)
+        return connect
+
+    socket.socket.connect = local_only(socket.socket.connect)
+    socket.socket.connect_ex = local_only(socket.socket.connect_ex)
+    return types.SimpleNamespace(home=home, real=real, clients=clients, root=root)
+
+
+def forbid_real(argv, env=None):
+    """Raise when `argv` would start one of `SERVICES` that is not a stand-in in a temporary directory."""
     program = argv[0] if isinstance(argv, (list, tuple)) and argv else argv
     if not isinstance(program, (str, os.PathLike)):
         return
     program = str(program)
-    resolved = shutil.which(program) if os.sep not in program else program
+    # With an `env` that names no PATH, the child's program is looked for in `os.defpath`, not in ours.
+    path = env.get("PATH", os.defpath) if env is not None else None
+    resolved = shutil.which(program, path=path) if os.sep not in program else program
     if resolved is None:
         return
     real = Path(os.path.realpath(resolved))
-    if real in _REAL_HC or (real.name == "hc" and real.exists() and not real.is_relative_to(_TEMP)):
-        raise AssertionError(f"a test tried to run the real hc: {real}")
+    name = Path(program).name
+    # A client is often a link to a file named after its version, so the asked name counts too.
+    if real in GUARD.real or ({name, real.name} & set(SERVICES) and real.exists()
+                              and not real.is_relative_to(_TEMP)):
+        raise AssertionError(f"a test tried to run the real {name}: {real}")
 
 
-def _guarded_run(argv, *args, **kwargs):
-    forbid_real_hc(argv)
-    return _run(argv, *args, **kwargs)
-
-
-class _GuardedPopen(_popen):
-    def __init__(self, argv, *args, **kwargs):
-        forbid_real_hc(argv)
-        super().__init__(argv, *args, **kwargs)
+# This module is imported both as `support` and as `tests.support`: isolate once. A failure is kept,
+# so no later import lets tests run in a process that is not isolated.
+if not hasattr(subprocess, "ah_test_guard"):
+    try:
+        subprocess.ah_test_guard = _isolate_process()
+    except BaseException as exc:
+        subprocess.ah_test_guard = exc
+        raise
+if isinstance(subprocess.ah_test_guard, BaseException):
+    raise RuntimeError("the test isolation failed, so no test may run") from subprocess.ah_test_guard
+GUARD = subprocess.ah_test_guard
 
 
 APPLY_DISABLED = "reap apply disabled until Block B (see docs/FOLLOWUPS.md)"
@@ -56,8 +145,6 @@ class IsolatedTest(unittest.TestCase):
         env = {key: value for key, value in os.environ.items() if not key.startswith(("HC_", "AH_"))}
         env.update(AH_STATE_DIR=str(self.root), AH_CONFIG_DIR=str(self.root / "agent-harness-config"))
         self.enterContext(patch.dict(os.environ, env, clear=True))
-        self.enterContext(patch.object(subprocess, "run", _guarded_run))
-        self.enterContext(patch.object(subprocess, "Popen", _GuardedPopen))
         self.local_toml = self.root / "agent-harness-config" / "local.toml"
         self.local_toml.parent.mkdir(mode=0o700)
 
@@ -239,14 +326,24 @@ class FakeHc:
         return {"PATH": f"{self.dir}{os.pathsep}{os.environ['PATH']}", "FAKE_HC_STATE": str(self.state_file)}
 
     def _data(self):
-        return json.loads(self.state_file.read_text())
+        # Under the stand-in's lock: it empties the file before it writes it again.
+        with self.state_file.open() as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            return json.loads(handle.read())
 
-    def _write(self, data):
-        self.state_file.write_text(json.dumps(data))
+    @contextlib.contextmanager
+    def _changed(self):
+        """The state to change, read and written back under that lock, so no call of the stand-in is lost."""
+        with self.state_file.open("r+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            data = json.loads(handle.read())
+            yield data
+            handle.seek(0)
+            handle.truncate()
+            handle.write(json.dumps(data))
 
     def add(self, address, *, attempt=None, labels=None, status="working", kind=None, state="live",
             name=None, cwd="/", screen="", foreground_cwd=None):
-        data = self._data()
         labels = dict(labels or {})
         if attempt:
             labels["ah.attempt"] = attempt
@@ -256,18 +353,16 @@ class FakeHc:
             entry["status"]["kind"] = kind
         if foreground_cwd:
             entry["foreground"] = {"cwd": foreground_cwd}
-        data["terminals"][address] = entry
-        self._write(data)
+        with self._changed() as data:
+            data["terminals"][address] = entry
 
     def update(self, address, **fields):
-        data = self._data()
-        data["terminals"][address].update(fields)
-        self._write(data)
+        with self._changed() as data:
+            data["terminals"][address].update(fields)
 
     def set(self, **flags):
-        data = self._data()
-        data.update(flags)
-        self._write(data)
+        with self._changed() as data:
+            data.update(flags)
 
     @property
     def terminals(self):
