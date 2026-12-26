@@ -427,6 +427,9 @@ def _last_good_reading(
         return no(f"{int(age)}s old, more than {rule['max_age_minutes']} min")
     for name, win in meter.windows.items():
         reset = parse_iso(win.resets_at)
+        # A window that had not started when read may have started and filled since.
+        if win.resets_at is None:
+            return no(f"window {name} had not started, so the reading cannot be dated against it")
         if reset is None or reset <= now:
             return no(f"window {name} has reset since")
         if parse_percent(win.used_percent) is None:

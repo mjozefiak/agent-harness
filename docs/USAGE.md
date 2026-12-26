@@ -61,7 +61,7 @@ ah config validate
   `until = "2027-01-04T00:00:00Z"`. Until that time, when the usage endpoint answers HTTP 429, a start is
   decided from the last successful reading if it is at most that old. The points of agents that ended after
   that reading stay counted; caps, pace, reservations and the billing guard apply as usual. The refusal still
-  stands for any other error, a window that has reset since, paid usage not known to be off, and models that
+  stands for any other error, a window that has reset since or had not started, paid usage not known to be off, and models that
   need a live proof (Fable). The decision's reason and `meter_before.meta.last_good` give the reading's age;
   `ah usage` keeps showing the 429. Only this account may have the key. Usage outside `ah` (your own sessions)
   since that reading is not seen, so keep the cap below 100%.
@@ -103,6 +103,12 @@ Meters only read; they never consume quota. Healthy readings are cached 60 s
 stale or rate-limited reading, or an unconfirmed billing guard **blocks** the
 start. A reading must be newer than the last reservation release, and is read
 again if a release lands while it is being read.
+
+**Unstarted 5h window.** Until somebody uses a Claude account, its five-hour window
+has no reset time: the endpoint sends `utilization` 0 and `resets_at: null`. That exact
+answer reads as 0% with no reset (`ah usage` shows `-`); the week, the billing guard,
+caps and held points are checked as usual. Any other window without a reset time is a
+read error. Such a stored reading is not used by `last_good_meter`.
 
 **Pace.** Each paced window (Claude `week`, Fable, Go `month`) gets a daily
 allowance: `(cap - used at the start of the local day) / days to reset`, times

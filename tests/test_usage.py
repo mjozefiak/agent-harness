@@ -68,6 +68,79 @@ class UsageTests(IsolatedTest):
         self.assertIn("seven_day", m.error or "")
         self.assertEqual(m.windows, {})
 
+    def _read(self, payload):
+        secret = json.dumps({"claudeAiOauth": {"accessToken": "tok"}})
+        with patch.object(anthropic, "read_keychain", return_value=secret), \
+             patch.object(anthropic, "http_get_json", return_value=payload):
+            return anthropic.read(None)
+
+    def test_anthropic_five_hour_window_not_started_reads_as_zero(self):
+        for zero in (0, 0.0):
+            payload = _anthropic_payload()
+            payload["five_hour"] = {"utilization": zero, "resets_at": None}
+            m = self._read(payload)
+            self.assertTrue(m.ok, m.error)
+            self.assertEqual(m.windows["5h"], Window(0.0, None))
+            self.assertEqual(m.windows["week"], Window(59.0, "2026-12-26T05:00:00Z"))
+            self.assertEqual(m.windows["fable"], Window(12.0, "2026-12-26T05:00:00Z"))
+            self.assertIs(m.meta["extra_usage_is_enabled"], False)
+
+    def test_anthropic_any_other_missing_reset_is_still_an_error(self):
+        cases = {
+            "used above zero": ("five_hour", {"utilization": 0.5, "resets_at": None}),
+            "rounds to zero": ("five_hour", {"utilization": 0.00001, "resets_at": None}),
+            "clamped to zero": ("five_hour", {"utilization": -0.0000001, "resets_at": None}),
+            "only the precise figure": ("five_hour", {"utilization": None, "utilization_precise": 0,
+                                                      "resets_at": None}),
+            "utilization not a number": ("five_hour", {"utilization": False, "resets_at": None}),
+            "no key": ("five_hour", {"utilization": 0.0}),
+            "empty": ("five_hour", {"utilization": 0.0, "resets_at": ""}),
+            "malformed": ("five_hour", {"utilization": 0.0, "resets_at": "soon"}),
+            "wrong type": ("five_hour", {"utilization": 0.0, "resets_at": False}),
+            "no window": ("five_hour", None),
+            "week not started": ("seven_day", {"utilization": 0.0, "resets_at": None}),
+        }
+        for name, (key, window) in cases.items():
+            with self.subTest(name):
+                payload = _anthropic_payload()
+                payload[key] = window
+                m = self._read(payload)
+                self.assertFalse(m.ok)
+                self.assertIn(key, m.error)
+                self.assertEqual(m.windows, {})
+
+    def test_only_the_unstarted_anthropic_five_hour_window_is_cached_without_a_reset(self):
+        week = Window(20.0, "2026-12-26T05:00:00Z")
+
+        def meter(windows, source="anthropic_oauth"):
+            return Meter(windows, source, "2026-12-20T20:00:00Z", True, None)
+
+        unstarted = meter({"5h": Window(0.0, None), "week": week})
+        with patch.object(meters, "read_meter", return_value=unstarted) as read:
+            usage.read_account("anthropic-private", fresh=True)
+            usage._save_cache_entries({"anthropic-private": (usage.format_iso_us(usage.utc_now()), unstarted)})
+            self.assertEqual(usage.read_account("anthropic-private"), unstarted)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(usage.last_good("anthropic-private")[1], unstarted)
+
+        for name, bad in (("used", meter({"5h": Window(1.0, None), "week": week})),
+                          ("week", meter({"5h": Window(0.0, None), "week": Window(0.0, None)})),
+                          ("other meter", meter({"5h": Window(0.0, None), "week": week}, "go_usage"))):
+            with self.subTest(name):
+                self.assertIsNone(usage._deserialize_meter(asdict(bad)))
+        missing = asdict(unstarted)
+        del missing["windows"]["5h"]["resets_at"]
+        self.assertIsNone(usage._deserialize_meter(missing))
+
+    def test_ah_usage_shows_an_unstarted_window_without_a_reset(self):
+        unstarted = Meter({"5h": Window(0.0, None), "week": Window(30.0, "2026-12-26T05:00:00Z")},
+                          "anthropic_oauth", "2026-12-20T20:00:00Z", True, None,
+                          {"extra_usage_is_enabled": False})
+        with patch.object(usage, "read_all", return_value={"anthropic-private": unstarted}), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(cli.main(["usage"]), 0)
+        self.assertRegex(out.getvalue(), r"anthropic-private\t5h\t0\.0%\t\d+%\t0\.0%\t-\t-\t")
+
     def test_anthropic_http_401_and_service_hash(self):
         self.assertEqual(anthropic.credential_service(None), "Claude Code-credentials")
         svc = anthropic.credential_service("~/.claude-accounts/stage24")

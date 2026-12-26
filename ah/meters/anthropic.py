@@ -61,6 +61,10 @@ def _parse_window(obj: Any, name: str) -> Window:
     pct = parse_percent(raw_pct)
     if pct is None:
         raise MeterError(f"missing or invalid {name} utilization")
+    # Until somebody uses the account, the five-hour window has not started and has no reset time: the
+    # endpoint sends exactly utilization 0 with resets_at null. Anything else without one is a read error.
+    if name == "five_hour" and obj.get("utilization") == 0 and "resets_at" in obj and obj["resets_at"] is None:
+        return Window(used_percent=0.0, resets_at=None)
     resets = normalize_iso(obj.get("resets_at"))
     if resets is None:
         raise MeterError(f"missing or invalid {name} resets_at")

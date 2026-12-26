@@ -12,7 +12,7 @@ import urllib.request
 @dataclass
 class Window:
     used_percent: float
-    resets_at: str
+    resets_at: str | None  # None only for an Anthropic five-hour window that has not started (0%).
 
 
 @dataclass
