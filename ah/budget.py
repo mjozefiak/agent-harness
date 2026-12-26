@@ -299,6 +299,10 @@ def _historical_estimates(provider: str, model: str, windows: list[str]) -> dict
                         continue
                     if b.get("resets_at") and a.get("resets_at") and b["resets_at"] != a["resets_at"]:
                         continue
+                    # Before an unstarted 5h window there is no reset to compare: the end reading may show
+                    # a later window, and too small a sample would shrink the estimate.
+                    if w == "5h" and "resets_at" in b and b["resets_at"] is None:
+                        continue
                     bp, ap = b.get("used_percent"), a.get("used_percent")
                     if (
                         isinstance(bp, (int, float))

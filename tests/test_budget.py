@@ -347,6 +347,13 @@ class BudgetTests(IsolatedTest):
         grown = check(spend_used_minor=6231)
         self.assertFalse(grown.allowed)
         self.assertIn("paid usage grew", grown.reason)
+        state.record_intent(
+            task_id="T", repo="lintel", name="held", role="qa", profile="qa", provider="anthropic",
+            account="anthropic-company", client="claude", model="claude-sonnet-5-5", cwd="/tmp",
+            reservation=(state.Reservation("5h", 82.0, 100.0),))
+        held = check()
+        self.assertFalse(held.allowed)
+        self.assertIn("held 82.0%", held.reason)
 
     def test_go_month_strict_98_and_missing_window_fail_closed(self):
         account.confirm("go", "use-balance-off", True)
@@ -808,6 +815,20 @@ class LastGoodMeterTests(IsolatedTest):
             with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
                 self.cfg["accounts"]["anthropic-private"]["last_good_meter"] = bad
                 config.validate(self.cfg)
+
+    def test_a_start_on_an_unstarted_window_does_not_teach_the_five_hour_estimate(self):
+        def meter(used, reset):
+            return asdict(_meter(windows={"5h": Window(used, reset),
+                                          "week": Window(used, "2026-12-21T06:00:00Z")}))
+
+        for idx in range(3):
+            ids = dict(attempt_id=f"a{idx}", run_id=f"r{idx}", task_id=f"t{idx}")
+            ledger.append("start", **ids, provider="anthropic", model="claude-opus-5-5",
+                          meter_before=meter(0.0, None))
+            ledger.append("end", **ids, status="reported", meter_after=meter(1.0, "2026-12-20T23:00:00Z"))
+        estimates = budget.estimate_points(self.cfg, "anthropic-private", "claude-opus-5-5", "review")
+        # The 5h default stays; the week, which has a reset time on both sides, still learns.
+        self.assertEqual((estimates["5h"], estimates["week"]), (5.0, 1.0))
 
     def test_an_older_reading_does_not_teach_the_estimates(self):
         def meter(used, **meta):

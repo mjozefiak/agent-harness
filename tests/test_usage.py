@@ -90,6 +90,8 @@ class UsageTests(IsolatedTest):
             "used above zero": ("five_hour", {"utilization": 0.5, "resets_at": None}),
             "rounds to zero": ("five_hour", {"utilization": 0.00001, "resets_at": None}),
             "clamped to zero": ("five_hour", {"utilization": -0.0000001, "resets_at": None}),
+            "precise figure above zero": ("five_hour", {"utilization": 0, "utilization_precise": 0.4,
+                                                        "resets_at": None}),
             "only the precise figure": ("five_hour", {"utilization": None, "utilization_precise": 0,
                                                       "resets_at": None}),
             "utilization not a number": ("five_hour", {"utilization": False, "resets_at": None}),
