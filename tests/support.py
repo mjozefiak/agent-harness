@@ -5,19 +5,44 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import tomllib
 import types
 import unittest
+import urllib.request
 from multiprocessing import get_context
 from pathlib import Path
 from unittest.mock import patch
 
 # What would reach a live terminal, the owner's Keychain, accounts or services.
-SERVICES = ("hc", "security", "agy", "claude", "codex", "opencode", "gh")
+SERVICES = ("hc", "security", "agy", "claude", "codex", "opencode", "gh", "linear")
 DEAD_PORT = 9  # the proxy every child process gets: nothing listens there
 OWNER_HOME = "TEST_OWNER_HOME"  # set once the environment is isolated (not `AH_*`: tests drop those)
 _TEMP = Path(tempfile.gettempdir()).resolve()
+
+
+def _real_programs(home):
+    """The configured client paths, and where the real `SERVICES` live for the owner of `home`."""
+    config = Path(__file__).parents[1] / "config"
+    clients = tomllib.loads((config / "providers.toml").read_text())["clients"]
+    clients["linear"] = tomllib.loads((config / "policy.toml").read_text())["bridge"]["linear_cli"]
+    # Listed by path too, so a refusal does not depend on what this machine has installed.
+    found = ["/usr/bin/security", "~/.local/bin/hc", *clients.values(), *filter(None, map(shutil.which, SERVICES))]
+    real = {Path(os.path.realpath(item.replace("~", str(home), 1))) for item in found}
+    # A stand-in found on an inherited PATH is not a real program.
+    return clients, {item for item in real if not item.is_relative_to(_TEMP)}
+
+
+def _isolated_environment(env, owner_home, home, stubs):
+    """The owner's `env` without tokens, proxies and client settings, pointed away from their world."""
+    clean = {key: value for key, value in env.items()
+             if not (key.endswith(("_TOKEN", "_API_KEY")) or key.lower().endswith("_proxy")
+                     or key in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"))}
+    clean.update({OWNER_HOME: str(owner_home), "HOME": str(home), "PATH": f"{stubs}{os.pathsep}{env['PATH']}"})
+    for key in ("http_proxy", "https_proxy", "all_proxy"):
+        clean[key] = clean[key.upper()] = f"http://127.0.0.1:{DEAD_PORT}"
+    return clean
 
 
 def _isolate_process():
@@ -29,12 +54,7 @@ def _isolate_process():
     starting one of the real `SERVICES` or connecting outside this machine raises."""
     inherited = os.environ.get(OWNER_HOME)
     home = Path(inherited) if inherited else Path.home()
-    clients = tomllib.loads((Path(__file__).parents[1] / "config/providers.toml").read_text())["clients"]
-    # Listed by path too, so a refusal does not depend on what this machine has installed.
-    found = ["/usr/bin/security", "~/.local/bin/hc", *clients.values(), *filter(None, map(shutil.which, SERVICES))]
-    real = {Path(os.path.realpath(item.replace("~", str(home), 1))) for item in found}
-    # A stand-in found on an inherited PATH is not a real program.
-    real = {item for item in real if not item.is_relative_to(_TEMP)}
+    clients, real = _real_programs(home)
 
     root = None
     if not inherited:
@@ -44,14 +64,13 @@ def _isolate_process():
         empty.mkdir()
         (stubs / "security").write_text("#!/bin/sh\nexit 1\n")
         (stubs / "security").chmod(0o755)
-        for key in list(os.environ):
-            if key.endswith(("_TOKEN", "_API_KEY")) or key in ("CLAUDE_CONFIG_DIR", "CODEX_HOME",
-                                                               "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
-                del os.environ[key]
-        os.environ[OWNER_HOME], os.environ["HOME"] = str(home), str(empty)
-        os.environ["PATH"] = f"{stubs}{os.pathsep}{os.environ['PATH']}"
-        for key in ("http_proxy", "https_proxy", "all_proxy"):
-            os.environ[key] = os.environ[key.upper()] = f"http://127.0.0.1:{DEAD_PORT}"
+        isolated = _isolated_environment(os.environ, home, empty, stubs)
+        os.environ.clear()
+        os.environ.update(isolated)
+        # A test file may have imported the meters first: their opener kept the owner's proxies.
+        common = sys.modules.get("ah.meters.common")
+        if common:
+            common._OPENER = urllib.request.build_opener(common._NoRedirect)
 
     run, popen = subprocess.run, subprocess.Popen
 
@@ -86,7 +105,8 @@ def forbid_real(argv, env=None):
     if not isinstance(program, (str, os.PathLike)):
         return
     program = str(program)
-    path = env.get("PATH") if env else None
+    # With an `env` that names no PATH, the child's program is looked for in `os.defpath`, not in ours.
+    path = env.get("PATH", os.defpath) if env is not None else None
     resolved = shutil.which(program, path=path) if os.sep not in program else program
     if resolved is None:
         return
@@ -98,12 +118,17 @@ def forbid_real(argv, env=None):
         raise AssertionError(f"a test tried to run the real {name}: {real}")
 
 
-# This module is imported both as `support` and as `tests.support`: isolate only once.
+# This module is imported both as `support` and as `tests.support`: isolate once. A failure is kept,
+# so no later import lets tests run in a process that is not isolated.
 if not hasattr(subprocess, "ah_test_guard"):
-    subprocess.ah_test_guard = None
-    GUARD = subprocess.ah_test_guard = _isolate_process()
-else:
-    GUARD = subprocess.ah_test_guard
+    try:
+        subprocess.ah_test_guard = _isolate_process()
+    except BaseException as exc:
+        subprocess.ah_test_guard = exc
+        raise
+if isinstance(subprocess.ah_test_guard, BaseException):
+    raise RuntimeError("the test isolation failed, so no test may run") from subprocess.ah_test_guard
+GUARD = subprocess.ah_test_guard
 
 
 APPLY_DISABLED = "reap apply disabled until Block B (see docs/FOLLOWUPS.md)"
